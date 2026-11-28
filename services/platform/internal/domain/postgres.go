@@ -35,10 +35,11 @@ type PostgresRelease struct {
 
 // PostgresInitdb is what a release's initdb gives a cluster the agent creates, which has only the
 // image's own environment and no initdb arguments: the encoding and locale of each database it
-// makes, and the settings it writes to postgresql.conf from that environment that change what a
-// client reads. A cluster initdb made with other variables, such as LANG, LC_MONETARY or TZ, or one
-// whose databases or settings a superuser changed later, differs from it. TestNativePostgresReleases
-// checks each release's record against a cluster its image makes.
+// makes, the settings it writes to postgresql.conf from that environment that change what a client
+// reads, and the other settings it writes there. A cluster initdb made with other variables, such as
+// LANG, LC_MONETARY or TZ, or one whose databases or settings a superuser changed later, differs
+// from it. TestNativePostgresReleases checks each release's record against a cluster its image
+// makes.
 type PostgresInitdb struct {
 	// Encoding is the encoding's name, such as UTF8.
 	Encoding string
@@ -53,16 +54,33 @@ type PostgresInitdb struct {
 	// default_text_search_config from LC_TIME and LC_CTYPE, and TimeZone from TZ or the system's
 	// zone. log_timezone, which only the server's log shows, is left out.
 	Messages, Monetary, Numeric, Time, DateStyle, TextSearch, TimeZone string
+	// Server is every other setting postgresql.conf gives a new cluster, as PostgreSQL name and
+	// value pairs as pg_settings shows them: the ones initdb sizes or chooses for the host, such as
+	// max_connections and shared_buffers, log_timezone, and listen_addresses, which the image's
+	// sample file sets.
+	Server [][2]string
 }
 
-// Settings lists the record's postgresql.conf settings as PostgreSQL name, value pairs.
+// Settings lists the record's postgresql.conf settings that change what a client reads, as
+// PostgreSQL name, value pairs.
 func (i PostgresInitdb) Settings() [][2]string {
 	return [][2]string{{"lc_messages", i.Messages}, {"lc_monetary", i.Monetary}, {"lc_numeric", i.Numeric}, {"lc_time", i.Time}, {"DateStyle", i.DateStyle}, {"default_text_search_config", i.TextSearch}, {"TimeZone", i.TimeZone}}
 }
 
+// File lists every setting postgresql.conf gives a new cluster: Settings, then Server.
+func (i PostgresInitdb) File() [][2]string {
+	return append(i.Settings(), i.Server...)
+}
+
 // alpineInitdb is what the alpine3.23 images give a cluster: their LANG is en_US.utf8, and they set
-// no other locale variable or TZ and have no system time zone.
-var alpineInitdb = PostgresInitdb{Encoding: "UTF8", LocaleProvider: "c", Collate: "en_US.utf8", Ctype: "en_US.utf8", Messages: "en_US.utf8", Monetary: "en_US.utf8", Numeric: "en_US.utf8", Time: "en_US.utf8", DateStyle: "ISO, MDY", TextSearch: "pg_catalog.english", TimeZone: "UTC"}
+// no other locale variable or TZ and have no system time zone. extra is what a major's initdb writes
+// beyond the others', such as PostgreSQL 18's autovacuum_worker_slots.
+func alpineInitdb(extra ...[2]string) PostgresInitdb {
+	server := [][2]string{{"listen_addresses", "*"}, {"max_connections", "100"}, {"shared_buffers", "16384"}, {"dynamic_shared_memory_type", "posix"}, {"max_wal_size", "1024"}, {"min_wal_size", "80"}, {"log_timezone", "UTC"}}
+	return PostgresInitdb{Encoding: "UTF8", LocaleProvider: "c", Collate: "en_US.utf8", Ctype: "en_US.utf8", Messages: "en_US.utf8", Monetary: "en_US.utf8", Numeric: "en_US.utf8", Time: "en_US.utf8", DateStyle: "ISO, MDY", TextSearch: "pg_catalog.english", TimeZone: "UTC", Server: append(server, extra...)}
+}
+
+var alpine17Initdb, alpine18Initdb = alpineInitdb(), alpineInitdb([2]string{"autovacuum_worker_slots", "16"})
 
 // postgresReindex lists, by the PostgreSQL release that fixed them, the indexes release notes say
 // to rebuild after updating, because the fix does not repair entries already written. Each query
@@ -144,10 +162,10 @@ func ExclusionIndexes(query string) string {
 
 // postgresReleases lists every pinned release, oldest first within each major.
 var postgresReleases = []PostgresRelease{
-	{Image: "postgres:17.10-alpine3.23@sha256:8189a1f6e40904781fc9e2612687877791d21679866db58b1de996b31fc312e4", Version: 170010, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpineInitdb},
-	{Image: Postgres17Image, Version: 170012, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpineInitdb},
-	{Image: "postgres:18.4-alpine3.23@sha256:996d0920e4ff9df1fc19dacb904492f3c1ec0ec1cc338f0ad7123be7731c5f5e", Version: 180004, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpineInitdb},
-	{Image: PostgresImage, Version: 180007, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpineInitdb},
+	{Image: "postgres:17.10-alpine3.23@sha256:8189a1f6e40904781fc9e2612687877791d21679866db58b1de996b31fc312e4", Version: 170010, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
+	{Image: Postgres17Image, Version: 170012, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
+	{Image: "postgres:18.4-alpine3.23@sha256:996d0920e4ff9df1fc19dacb904492f3c1ec0ec1cc338f0ad7123be7731c5f5e", Version: 180004, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
+	{Image: PostgresImage, Version: 180007, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
 }
 
 // PostgresReleases returns every known release, oldest first within each major.
