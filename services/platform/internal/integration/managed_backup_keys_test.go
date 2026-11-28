@@ -23,10 +23,6 @@ type keySweep struct{}
 
 func (keySweep) Kind() string { return "platform_backup_key_sweep_v1" }
 
-type accountCheck struct{}
-
-func (accountCheck) Kind() string { return "platform_backup_account_check_v1" }
-
 // keysFixture is a binding fixture whose management mints storage keys in a fake AWS, with one
 // storage account.
 type keysFixture struct {
@@ -382,7 +378,6 @@ func TestTheAccountCheckReportsUsersManagementDidntMake(t *testing.T) {
 	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
 	var accounts []api.BackupStorageAccount
 	waitFor(t, "the account check didn't report", 30*time.Second, func() bool {
-		k.run(t, accountCheck{})
 		k.b.call("GET", k.base+"/backup-storage-accounts", nil, 200, &accounts)
 		return len(accounts) == 1 && !accounts[0].Checking
 	})

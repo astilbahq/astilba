@@ -36,7 +36,6 @@ func (p *peerUsers) check(t *testing.T) api.BackupStorageAccount {
 	p.b.call("POST", p.account+"/check", nil, 204, nil)
 	var got api.BackupStorageAccount
 	waitFor(t, "the account check didn't report", 30*time.Second, func() bool {
-		p.run(t, accountCheck{})
 		got = p.view(t)
 		return !got.Checking
 	})
@@ -312,12 +311,7 @@ func TestAnUnacknowledgedPeerUserCanBeRevoked(t *testing.T) {
 		t.Fatal("the revoked peer user isn't shown as revoking")
 	}
 	close(release)
-	// A sweep asked for as one finishes waits for the next (PLAT-640), so sweeps run until the
-	// user is gone.
-	waitFor(t, "the sweep didn't revoke the peer user", 30*time.Second, func() bool {
-		p.run(t, keySweep{})
-		return p.aws.UserID(suspect) == ""
-	})
+	waitFor(t, "the sweep didn't revoke the peer user", 30*time.Second, func() bool { return p.aws.UserID(suspect) == "" })
 	if p.aws.UserID(kept) == "" {
 		t.Fatal("the sweep revoked the acknowledged peer user")
 	}

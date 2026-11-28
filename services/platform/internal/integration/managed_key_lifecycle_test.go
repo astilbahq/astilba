@@ -95,15 +95,9 @@ func TestFoundUsersShowTheirRevocationAndPeersAreLeftAlone(t *testing.T) {
 		}
 		return list[0]
 	}
-	// A check asked for as a check job finishes waits for the next periodic pass, since River
-	// takes the request's job for the finishing one (PLAT-640), so check jobs run until the account
-	// reports. The account check tests do the same; drop the loops once PLAT-640 is fixed.
 	reported := func() {
 		t.Helper()
-		waitFor(t, "the account check didn't report", 30*time.Second, func() bool {
-			k.run(t, accountCheck{})
-			return !accounts().Checking
-		})
+		waitFor(t, "the account check didn't report", 30*time.Second, func() bool { return !accounts().Checking })
 	}
 	// Adding the account checks it at once, which may run before or after the users are made, so
 	// they are made once that check has reported, and then checked for.
@@ -218,7 +212,6 @@ func TestABusyEnvironmentDoesntHoldUpRevocation(t *testing.T) {
 	account := k.base + "/backup-storage-accounts/" + k.account.Id.String()
 	k.b.call("POST", account+"/check", nil, 204, nil)
 	waitFor(t, "the account check didn't report the stranger", 30*time.Second, func() bool {
-		k.run(t, accountCheck{})
 		var list []api.BackupStorageAccount
 		k.b.call("GET", k.base+"/backup-storage-accounts", nil, 200, &list)
 		return len(list) == 1 && !list[0].Checking && len(list[0].FoundUsers) == 1
@@ -262,7 +255,6 @@ func TestAKeyWhoseUserIsGoneIsRevokedWhateverIAMAnswers(t *testing.T) {
 		k.exec(t, `UPDATE backup_storage_keys SET activated_at=now() - interval '2 hours' WHERE id=$1`, d.Keys[0].Id)
 		k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
 		waitFor(t, "the account check didn't find the user gone", 30*time.Second, func() bool {
-			k.run(t, accountCheck{})
 			s, _ := k.keyState(t, d.Keys[0].Id)
 			return s != "active"
 		})
@@ -320,7 +312,6 @@ func TestUnlistedUsersWithoutAKeyAreRevokedOnceTheyWouldBeListed(t *testing.T) {
 	account := k.base + "/backup-storage-accounts/" + k.account.Id.String()
 	k.b.call("POST", account+"/check", nil, 204, nil)
 	waitFor(t, "the account check didn't report the stranger", 30*time.Second, func() bool {
-		k.run(t, accountCheck{})
 		var list []api.BackupStorageAccount
 		k.b.call("GET", k.base+"/backup-storage-accounts", nil, 200, &list)
 		return len(list) == 1 && !list[0].Checking && len(list[0].FoundUsers) == 1

@@ -746,6 +746,13 @@ type Invitation struct {
 	IssuerAuthVersion int64     `json:"issuer_auth_version"`
 }
 
+type JobRequest struct {
+	ID          int64     `json:"id"`
+	Kind        string    `json:"kind"`
+	Subject     string    `json:"subject"`
+	RequestedAt time.Time `json:"requested_at"`
+}
+
 type ManagedResource struct {
 	WorkspaceID   uuid.UUID `json:"workspace_id"`
 	EnvironmentID uuid.UUID `json:"environment_id"`

@@ -80,7 +80,7 @@ func decodeArchiveMode(raw []byte, recovery bool) (Archive, error) {
 			}
 			switch table.Name {
 			case "backup_policies":
-				if _, e = backup.ParseReceipts(row["snapshot_receipts"]); e != nil || checkPolicyStatus(row["status"]) != nil {
+				if _, e = backup.ParseReceipts(row["snapshot_receipts"]); e != nil || checkPolicyStatus(row["status"]) != nil || checkPolicyConfiguration(row["configuration"]) != nil {
 					return archive, ErrArchive
 				}
 			case "backup_storage_keys":

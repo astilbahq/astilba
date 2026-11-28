@@ -221,14 +221,6 @@ func TestAFailedRotationKeepsTheOldKeyAndRetries(t *testing.T) {
 		t.Fatalf("the failed rotation left the old key %s", state)
 	}
 
-	// A job still finishing would keep the retry's job from being queued until the next claim.
-	waitFor(t, "the failed rotation's job didn't finish", 30*time.Second, func() bool {
-		var running bool
-		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM river_job WHERE kind='platform_backup_remint_v1' AND state <> 'completed')`).Scan(&running); err != nil {
-			t.Fatal(err)
-		}
-		return !running
-	})
 	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/retry", nil, 204, nil)
 	k.run(t, keySweep{})
 	k.rotated(t, d.Id, old.Id)
@@ -290,13 +282,6 @@ func TestARotationFailureClearsOnceNoKeyIsNeeded(t *testing.T) {
 	k.run(t, keySweep{})
 	waitFor(t, "the due rotation recorded no error", 30*time.Second, func() bool {
 		return k.destinations()[d.Id].RemintError != nil
-	})
-	waitFor(t, "the failed rotation's job didn't finish", 30*time.Second, func() bool {
-		var running bool
-		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM river_job WHERE kind='platform_backup_remint_v1' AND state <> 'completed')`).Scan(&running); err != nil {
-			t.Fatal(err)
-		}
-		return !running
 	})
 
 	k.b.call("PUT", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/key-rotation", map[string]any{"keyRotationDays": nil}, 200, nil)

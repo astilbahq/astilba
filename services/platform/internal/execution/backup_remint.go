@@ -33,6 +33,11 @@ type remintArgs struct {
 
 func (remintArgs) Kind() string { return "platform_backup_remint_v1" }
 
+func (a remintArgs) requestSubject() string { return a.Destination.String() }
+
+// remintOpts queues at most one re-mint of a destination that hasn't finished. A claim made while
+// one runs, such as after the owner's retry, is taken for that one, which runs again once it has
+// finished (see requestJob).
 var remintOpts = river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled, rivertype.JobStateRetryable}}}
 
 type remintWorker struct {
@@ -48,7 +53,14 @@ func (w *remintWorker) Timeout(*river.Job[remintArgs]) time.Duration {
 var remintPrincipal = secretbroker.System("backup-remint")
 
 func (w *remintWorker) Work(ctx context.Context, job *river.Job[remintArgs]) error {
-	s, ws, destination := w.service, job.Args.Workspace, job.Args.Destination
+	return runRequested(ctx, w.service, job, &remintOpts, func(ctx context.Context) error {
+		return w.service.remint(ctx, job.Args.Workspace, job.Args.Destination)
+	})
+}
+
+// remint gives the destination the new key it needs, if it still needs one, or records why it
+// couldn't.
+func (s *Service) remint(ctx context.Context, ws, destination uuid.UUID) error {
 	key, err := s.startRemint(ctx, ws, destination)
 	if errors.Is(err, errNoRemint) {
 		// A failure recorded while it needed one no longer stands.

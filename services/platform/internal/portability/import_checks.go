@@ -136,8 +136,9 @@ func checkKeyInstalls(raw jsontext.Value) error {
 }
 
 // checkPolicyStatus refuses a backup policy status whose generation isn't a bigint below the counter
-// limit, since the key sweep and installs cast every workspace's reported generations in one
-// statement. An agent may report any generation, so a negative one is kept.
+// limit, as every status management writes holds: a re-mint casts its destination's reported
+// generations, so one that isn't a counter would fail that destination's re-mints. An agent may
+// report any generation, so a negative one is kept.
 func checkPolicyStatus(raw jsontext.Value) error {
 	var status struct {
 		Generation *jsontext.Value `json:"generation"`
@@ -150,6 +151,24 @@ func checkPolicyStatus(raw jsontext.Value) error {
 	}
 	var generation *int64
 	if status.Generation != nil && (json.Unmarshal(*status.Generation, &generation) != nil || generation != nil && *generation > MaxCounter) {
+		return ErrArchive
+	}
+	return nil
+}
+
+// checkPolicyConfiguration refuses a backup policy configuration that isn't an object holding a
+// generation below the counter limit, as every configuration management writes does. A re-mint
+// reads each configuration on its destination as a policy and moves its generation on, so one
+// whose generation isn't a counter would fail that destination's re-mints.
+func checkPolicyConfiguration(raw jsontext.Value) error {
+	var configuration struct {
+		Generation *jsontext.Value `json:"generation"`
+	}
+	if raw.Kind() != '{' || json.Unmarshal(raw, &configuration) != nil || configuration.Generation == nil || configuration.Generation.Kind() != '0' {
+		return ErrArchive
+	}
+	var generation int64
+	if json.Unmarshal(*configuration.Generation, &generation) != nil || generation < 0 || generation > MaxCounter {
 		return ErrArchive
 	}
 	return nil

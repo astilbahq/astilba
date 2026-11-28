@@ -149,18 +149,16 @@ type keySweepArgs struct{}
 
 func (keySweepArgs) Kind() string { return "platform_backup_key_sweep_v1" }
 
-// keySweepNow queues at most one pass that hasn't finished. River requires a unique job's states to
-// include running, so a key latched while a pass runs waits for the next periodic one, a minute on.
+func (keySweepArgs) requestSubject() string { return "" }
+
+// keySweepNow queues at most one pass that hasn't finished. A pass asked for while one runs is
+// taken for that one, which runs again once it has finished (see requestJob).
 var keySweepNow = river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled, rivertype.JobStateRetryable}}}
 
 // queueKeySweep has the key sweep run now, in tx, rather than at its next minute. A key latched
 // while minting waits for its deadline to pass anyway, which a later pass picks up.
 func (s *Service) queueKeySweep(ctx context.Context, tx pgx.Tx) error {
-	if s.Queue == nil {
-		return nil
-	}
-	_, err := s.Queue.InsertTx(ctx, tx, keySweepArgs{}, &keySweepNow)
-	return err
+	return s.requestJob(ctx, tx, keySweepArgs{}, &keySweepNow)
 }
 
 // fixedText is a stored text value that is present.

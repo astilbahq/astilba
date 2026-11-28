@@ -86,9 +86,9 @@ func TestOlderArchivesImportAccountsRotatingEvery90Days(t *testing.T) {
 	}
 }
 
-// The key sweep reads every workspace's key installs and reported policy generations in one
-// statement, so an archive is refused unless its installs are the list activation writes and each
-// policy's reported generation is a counter.
+// The key sweep and installs read every workspace's key installs in one statement, and a re-mint
+// reads its destination's policy generations, so an archive is refused unless its installs are the
+// list activation writes and each policy's configured and reported generations are counters.
 func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 	raw, err := os.ReadFile("testdata/workspace-v1.json")
 	if err != nil {
@@ -110,6 +110,8 @@ func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 	}
 	key, policy := row("backup_storage_keys"), row("backup_policies")
 	setValue(policy, "snapshot_receipts", map[string]any{})
+	configuration := map[string]any{"name": "Nightly", "generation": 3, "enabled": true}
+	setValue(policy, "configuration", configuration)
 	a.Tables["backup_storage_keys"], a.Tables["backup_policies"] = []Row{key}, []Row{policy}
 	a.Version = ArchiveVersion
 	decodes := func() bool {
@@ -127,8 +129,8 @@ func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 		nil,
 		map[string]any{"policy": uuid.New(), "generation": 3},
 		[]any{map[string]any{"policy": "x", "generation": 3}},
-		// The parser reads all three. PostgreSQL refuses to cast the first two, and the
-		// install queue's text match never finds the uppercase one.
+		// The parser reads all three. PostgreSQL refuses to cast the first two, and activation
+		// never writes the uppercase one.
 		[]any{map[string]any{"policy": "urn:uuid:" + uuid.NewString(), "generation": 3}},
 		[]any{map[string]any{"policy": "x" + uuid.NewString() + "y", "generation": 3}},
 		[]any{map[string]any{"policy": strings.ToUpper(uuid.NewString()), "generation": 3}},
@@ -153,5 +155,21 @@ func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 	setValue(policy, "status", map[string]any{"generation": -1})
 	if !decodes() {
 		t.Error("a negative reported generation was refused")
+	}
+	for _, bad := range []any{
+		nil,
+		[]any{configuration},
+		"x",
+		map[string]any{"name": "Nightly"},
+		map[string]any{"name": "Nightly", "generation": nil},
+		map[string]any{"name": "Nightly", "generation": "3"},
+		map[string]any{"name": "Nightly", "generation": 1.5},
+		map[string]any{"name": "Nightly", "generation": -1},
+		map[string]any{"name": "Nightly", "generation": MaxCounter + 1},
+	} {
+		setValue(policy, "configuration", bad)
+		if decodes() {
+			t.Errorf("a policy configuration of %v was accepted", bad)
+		}
 	}
 }

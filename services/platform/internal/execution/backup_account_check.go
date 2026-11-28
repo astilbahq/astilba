@@ -26,6 +26,8 @@ type accountCheckArgs struct{}
 
 func (accountCheckArgs) Kind() string { return "platform_backup_account_check_v1" }
 
+func (accountCheckArgs) requestSubject() string { return "" }
+
 type accountCheckWorker struct {
 	river.WorkerDefaults[accountCheckArgs]
 	service *Service
@@ -44,8 +46,13 @@ const (
 
 var accountCheckPrincipal = secretbroker.System("backup-account-check")
 
-func (w *accountCheckWorker) Work(ctx context.Context, _ *river.Job[accountCheckArgs]) error {
-	s := w.service
+func (w *accountCheckWorker) Work(ctx context.Context, job *river.Job[accountCheckArgs]) error {
+	return runRequested(ctx, w.service, job, &keySweepNow, w.service.runAccountChecks)
+}
+
+// runAccountChecks checks the accounts whose checks are due, one at a time, until none is or the
+// pass's time is up.
+func (s *Service) runAccountChecks(ctx context.Context) error {
 	began := time.Now()
 	for time.Since(began) < accountCheckPass && ctx.Err() == nil {
 		claimed, err := s.Store.Queries.ClaimDueBackupStorageAccountCheck(ctx)
@@ -63,11 +70,7 @@ func (w *accountCheckWorker) Work(ctx context.Context, _ *river.Job[accountCheck
 
 // queueAccountCheck has the account check run now rather than at its next ten minutes.
 func (s *Service) queueAccountCheck(ctx context.Context, tx pgx.Tx) error {
-	if s.Queue == nil {
-		return nil
-	}
-	_, err := s.Queue.InsertTx(ctx, tx, accountCheckArgs{}, &keySweepNow)
-	return err
+	return s.requestJob(ctx, tx, accountCheckArgs{}, &keySweepNow)
 }
 
 // checkAccount checks one account and records what it found. A provider failure is recorded on

@@ -25,8 +25,8 @@ type keySweepWorker struct {
 	service *Service
 }
 
-func (w *keySweepWorker) Work(ctx context.Context, _ *river.Job[keySweepArgs]) error {
-	return w.service.runKeySweep(ctx)
+func (w *keySweepWorker) Work(ctx context.Context, job *river.Job[keySweepArgs]) error {
+	return runRequested(ctx, w.service, job, &keySweepNow, w.service.runKeySweep)
 }
 
 // keySweepPrincipal opens admin credentials for revocation, whatever the workspace's
@@ -47,6 +47,8 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 // leaves two active server keys until then, as does a management recovery that merges two
 // histories, each of which re-minted the destination. Only keys that can be latched are listed,
 // so destinations whose servers haven't installed their new key yet can't crowd the others out.
+// The listing is read across workspaces, outside their turns, so each key is latched only if its
+// own workspace's turn still finds it superseded.
 func (s *Service) latchDerivedKeys(ctx context.Context) error {
 	if _, err := s.Store.Queries.LatchExpiredMintingKeys(ctx); err != nil {
 		return err
@@ -63,7 +65,7 @@ func (s *Service) latchDerivedKeys(ctx context.Context) error {
 			return nil
 		}
 		if err = s.Store.WorkspaceWriteTransaction(ctx, row.WorkspaceID, func(tx pgx.Tx) error {
-			_, err := db.New(tx).LatchBackupStorageKey(ctx, db.LatchBackupStorageKeyParams{WorkspaceID: row.WorkspaceID, ID: row.ID, LastError: fixedText("superseded")})
+			_, err := db.New(tx).LatchSupersededServerKey(ctx, db.LatchSupersededServerKeyParams(row))
 			return err
 		}); err != nil {
 			return err
@@ -79,15 +81,20 @@ func (s *Service) queueRemints(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		// Claiming moves the destination's next attempt on, so a job that is never inserted is
-		// claimed again later.
-		claimed, err := s.Store.Queries.ClaimDueBackupRemint(ctx)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		if _, err = s.Queue.Insert(ctx, remintArgs{Workspace: claimed.WorkspaceID, Destination: claimed.ID}, &remintOpts); err != nil {
+		// Claiming moves the destination's next attempt on, so the claim and its job commit
+		// together.
+		due := true
+		err := s.Store.TransactionTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+			claimed, err := q.ClaimDueBackupRemint(ctx)
+			if errors.Is(err, pgx.ErrNoRows) {
+				due = false
+				return nil
+			} else if err != nil {
+				return err
+			}
+			return s.requestJob(ctx, tx, remintArgs{Workspace: claimed.WorkspaceID, Destination: claimed.ID}, &remintOpts)
+		})
+		if err != nil || !due {
 			return err
 		}
 	}
