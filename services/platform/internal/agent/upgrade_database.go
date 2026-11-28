@@ -125,7 +125,7 @@ var localeKeys = map[string]string{"template0": "template0", "application": "the
 
 // settingsRoom bounds, in bytes, each list of settings a refusal names, so that with the databases'
 // parts it fits the 900 bytes an upgrade's note keeps of its error.
-const settingsRoom = 250
+const settingsRoom = 130
 
 // upgradeLocaleSQL lists, one per line as key:properties, the databases of localeKeys whose
 // encoding or locale differs from what the target release's initdb gives the upgrade's new cluster,
@@ -148,12 +148,14 @@ const settingsRoom = 250
 // postgresql.conf names that File doesn't, even before the server reloads it. As altered, it lists
 // every setting a file other than postgresql.conf sets, whatever its value and even before the
 // server reloads it, and every one the server still holds from such a file: the isolated source, a
-// fresh start, reads the files after the writers stop. The checks before it refuse per-database
-// and per-role settings. A value postgresql.conf changes before a reload isn't compared: the file
-// holds it as written, such as 'iso, mdy' for DateStyle, and only the superuser can rewrite the
-// file. The columns are PostgreSQL 17's and 18's, the majors an upgrade starts from or reaches.
-// datcollversion is left out: it records the collation library's version, which a new cluster
-// records afresh. The values are the agent's own, quoted all the same.
+// fresh start, reads the files after the writers stop. The options the agent's sessions set, such as
+// search_path, hide the server's own value, so one the server took from a file whose line has since
+// gone without a reload isn't seen; the old server drops it too when it next starts. The checks
+// before it refuse per-database and per-role settings. A value postgresql.conf changes before a
+// reload isn't compared: the file holds it as written, such as 'iso, mdy' for DateStyle, and only
+// the superuser can rewrite the file. The columns are PostgreSQL 17's and 18's, the majors an
+// upgrade starts from or reaches. datcollversion is left out: it records the collation library's
+// version, which a new cluster records afresh. The values are the agent's own, quoted all the same.
 func upgradeLocaleSQL(target domain.PostgresInitdb) string {
 	locale := "NULL"
 	if target.Locale != "" {
