@@ -23,6 +23,14 @@ type scheduleState struct {
 	Runs         []backup.Run
 	Sequence     int64
 	Writers      []string
+	// Unsettled are the Writers whose stop the agent sent without seeing it finish, so that
+	// Docker may still be stopping them; see resumeBackupWriters. Agents that don't know it
+	// start only a writer they find stopped, as they always have.
+	Unsettled []string `json:",omitzero"`
+	// Unremoved is a run the agent stopped while removing its containers. The run stays
+	// running, holding the outcome it reached, until a later start confirms its containers
+	// are gone; see settleUnremoved. Agents that don't know it find the run uncertain.
+	Unremoved *unremovedRun `json:",omitzero"`
 	// BeforeEffects names the run recorded as running that has changed nothing outside the
 	// journal yet. It is cleared, durably, just before the run's first external effect, so a
 	// run that fails or stops while it is set is known to have done nothing. Agents that don't
@@ -385,6 +393,11 @@ func (e *Engine) tickSchedules(ctx context.Context, clock func() time.Time) erro
 	blocked := false
 	for i := range states {
 		s := &states[i]
+		if e.settleUnremoved(s) {
+			if err = e.Journal.saveSchedule(*s); err != nil {
+				return err
+			}
+		}
 		if len(s.Writers) > 0 {
 			if err = e.resumeBackupWriters(ctx, s); err != nil {
 				return err
@@ -392,7 +405,7 @@ func (e *Engine) tickSchedules(ctx context.Context, clock func() time.Time) erro
 		}
 		changed := settleUnstarted(s, clock().UTC())
 		for i := range s.Runs {
-			if s.Runs[i].State == "running" {
+			if s.Runs[i].State == "running" && (s.Unremoved == nil || s.Runs[i].ID != s.Unremoved.Run) {
 				s.Runs[i].State = "needs_attention"
 				s.Runs[i].Note = "The agent restarted during this run. Inspect its resources before authorizing another policy generation."
 				changed = true
@@ -538,9 +551,17 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 		// inspect, never to stay running: nothing settles a running run on a reserved host.
 		if effects {
 			switch left := e.removeRunContainers(s.Installation.Policy, r.ID); {
+			case left != "" && e.stopping():
+				// The agent's next start finishes the removal and settles the run as it would
+				// have been settled here; see settleUnremoved.
+				s.Unremoved = &unremovedRun{Run: r.ID, State: r.State, Note: r.Note}
+				if errors.Is(err, errJobCleanup) {
+					s.Unremoved.State, s.Unremoved.Note = "succeeded", "Container job finished; exit result recorded."
+				}
+				r.State, r.Note, r.FinishedAt = "running", unremovedNote, nil
 			case left != "":
 				r.State = "needs_attention"
-				r.Note = "The run's cleanup could not be confirmed: " + left + ". Inspect containers with its com.astilba.run label and any target volume, then resolve the run."
+				r.Note = unconfirmedCleanupNote(left)
 			case errors.Is(err, errJobCleanup):
 				// The job exited 0 and only its own cleanup failed, which removing its container
 				// has now finished.

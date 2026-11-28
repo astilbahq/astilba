@@ -112,7 +112,7 @@ func (e *Engine) postgresHelper(ctx context.Context, name string, labels map[str
 // removeHelper force-removes a helper, which ends anything still running in it. The database ends
 // their connections within a second.
 func (e *Engine) removeHelper(helper pgClient) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := e.cleanupContext(context.Background(), 30*time.Second)
 	defer cancel()
 	_, _ = e.Docker.ContainerRemove(ctx, helper.container, client.ContainerRemoveOptions{Force: true})
 }

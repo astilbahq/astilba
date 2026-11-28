@@ -182,9 +182,19 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 		return err
 	}
 	for _, id := range s.Writers {
+		// Once its stop is sent and until it returns, the writer may be stopping whatever
+		// becomes of this run; see resumeBackupWriters.
+		s.Unsettled = append(s.Unsettled, id)
+		if err = e.Journal.saveSchedule(*s); err != nil {
+			return err
+		}
 		if _, err = e.Docker.ContainerStop(ctx, id, client.ContainerStopOptions{}); err != nil {
 			return err
 		}
+	}
+	s.Unsettled = nil
+	if err = e.Journal.saveSchedule(*s); err != nil {
+		return err
 	}
 	// Re-inspect all containers after stopping; another mount or writer cannot be
 	// accepted merely because it was absent from the initial list.
@@ -207,57 +217,54 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 // taken more than thirty seconds. A writer that does not start fails the backup, though
 // its dump is complete, and stays stopped until the agent next resumes it; a host command
 // that arrives meanwhile needs attention. A backup command has ten minutes past its run's
-// own timeout for this.
+// own timeout for this. Once the agent is asked to stop, the resume shares its stop budget,
+// and the writers it hasn't started stay recorded for the agent's next start.
 const writerResumeTimeout = 5 * time.Minute
-
-// writerResumeGrace is what is left of the resume once the agent is asked to stop, from
-// then or from the resume's start if that is later: systemd kills an agent that has not
-// stopped within 40 seconds, and a run killed while it resumes is left uncertain, holding
-// the host's schedules until an operator resolves it. A run that ends with writers still
-// stopped keeps them recorded, and the agent's next tick of the schedules starts them.
-const writerResumeGrace = 15 * time.Second
-
-// resumeContext bounds resuming the writers of a run whose context is ctx by long, however
-// ctx ended, or once stopping is cancelled, by grace from then.
-func resumeContext(ctx, stopping context.Context, long, grace time.Duration) (context.Context, context.CancelFunc) {
-	resume, cancel := context.WithTimeout(context.WithoutCancel(ctx), long)
-	if stopping == nil {
-		return resume, cancel
-	}
-	unhook := context.AfterFunc(stopping, func() {
-		timer := time.AfterFunc(grace, cancel)
-		context.AfterFunc(resume, func() { timer.Stop() })
-	})
-	return resume, func() {
-		unhook()
-		cancel()
-	}
-}
 
 // resumeBackupWriters starts again each writer s stopped. One that cannot start keeps no
 // other stopped, and all stay recorded until every one runs, so resuming again starts
 // those still stopped.
+//
+// A writer whose stop the backup sent but never saw finish, Unsettled, may still be stopping:
+// Docker finishes a stop its client stopped waiting for. Found running, it is stopped again,
+// which waits out any stop under way and does nothing to a writer that has stopped meanwhile,
+// and then started, so it ends running whichever it was.
 func (e *Engine) resumeBackupWriters(ctx context.Context, s *scheduleState) error {
 	var failed error
+	unsettled := s.Unsettled[:0:0]
 	for _, id := range s.Writers {
 		c, err := e.Docker.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if errdefs.IsNotFound(err) || (err == nil && !visualOwned(c.Container.Config.Labels, s.Installation.Policy.Plan)) {
 			err = errors.New("stopped writer identity changed")
 		}
-		if err == nil && !c.Container.State.Running {
+		running := err == nil && c.Container.State.Running
+		if running && slices.Contains(s.Unsettled, id) {
+			_, err = e.Docker.ContainerStop(ctx, id, client.ContainerStopOptions{})
+			running = false
+		}
+		if err == nil && !running {
 			_, err = e.Docker.ContainerStart(ctx, id, client.ContainerStartOptions{})
+		}
+		if err != nil && slices.Contains(s.Unsettled, id) {
+			unsettled = append(unsettled, id)
 		}
 		failed = errors.Join(failed, err)
 	}
 	if failed != nil {
+		// A writer started here is settled however the others went, so a later resume doesn't
+		// stop it again.
+		if len(unsettled) != len(s.Unsettled) {
+			s.Unsettled = unsettled
+			failed = errors.Join(failed, e.Journal.saveSchedule(*s))
+		}
 		return failed
 	}
-	s.Writers = nil
+	s.Writers, s.Unsettled = nil, nil
 	return e.Journal.saveSchedule(*s)
 }
 func (e *Engine) dumpFiles(ctx context.Context, s *scheduleState, stage string, m *backup.Manifest) (err error) {
 	defer func() {
-		resume, cancel := resumeContext(ctx, e.Stopping, writerResumeTimeout, writerResumeGrace)
+		resume, cancel := e.cleanupContext(ctx, writerResumeTimeout)
 		defer cancel()
 		err = errors.Join(err, e.resumeBackupWriters(resume, s))
 	}()
@@ -297,7 +304,7 @@ func (e *Engine) dataContainer(ctx context.Context, p backup.Policy, volume, run
 		return "", func() {}, err
 	}
 	cleanup := func() {
-		clean, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		clean, cancel := e.cleanupContext(ctx, 10*time.Second)
 		defer cancel()
 		_, _ = e.Docker.ContainerRemove(clean, created.ID, client.ContainerRemoveOptions{Force: true})
 	}

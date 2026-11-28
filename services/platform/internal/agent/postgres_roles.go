@@ -118,7 +118,7 @@ func (e *Engine) runIsolated(ctx context.Context, c isolatedCluster, use func(id
 		return err
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cleanup, cancel := e.cleanupContext(ctx, 30*time.Second)
 		defer cancel()
 		_, _ = e.Docker.ContainerRemove(cleanup, created.ID, client.ContainerRemoveOptions{Force: true})
 	}()

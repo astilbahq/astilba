@@ -36,7 +36,7 @@ func (e *Engine) installRailpackPlanner(ctx context.Context, c api.ExecutionComm
 		return errors.New("cannot create the owned Railpack planner helper")
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanup, cancel := e.cleanupContext(ctx, 15*time.Second)
 		defer cancel()
 		_ = e.removePipelineContainer(cleanup, c, name, p.Railpack.Frontend, "pipeline-planner-v1")
 	}()

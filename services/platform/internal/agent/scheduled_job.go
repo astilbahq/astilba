@@ -66,7 +66,7 @@ func (e *Engine) runContainerJob(ctx context.Context, s *scheduleState, r *backu
 		return err
 	}
 	defer func() {
-		clean, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		clean, cancel := e.cleanupContext(ctx, 30*time.Second)
 		defer cancel()
 		current, cleanupErr := e.Docker.ContainerInspect(clean, created.ID, client.ContainerInspectOptions{})
 		if cleanupErr == nil {

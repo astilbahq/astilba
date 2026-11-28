@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -30,7 +31,7 @@ func (e *Engine) executeRecovery(ctx context.Context, c api.ExecutionCommand, r 
 	}
 	p := v.Installation.Policy
 	if r.Checkpoint == recoveryEffect {
-		return e.settleRecovery(c.Id, p, v.RunID, "The restore stopped after it began changing this server.")
+		return e.settleRecovery(c.Id, p, v.RunID, cmp.Or(r.Cause, "The restore stopped after it began changing this server."))
 	}
 	if e.cancelled(c.Id) || deadline.Passed(c) {
 		return e.finish(c.Id, "cancelled", "Cancelled before the restore changed anything.")
@@ -132,7 +133,15 @@ func (e *Engine) recoverSnapshot(ctx context.Context, v backup.Recovery, begin f
 // this host until resolve-run or retry settles it. Neither uses the repository's access, which the
 // journal removes from a parked restore.
 func (e *Engine) settleRecovery(id uuid.UUID, p backup.Policy, run uuid.UUID, cause string) error {
-	if left := e.removeRunContainers(p, run); left != "" {
+	left := e.removeRunContainers(p, run)
+	if left != "" && e.stopping() {
+		// Its next start settles the restore by its checkpoint, with this cause.
+		if err := e.Journal.Mutate(id, func(r *Record) { r.Cause = cause }); err != nil {
+			return err
+		}
+		return errStopping
+	}
+	if left != "" {
 		return e.Journal.Mutate(id, func(r *Record) {
 			settleReport(r, "needs_attention", cause+" Its cleanup could not be confirmed: "+left+". Inspect containers labelled com.astilba.run="+run.String()+", then run resolve-run for this policy and run.")
 		})
