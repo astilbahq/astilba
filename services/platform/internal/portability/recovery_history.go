@@ -153,6 +153,14 @@ func (e AppliedEntry) Runtime() RuntimeOutcome {
 	return out
 }
 
+// SelectionCut is the time the base chose its preview environments by (baseSelection): it carries
+// every preview created at or after it, and every one an open request named at capture. So a
+// preview created before it that the base doesn't carry (Environments) had ended by the capture,
+// and a request that comes back gets a new environment, so nothing opens that one again.
+func (h *RecoveryHistory) SelectionCut() time.Time {
+	return h.WindowStart.Add(-recoveryFallbackMargin)
+}
+
 // Records counts the section's entries against the archive's record limit.
 func (h *RecoveryHistory) Records() int {
 	if h == nil {

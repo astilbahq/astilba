@@ -197,6 +197,9 @@ func (s *Service) prepareRecoveryKnowledge(ctx context.Context, tx pgx.Tx, befor
 	if err = recoveryUnitOwnership(prepared); err != nil {
 		return err
 	}
+	if err = endPreviewsEndedBeforeWindow(prepared, source.History); err != nil {
+		return err
+	}
 	if err = settleRecoveredPreviewPolicies(prepared, known, incoming); err != nil {
 		return err
 	}

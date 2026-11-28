@@ -151,3 +151,50 @@ func TestRecoveryKeepsReleasedPreviewAndPurgedSecretsGone(t *testing.T) {
 		}
 	}
 }
+
+// A recovery base leaves out a preview created before its selection cut once no open request names
+// it and its request's last change is older than the cut, so it carries neither. Recovery from a
+// backup taken before that request ended still ends it, as the base shows it: its slot is free, and
+// its environment's key and secret copies are gone. A preview created as long ago whose request was
+// open at capture, and one the database opened after the capture, stay open with theirs.
+func TestRecoveryEndsAPreviewThatEndedBeforeTheWindow(t *testing.T) {
+	var previews seededPreviews
+	r := newParticipantRecovery(t, func(f *fixture, b *browser, ws, _ uuid.UUID) {
+		previews = seedPreviews(t, f, b, ws, claimUUID(t, f, `SELECT id FROM servers WHERE workspace_id=$1 ORDER BY id LIMIT 1`, ws))
+		replicaExec(t, f,
+			restoreStatement{`UPDATE environments SET created_at=now()-interval '200 days' WHERE id=ANY($1)`, []any{previews.envs[:]}},
+			restoreStatement{`UPDATE preview_requests SET state='deleted',updated_at=now()-interval '200 days' WHERE id=$1`, []any{previews.requests[0]}},
+		)
+	})
+	ended, open := previews.envs[0], previews.envs[1]
+	// The restored backup is from before the first request ended.
+	replicaExec(t, r.f, restoreStatement{`UPDATE preview_requests SET state='ready',updated_at=now()-interval '250 days' WHERE id=$1`, []any{previews.requests[0]}})
+	_, newer, newerSecret := openPreview(t, r.f, r.b, r.ws, previews, 9)
+	slots := `SELECT count(*) FROM preview_requests WHERE workspace_id=$1 AND policy_id=$2 AND environment_id IS NOT NULL AND state<>'deleted'`
+	keys := `SELECT count(*) FROM environment_keys WHERE workspace_id=$1 AND environment_id=$2 AND state='active'`
+	values := `SELECT count(*) FROM secret_versions v JOIN secrets s ON s.workspace_id=v.workspace_id AND s.id=v.secret_id WHERE s.workspace_id=$1 AND s.environment_id=$2 AND v.encrypted_value IS NOT NULL`
+	if n := claimCounter(t, r.f, slots, r.ws, previews.policy); n != 3 {
+		t.Fatal("the restored backup holds", n, "preview slots, not 3")
+	}
+	for _, env := range []uuid.UUID{ended, open, newer} {
+		if claimCounter(t, r.f, keys, r.ws, env) != 1 || claimCounter(t, r.f, values, r.ws, env) != 1 {
+			t.Fatal("the restored backup lacks a preview's key or secret copy", env)
+		}
+	}
+
+	r.recoverAll(t, r.exports(t, claimExport{}))
+	if n := claimCounter(t, r.f, `SELECT count(*) FROM preview_requests WHERE workspace_id=$1 AND id=$2 AND state='deleted' AND note<>''`, r.ws, previews.requests[0]); n != 1 {
+		t.Fatal("recovery kept open the request of a preview that ended before the window")
+	}
+	if n := claimCounter(t, r.f, slots, r.ws, previews.policy); n != 2 {
+		t.Fatal("recovery left", n, "preview slots held, not 2")
+	}
+	if claimCounter(t, r.f, keys, r.ws, ended) != 0 || claimCounter(t, r.f, `SELECT count(*) FROM secrets WHERE workspace_id=$1 AND environment_id=$2`, r.ws, ended) != 0 {
+		t.Fatal("recovery kept the ended preview's key or secret copies")
+	}
+	for env, version := range map[uuid.UUID]uuid.UUID{open: previews.secrets[1].Id, newer: newerSecret.Id} {
+		if claimCounter(t, r.f, keys, r.ws, env) != 1 || claimCounter(t, r.f, values+` AND v.id=$3`, r.ws, env, version) != 1 {
+			t.Fatal("recovery ended an open preview's key or secret copy", env)
+		}
+	}
+}
