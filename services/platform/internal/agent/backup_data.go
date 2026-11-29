@@ -384,9 +384,15 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 	}
 
 	raw, err = e.pgQuery(ctx, db, a, serverSettingsSQL)
-	// The values are only compared with a release's, so any the server holds can be recorded.
 	if err != nil || json.Unmarshal(raw, &m.ServerSettings) != nil {
 		return errors.New("cannot read the database's server settings")
+	}
+	// The values are only compared with a release's, so any text can be recorded; the bound keeps
+	// the manifest within what a restore reads, which a locale name of any length could pass.
+	for _, value := range m.ServerSettings {
+		if len(value) > 256 {
+			return errors.New("the database's server has a locale or time zone setting longer than a backup can record")
+		}
 	}
 	m.Image = image
 	m.Database = a.Postgres.Database

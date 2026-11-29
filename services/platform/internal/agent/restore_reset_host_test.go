@@ -261,6 +261,11 @@ INSERT INTO public.stamped VALUES ('2026-06-01 12:00:00+00', 'stamped');`)
 		if changed := changedServerSettings(m, release); len(m.ServerSettings) != 7 || changed != nil {
 			t.Fatalf("a cluster as the image made it recorded %v and would name %v", m.ServerSettings, changed)
 		}
+		// A value too long for the manifest a restore reads, which a locale name can be, refuses
+		// the backup rather than leave one no restore could read.
+		if _, _, _, err = backUp(t, current, "ALTER ROLE app SET lc_time = '"+strings.Repeat("x", 300)+"';"); err == nil || err.Error() != "the database's server has a locale or time zone setting longer than a backup can record" {
+			t.Fatalf("a backup with a long lc_time wasn't refused for it: %v", err)
+		}
 	})
 
 	// What only a superuser may do fails as the database user, so the restore fails.
