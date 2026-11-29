@@ -43,8 +43,12 @@ func (w *domainWorker) NextRetry(job *river.Job[domainArgs]) time.Time {
 func (w *domainWorker) Work(ctx context.Context, job *river.Job[domainArgs]) error {
 	return w.service.reconcileDomain(ctx, job.Args)
 }
+
+// domainNow queues at most one unfinished DNS job for a server's generation.
+var domainNow = river.InsertOpts{MaxAttempts: 10, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled}}}
+
 func (s *Service) enqueueDomain(ctx context.Context, tx pgx.Tx, a domainArgs) error {
-	_, e := s.Queue.InsertTx(ctx, tx, a, &river.InsertOpts{MaxAttempts: 10, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled}}})
+	_, e := s.Queue.InsertTx(ctx, tx, a, &domainNow)
 	return e
 }
 func (s *Service) domainConfiguration(ctx context.Context, tx pgx.Tx, ws, id uuid.UUID) (api.ServerDomain, error) {

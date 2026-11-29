@@ -118,6 +118,7 @@ export const account: Schema["BackupStorageAccount"] = {
     },
   ],
   extraKeysDeleted: 1,
+  extraKeysPending: 1,
 };
 
 const key = (

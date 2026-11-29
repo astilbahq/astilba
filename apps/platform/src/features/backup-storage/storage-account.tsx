@@ -36,8 +36,9 @@ export function StorageAccount({
 }) {
   const { t } = useTranslation("backup-storage");
   const text = useBackupStorageText();
-  // Asking for a check needs no recent confirmation: it only reads the account.
-  const check = useAction();
+  // A check uses the admin credential and can delete access keys, so asking for one needs a
+  // recent confirmation, as the account's other changes do.
+  const check = useAction({ recentAuth: true });
   const id = useId(),
     destinationsId = useId();
   const path = { workspaceId, accountId: account.id };
@@ -86,6 +87,13 @@ export function StorageAccount({
           <p className={s.notice}>
             {t(($) => $.account.extraKeys, {
               count: account.extraKeysDeleted,
+            })}
+          </p>
+        )}
+        {account.extraKeysPending > 0 && (
+          <p className={s.notice}>
+            {t(($) => $.account.deletingKeys, {
+              count: account.extraKeysPending,
             })}
           </p>
         )}

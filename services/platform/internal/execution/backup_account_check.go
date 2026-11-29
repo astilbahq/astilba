@@ -3,19 +3,23 @@ package execution
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
+	"github.com/astilbahq/astilba/services/platform/internal/diagnostic"
 	"github.com/astilbahq/astilba/services/platform/internal/secretbroker"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
+	"github.com/astilbahq/astilba/services/platform/internal/sweep"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 )
 
 // The account check compares each storage account's users under its workspace's path with the
@@ -36,74 +40,95 @@ type accountCheckWorker struct {
 
 // A check lists a workspace's users and asks IAM about each one, which can take minutes.
 func (w *accountCheckWorker) Timeout(*river.Job[accountCheckArgs]) time.Duration {
-	return accountCheckPass + accountCheckLimit
+	return accountCheckPass + accountCheckItem + accountCheckRelease
 }
 
 const (
-	accountCheckPass    = 5 * time.Minute  // no account check starts after this
-	accountCheckLimit   = 3 * time.Minute  // one account's check
-	accountCheckLease   = 10 * time.Minute // an unreported claim lapses, longer than the job's timeout
-	accountCheckRelease = 30 * time.Second // giving a claim back
-	accountUserLimit    = 1000             // users listed per account
+	accountCheckPass     = 5 * time.Minute  // no account check starts after this
+	accountCheckLimit    = 3 * time.Minute  // one account's listing
+	accountCheckRecord   = 30 * time.Second // recording what a check found, or a key it deleted
+	accountCheckLease    = 10 * time.Minute // an unreported claim lapses, longer than the job's timeout
+	accountCheckRelease  = 30 * time.Second // giving a claim back
+	accountCheckCooldown = time.Minute      // an account is checked at most once in this
+	accountUserLimit     = 1000             // users listed per account
+	// accountCheckItem is the most one account's check takes from the others: the turns give
+	// each workspace with a check due one before any has a second.
+	accountCheckItem = accountCheckLimit + accountCheckRecord
 )
 
+// accountCheckNow queues at most one pass that hasn't finished. A pass that fails isn't retried:
+// what it couldn't do is left due on the accounts, and the periodic pass a minute on does it.
+var accountCheckNow = river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled}}}
+
 // accountCheckManagement is recorded on an account whose check failed in management rather than
-// at AWS. The job's log says why.
+// at AWS. The log says why.
 const accountCheckManagement = "management_failed"
 
 var accountCheckPrincipal = secretbroker.System("backup-account-check")
 
 func (w *accountCheckWorker) Work(ctx context.Context, job *river.Job[accountCheckArgs]) error {
-	return runRequested(ctx, w.service, job, &keySweepNow, w.service.runAccountChecks)
+	return runRequested(ctx, w.service, job, &accountCheckNow, w.service.runAccountChecks)
 }
 
-// NextRetry has a pass that failed in management retried within a minute of its end: the accounts
-// it released are due again, and an owner's request joins the job while it waits.
-func (w *accountCheckWorker) NextRetry(job *river.Job[accountCheckArgs]) time.Time {
-	return time.Now().Add(min(time.Duration(1)<<min(job.Attempt, 6)*time.Second, time.Minute))
+// NextRetry retries within a minute a pass the previous release queued, which may make more than
+// one attempt, so it doesn't hold the job's place for River's default backoff of hours. A pass this
+// release queues makes one.
+func (w *accountCheckWorker) NextRetry(*river.Job[accountCheckArgs]) time.Time {
+	return time.Now().Add(time.Minute)
 }
+
+// SetAccountCheckCooldown changes how often one account may be checked, for tests that check an
+// account several times in a row.
+func (s *Service) SetAccountCheckCooldown(d time.Duration) { s.checkCooldown.Store(int64(d)) }
 
 // runAccountChecks checks the accounts whose checks are due, one at a time, until none is or the
-// pass's time is up. An account whose check fails in management is left for the job's retry, so
-// the others are still checked, and the pass fails once it has tried them.
+// pass's time is up. The first pass since Start first gives the previous release's claims their
+// lease, so one whose check died with that release lapses as it would have there. An account whose check fails in management records that and is due again
+// later (ReleaseBackupStorageAccountCheck), so the pass goes on to the others and doesn't fail for
+// it; only a failure of the pass's own work does.
 func (s *Service) runAccountChecks(ctx context.Context) error {
+	if !s.checkClaimsLapsed.Load() {
+		if err := s.Store.Queries.LapseUnmarkedBackupStorageAccountClaims(ctx, accountCheckLease.Seconds()); err != nil {
+			return err
+		}
+		s.checkClaimsLapsed.Store(true)
+	}
 	began := time.Now()
 	tried := []uuid.UUID{}
-	var failed error
 	for time.Since(began) < accountCheckPass && ctx.Err() == nil {
-		claimed, err := s.Store.Queries.ClaimDueBackupStorageAccountCheck(ctx, db.ClaimDueBackupStorageAccountCheckParams{LeaseSeconds: accountCheckLease.Seconds(), Tried: tried})
+		claimed, err := s.Store.Queries.ClaimDueBackupStorageAccountCheck(ctx, db.ClaimDueBackupStorageAccountCheckParams{LeaseSeconds: accountCheckLease.Seconds(), CooldownSeconds: time.Duration(s.checkCooldown.Load()).Seconds(), Tried: tried})
 		if errors.Is(err, pgx.ErrNoRows) {
-			break
+			return nil
 		} else if err != nil {
-			return errors.Join(failed, err)
+			return err
 		}
 		tried = append(tried, claimed.ID)
-		if err = s.checkAccount(ctx, claimed); err != nil {
-			failed = errors.Join(failed, fmt.Errorf("account %s: %w", claimed.ID, err))
-		}
+		s.checkAccount(ctx, claimed)
 	}
-	return failed
+	return nil
 }
 
-// queueAccountCheck has the account check run now rather than at its next ten minutes.
+// queueAccountCheck has the account check run now rather than at its next minute.
 func (s *Service) queueAccountCheck(ctx context.Context, tx pgx.Tx) error {
-	return s.requestJob(ctx, tx, accountCheckArgs{}, &keySweepNow)
+	return s.requestJob(ctx, tx, accountCheckArgs{}, &accountCheckNow)
 }
 
 // queueAccountCheckAndKeySweep has both the account check and the key sweep run now, asked for
 // together so that their slots are taken in the one order (see uniqueOrder).
 func (s *Service) queueAccountCheckAndKeySweep(ctx context.Context, tx pgx.Tx) error {
-	return s.requestJobs(ctx, tx, jobRequest{accountCheckArgs{}, &keySweepNow}, jobRequest{keySweepArgs{}, &keySweepNow})
+	return s.requestJobs(ctx, tx, jobRequest{accountCheckArgs{}, &accountCheckNow}, jobRequest{keySweepArgs{}, &keySweepNow})
 }
 
-// checkAccount checks a claimed account and records what it found. A provider failure is
-// recorded on the account, which raises backup_account. A failure in management gives the claim
-// back, recorded on the account too, and is returned; a check stopped with its job is asked for
-// again and records nothing.
-func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStorageAccountCheckRow) error {
-	err := s.checkClaimed(ctx, claim.WorkspaceID, claim.ID, claim.CheckClaim)
+// checkAccount checks a claimed account as one item of the pass (sweep.Item), which logs a
+// failure, and records what it found. A provider failure is recorded on the account, which raises
+// backup_account. A failure in management gives the claim back, recorded on the account too; a
+// check stopped with its pass is asked for again and records nothing.
+func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStorageAccountCheckRow) {
+	err := sweep.Item(ctx, "backup_account_check", claim.WorkspaceID, accountCheckItem, func(item context.Context) error {
+		return s.checkClaimed(item, claim.WorkspaceID, claim.ID, claim.CheckClaim)
+	})
 	if err == nil {
-		return nil
+		return
 	}
 	code := fixedText(accountCheckManagement)
 	if ctx.Err() != nil {
@@ -112,9 +137,11 @@ func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStora
 	// A claim that can't be given back lapses (see accountCheckLease).
 	release, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRelease)
 	defer cancel()
-	return errors.Join(err, s.Store.WorkspaceWriteTransaction(release, claim.WorkspaceID, func(tx pgx.Tx) error {
+	if err = s.Store.WorkspaceWriteTransaction(release, claim.WorkspaceID, func(tx pgx.Tx) error {
 		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, CheckClaim: claim.CheckClaim, CheckError: code})
-	}))
+	}); err != nil {
+		slog.Error("backup account check claim not given back", "workspace", claim.WorkspaceID, "account", claim.ID, diagnostic.Failure(err))
+	}
 }
 
 // checkClaimed checks an account under its claim. Its result is recorded unless a later claim has
@@ -136,25 +163,40 @@ func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claim int6
 	if checkErr != nil && (ctx.Err() != nil || !providerFailure(checkErr)) {
 		return errors.Join(ctx.Err(), checkErr)
 	}
-	return s.Store.WorkspaceWriteTransaction(context.WithoutCancel(ctx), ws, func(tx pgx.Tx) error {
+	// What the check found is recorded even once its pass has ended, but a held lock can cost the
+	// other workspaces only accountCheckRecord.
+	record, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRecord)
+	defer cancelRecord()
+	return s.Store.WorkspaceWriteTransaction(record, ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		// The account is locked first, as the owner's changes to it lock it before asking for
-		// jobs, and nothing is settled for a claim a later one replaced.
-		if _, err := q.HoldBackupStorageAccountClaim(ctx, db.HoldBackupStorageAccountClaimParams{WorkspaceID: ws, ID: id, CheckClaim: claim}); errors.Is(err, pgx.ErrNoRows) {
+		// jobs, and nothing is settled for a claim a later one replaced. The keys being deleted
+		// can't change while it is held, before the record takes off those this check carries.
+		deleting, err := q.HoldBackupStorageAccountClaim(record, db.HoldBackupStorageAccountClaimParams{WorkspaceID: ws, ID: id, CheckClaim: claim})
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		} else if err != nil {
 			return err
 		}
-		code := pgtype.Text{}
+		code, carried := pgtype.Text{}, []string{}
 		raw := account.Report
 		if checkErr != nil {
-			// A failed check keeps what the last one found, as it was written.
+			// A failed check keeps what the last one found, as it was written. The keys being
+			// deleted stay, which the account shows and alerts for, until a check confirms them
+			// gone.
 			code = fixedText(errorCode(checkErr))
 			if len(raw) == 0 {
 				raw = []byte("{}")
 			}
 		} else {
-			report, err := s.settleAccount(ctx, tx, account, result)
+			// The report carries the keys this check confirmed gone. One it couldn't, or one
+			// another check counted since it listed, stays being deleted.
+			for _, key := range deleting {
+				if result.gone[key] {
+					carried = append(carried, key)
+				}
+			}
+			report, err := s.settleAccount(record, tx, account, result, len(carried))
 			if err != nil {
 				return err
 			}
@@ -162,13 +204,16 @@ func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claim int6
 				return err
 			}
 		}
-		return q.RecordBackupStorageAccountCheck(ctx, db.RecordBackupStorageAccountCheckParams{WorkspaceID: ws, ID: id, Generation: account.Generation, CheckClaim: claim, CheckError: code, Report: raw})
+		return q.RecordBackupStorageAccountCheck(record, db.RecordBackupStorageAccountCheckParams{WorkspaceID: ws, ID: id, Generation: account.Generation, CheckClaim: claim, CheckError: code, Report: raw, Carried: carried})
 	})
 }
 
-// providerFailure says whether a check failed at AWS, which is recorded on the account, rather than
-// in management, which the job reports.
+// providerFailure says whether a check failed at AWS, which is recorded on the account as the
+// check's result, rather than in management, which gives the claim back (checkAccount).
 func providerFailure(err error) bool {
+	if errors.Is(err, errAccountCount) {
+		return false
+	}
 	for _, e := range []error{awskeys.ErrCredential, awskeys.ErrDenied, awskeys.ErrNotFound, awskeys.ErrUnavailable, awskeys.ErrNotAdmin, awskeys.ErrConflict, errAccountMoved, context.DeadlineExceeded} {
 		if errors.Is(err, e) {
 			return true
@@ -186,16 +231,18 @@ type accountListing struct {
 	users     []awskeys.User
 	truncated bool
 	keys      []db.AccountBackupStorageKeysRow
-	extra     int
 	missing   map[string]bool // known active users that IAM confirmed gone
 	// found are the access keys of each user with the boundary that management has no row for,
 	// which an acknowledgement of a peer's user covers.
 	found map[string][]string
+	// gone are the extra access keys being deleted, user/id, that the check confirmed gone, by
+	// deleting them or finding them gone; its report carries those it held.
+	gone map[string]bool
 }
 
 func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccountRow) (accountListing, error) {
 	ws := account.WorkspaceID
-	l := accountListing{began: time.Now(), missing: map[string]bool{}, found: map[string][]string{}}
+	l := accountListing{began: time.Now(), missing: map[string]bool{}, found: map[string][]string{}, gone: map[string]bool{}}
 	var err error
 	if l.installed, err = s.Store.Queries.InstallationID(ctx); err != nil {
 		return l, err
@@ -212,6 +259,12 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 	// Another account's credential would find none of this account's users.
 	if who.Account != account.AwsAccount {
 		return l, errAccountMoved
+	}
+	// listedKeys are the access keys of each user whose keys the check listed, less those it
+	// deleted.
+	listedKeys := map[string][]string{}
+	if err = s.settleDeletingKeys(ctx, &l, account, admin, listedKeys); err != nil {
+		return l, err
 	}
 	if l.users, err = s.AWS.Users(ctx, admin, awskeys.Path(ws.String()), accountUserLimit); err != nil {
 		return l, err
@@ -246,18 +299,18 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 			continue
 		}
 		// Management mints one access key per user, so any other was never its own.
-		ids, err := s.AWS.AccessKeys(ctx, admin, k.UserName)
-		if err != nil {
-			return l, err
-		}
-		for _, other := range ids {
-			if other == k.AccessKeyID.String {
-				continue
-			}
-			if err = s.AWS.DeleteAccessKey(ctx, admin, k.UserName, other); err != nil {
+		ids, ok := listedKeys[k.UserName]
+		if !ok {
+			if ids, err = s.AWS.AccessKeys(ctx, admin, k.UserName); err != nil {
 				return l, err
 			}
-			l.extra++
+		}
+		for _, other := range ids {
+			if other != k.AccessKeyID.String {
+				if err = s.deleteExtraKey(ctx, &l, account, admin, k.UserName, other); err != nil {
+					return l, err
+				}
+			}
 		}
 	}
 	// Any found user can belong to a peer, now or once its installation is added. An
@@ -272,7 +325,11 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 		if known[u.Name] || u.Boundary != account.Boundary {
 			continue
 		}
-		ids, err := s.AWS.AccessKeys(ctx, admin, u.Name)
+		ids, ok := listedKeys[u.Name]
+		var err error
+		if !ok {
+			ids, err = s.AWS.AccessKeys(ctx, admin, u.Name)
+		}
 		if errors.Is(err, awskeys.ErrNotFound) || errors.Is(err, awskeys.ErrDenied) {
 			// A user deleted since the listing is left out, as the listing leaves out one
 			// deleted while it runs, however IAM answers for it by name.
@@ -288,19 +345,154 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 		if err != nil {
 			return l, err
 		}
-		slices.Sort(ids)
+		ids = slices.Sorted(slices.Values(ids))
 		l.found[u.Name] = ids
 	}
 	l.users = slices.DeleteFunc(l.users, func(u awskeys.User) bool { return gone[u.Name] })
 	return l, nil
 }
 
+// settleDeletingKeys looks up the keys checks are deleting, by their users' names, before the
+// rest of the check: they may still work, and are few, so a check that runs out of time listing a
+// large account still deletes them first, though only a check that completes reports them. Each
+// user's keys it lists, less those it deletes, are kept in listedKeys for the rest of the check.
+func (s *Service) settleDeletingKeys(ctx context.Context, l *accountListing, account db.BackupStorageAccountRow, admin awskeys.Credential, listedKeys map[string][]string) error {
+	var revoked map[string]bool
+	unseen := map[string]bool{}
+	for _, key := range account.DeletingKeys {
+		user, id, ok := splitDeletingKey(key)
+		if !ok {
+			continue
+		}
+		if unseen[user] {
+			l.gone[key] = revoked[user]
+			continue
+		}
+		ids, ok := listedKeys[user]
+		if !ok {
+			var err error
+			ids, err = s.AWS.AccessKeys(ctx, admin, user)
+			if errors.Is(err, awskeys.ErrDenied) {
+				// IAM may answer for a user gone from the path either way (see ErrUnlisted); a
+				// refusal for one it still lists fails the check. A key is being deleted only
+				// on a user management minted, whose revocation is recorded once it deleted the
+				// user's keys, found the user gone, or, for one IAM refuses by name and doesn't
+				// list, found management's own key no longer accepted (settleUnlisted): the
+				// user is gone, or someone with wider rights than the admin key's took it over,
+				// who can make keys no check sees. Until then, as for a user moved off the path,
+				// which keeps its keys, the key stays shown.
+				exists, existsErr := s.AWS.UserExists(ctx, admin, awskeys.Path(account.WorkspaceID.String()), user)
+				if existsErr != nil {
+					return existsErr
+				}
+				if !exists {
+					if revoked == nil {
+						if revoked, err = s.revokedUsers(ctx, account); err != nil {
+							return err
+						}
+					}
+					unseen[user] = true
+					l.gone[key] = revoked[user]
+					continue
+				}
+			}
+			if errors.Is(err, awskeys.ErrNotFound) {
+				l.gone[key] = true
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if slices.Contains(ids, id) {
+			if err := s.deleteExtraKey(ctx, l, account, admin, user, id); err != nil {
+				return err
+			}
+			ids = slices.DeleteFunc(slices.Clone(ids), func(other string) bool { return other == id })
+		}
+		l.gone[key] = true
+		listedKeys[user] = ids
+	}
+	return nil
+}
+
+// revokedUsers are the account's users whose keys management recorded revoked.
+func (s *Service) revokedUsers(ctx context.Context, account db.BackupStorageAccountRow) (map[string]bool, error) {
+	keys, err := s.Store.Queries.AccountBackupStorageKeys(ctx, db.AccountBackupStorageKeysParams{WorkspaceID: account.WorkspaceID, AccountID: account.ID})
+	revoked := map[string]bool{}
+	for _, k := range keys {
+		revoked[k.UserName] = k.State == "revoked"
+	}
+	return revoked, err
+}
+
+// deleteExtraKey deletes an access key management never made on one of its users. It is counted
+// first, so the deletion is shown even if nothing can be written once it is made, until a check
+// confirms the key gone; one whose deletion fails, and so may have been made, stays counted, and
+// a later check confirms it gone or deletes it. One AWS refused is taken back, as the key is still
+// there.
+func (s *Service) deleteExtraKey(ctx context.Context, l *accountListing, account db.BackupStorageAccountRow, admin awskeys.Credential, user, id string) error {
+	key := deletingKey(user, id)
+	if err := s.countDeletedKey(ctx, account, user, key, true); err != nil {
+		return err
+	}
+	if err := s.AWS.DeleteAccessKey(ctx, admin, user, id); err != nil {
+		if refused(err) {
+			err = errors.Join(err, s.countDeletedKey(ctx, account, user, key, false))
+		}
+		return err
+	}
+	l.gone[key] = true
+	return nil
+}
+
+// deletingKey is how a key being deleted is kept: its user's name, which IAM doesn't let hold a
+// slash, and its id.
+func deletingKey(user, id string) string { return user + "/" + id }
+
+func splitDeletingKey(key string) (user, id string, ok bool) {
+	i := strings.LastIndexByte(key, '/')
+	return key[:max(i, 0)], key[i+1:], i > 0 && i < len(key)-1
+}
+
+// countDeletedKey counts an extra access key, user/id, the check is about to delete, so it is
+// shown until a check confirms it gone, whether or not this check reports, or takes back one AWS
+// refused to delete (counted false). It is written even once the check's time is up, and needs
+// no workspace lock: the account's row lock orders it with a report (see
+// CountBackupStorageAccountDeletedKey). A count that can't be written fails the check in
+// management, before the key is deleted; a refusal that can't be taken back leaves the key
+// counted, and the log names its user.
+func (s *Service) countDeletedKey(ctx context.Context, account db.BackupStorageAccountRow, user, key string, counted bool) error {
+	count, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRecord)
+	defer cancel()
+	var err error
+	if counted {
+		err = s.Store.Queries.CountBackupStorageAccountDeletedKey(count, db.CountBackupStorageAccountDeletedKeyParams{WorkspaceID: account.WorkspaceID, ID: account.ID, Key: key})
+	} else {
+		err = s.Store.Queries.UncountBackupStorageAccountDeletedKey(count, db.UncountBackupStorageAccountDeletedKeyParams{WorkspaceID: account.WorkspaceID, ID: account.ID, Key: key})
+	}
+	if err == nil {
+		return nil
+	}
+	slog.Error("backup account check couldn't count an access key it deletes", "workspace", account.WorkspaceID, "account", account.ID, "user", user, "counted", counted, diagnostic.Failure(err))
+	return errors.Join(errAccountCount, err)
+}
+
+// errAccountCount marks a failure to count a deleted key, which is management's, whatever error
+// the database gave (see providerFailure).
+var errAccountCount = errors.New("counting a deleted access key")
+
+// refused is an AWS answer that it didn't make a call, rather than a failure to answer.
+func refused(err error) bool {
+	return errors.Is(err, awskeys.ErrCredential) || errors.Is(err, awskeys.ErrDenied)
+}
+
 // settleAccount records what a listing found, in the account's workspace's turn, and returns the
-// report: found users, latching those this installation's revoked servers held, and known keys
-// IAM no longer has or still has.
-func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.BackupStorageAccountRow, l accountListing) (accountReport, error) {
+// report: found users, latching those this installation's revoked servers held, known keys IAM no
+// longer has or still has, and the extra access keys it confirmed deleted.
+func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.BackupStorageAccountRow, l accountListing, deleted int) (accountReport, error) {
 	ws, q := account.WorkspaceID, db.New(tx)
-	report := accountReport{Found: []api.BackupStorageFoundUser{}, ExtraKeysDeleted: l.extra, Alert: l.extra > 0}
+	report := accountReport{Found: []api.BackupStorageFoundUser{}, ExtraKeysDeleted: deleted, Alert: deleted > 0}
 	servers, err := q.WorkspaceServerStates(ctx, ws)
 	if err != nil {
 		return report, err

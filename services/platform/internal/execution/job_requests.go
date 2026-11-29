@@ -39,22 +39,27 @@ func (s *Service) requestJob(ctx context.Context, tx pgx.Tx, args requestedJob, 
 	return s.requestJobs(ctx, tx, jobRequest{args, opts})
 }
 
-// jobRequest is a job that work asks for, with the options it is inserted with.
+// jobRequest is a job that work asks for, with the options it is inserted with. A requestedJob
+// is recorded as asked for too; any other unique job, such as a DNS job, which its own arguments
+// tell apart from the one running, is only inserted.
 type jobRequest struct {
-	args requestedJob
+	args river.JobArgs
 	opts *river.InsertOpts
 }
 
-// requestJobs asks for jobs to run now, in tx. A transaction asks for every job it needs in one
-// call, so that River inserts them in one batch, which uniqueOrder orders.
+// requestJobs asks for jobs to run now, in tx. A transaction asks for every unique job it needs in
+// one call, so that River inserts them in one batch, which uniqueOrder orders; a job that isn't
+// unique takes no slot, and may be inserted on its own. A batch names each job once.
 func (s *Service) requestJobs(ctx context.Context, tx pgx.Tx, jobs ...jobRequest) error {
-	if s.Queue == nil {
+	if s.Queue == nil || len(jobs) == 0 {
 		return nil
 	}
 	q, batch := db.New(tx), make([]river.InsertManyParams, 0, len(jobs))
 	for _, j := range jobs {
-		if err := q.InsertJobRequest(ctx, db.InsertJobRequestParams{Kind: j.args.Kind(), Subject: j.args.requestSubject()}); err != nil {
-			return err
+		if r, ok := j.args.(requestedJob); ok {
+			if err := q.InsertJobRequest(ctx, db.InsertJobRequestParams{Kind: r.Kind(), Subject: r.requestSubject()}); err != nil {
+				return err
+			}
 		}
 		batch = append(batch, river.InsertManyParams{Args: j.args, InsertOpts: j.opts})
 	}

@@ -3,14 +3,15 @@ INSERT INTO backup_storage_accounts(id,workspace_id,name,aws_account,admin_arn,b
 VALUES(@id,@workspace_id,@name,@aws_account,@admin_arn,@boundary,@encrypted_credential,sqlc.narg(key_rotation_days));
 
 -- name: ListBackupStorageAccounts :many
--- checking is a check asked for and not yet claimed, or one claimed within the lease, longer than
--- a check runs, that hasn't reported.
+-- checking is a check asked for and not yet claimed, or one claimed that hasn't reported, given
+-- its claim back or lapsed. extra_keys_pending are the keys checks are deleting.
 SELECT id,name,aws_account,admin_arn,boundary,generation,peers,key_rotation_days,reported_at,check_error,report,created_at,
-    (checked_at IS NULL OR (reported_claim < check_claim AND checked_at > clock_timestamp() - make_interval(secs => @lease_seconds::float8)))::bool AS checking
+    cardinality(deleting_keys)::integer AS extra_keys_pending,
+    (checked_at IS NULL OR (reported_claim < check_claim AND coalesce(lapses_at > clock_timestamp(),false)))::bool AS checking
 FROM backup_storage_accounts WHERE workspace_id = @workspace_id ORDER BY name,id LIMIT 100;
 
 -- name: BackupStorageAccount :one
-SELECT id,workspace_id,name,aws_account,admin_arn,boundary,generation,peers,encrypted_credential,report
+SELECT id,workspace_id,name,aws_account,admin_arn,boundary,generation,peers,encrypted_credential,report,deleting_keys
 FROM backup_storage_accounts WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: ReplaceBackupStorageAccountCredential :execrows
@@ -34,39 +35,105 @@ WHERE workspace_id = @workspace_id AND id = @id AND NOT (@peer::uuid = ANY(peers
 -- account's latest. A check that fails in management gives its claim back. One that can't, because
 -- it died or the database was away, lapses once the lease, longer than the job may run, passes
 -- without a report from that claim. A pass leaves out the accounts it has tried.
-UPDATE backup_storage_accounts SET checked_at=clock_timestamp(),check_claim=check_claim+1
-WHERE id=(SELECT a.id FROM backup_storage_accounts a
-    WHERE (a.checked_at IS NULL OR a.checked_at < clock_timestamp() - interval '1 day'
-        OR (a.reported_claim < a.check_claim AND a.checked_at < clock_timestamp() - make_interval(secs => @lease_seconds::float8)))
-      AND NOT a.id = ANY(@tried::uuid[])
-    ORDER BY a.checked_at NULLS FIRST,a.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id,check_claim;
+--
+-- An account asked for is checked once its last report is cooldown old, so however often checks
+-- are asked for, each account is checked at most once in that time. A report stamped more than
+-- the cooldown ahead of now, as one is once the clock has stepped back further than that, doesn't
+-- hold it back; a smaller step only lengthens the wait by the step. Only an unreported claim
+-- lapses, so a lapse time a previous release left on a claim it then reported is ignored.
+--
+-- The claim takes an account of the workspace whose turn came longest ago, or that has had none,
+-- and records the turn, so each workspace with a check due has one before any has a second, in a
+-- pass and across passes. Within a workspace, an account asked for goes first, then the one due
+-- longest.
+--
+-- Each of the three ways to be due is a range of one index, so a pass with nothing due reads
+-- none of the other accounts. They compare with now(), which an index can, unlike clock_timestamp();
+-- the claim is a statement of its own, so now() is when it began.
+WITH claimed AS (
+    UPDATE backup_storage_accounts SET checked_at=clock_timestamp(),check_claim=check_claim+1,
+        lapses_at=clock_timestamp() + make_interval(secs => @lease_seconds::float8)
+    WHERE id=(SELECT a.id FROM backup_storage_accounts a
+        LEFT JOIN backup_account_check_turns t ON t.workspace_id = a.workspace_id
+        WHERE ((a.checked_at IS NULL AND (a.reported_at IS NULL
+                  OR a.reported_at > now() + make_interval(secs => @cooldown_seconds::float8)
+                  OR a.reported_at <= now() - make_interval(secs => @cooldown_seconds::float8)))
+              OR a.checked_at < now() - interval '1 day'
+              OR (a.lapses_at < now() AND a.reported_claim < a.check_claim))
+          AND NOT a.id = ANY(@tried::uuid[])
+        ORDER BY t.served_at NULLS FIRST,a.checked_at NULLS FIRST,a.id
+        LIMIT 1 FOR UPDATE OF a SKIP LOCKED)
+    RETURNING workspace_id,id,check_claim
+), turn AS (
+    INSERT INTO backup_account_check_turns(workspace_id,served_at) SELECT workspace_id,clock_timestamp() FROM claimed
+    ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at
+)
+SELECT workspace_id,id,check_claim FROM claimed;
+
+-- name: LapseUnmarkedBackupStorageAccountClaims :exec
+-- unscoped: the account check sweeps every workspace. The previous release's claims have no
+-- lapses_at, and it lapsed one that hadn't reported once the lease had passed since checked_at.
+-- The check gives such claims that lease before its first pass since management started. Only one
+-- management process runs, so any it finds is one whose check died with the process before it.
+UPDATE backup_storage_accounts SET lapses_at = checked_at + make_interval(secs => @lease_seconds::float8)
+WHERE lapses_at IS NULL AND checked_at IS NOT NULL AND reported_claim < check_claim;
 
 -- name: RequestBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: HoldBackupStorageAccountClaim :one
--- Whether the check holding claim may record, locking the account while it does. Only a later
+-- Whether the check holding claim may record, locking the account while it does, and the extra
+-- access keys being deleted, of which its report carries those it confirmed gone. Only a later
 -- claim, whose check read IAM after this one, replaces it, whether that check is still running,
 -- has reported or has given its claim back. A request since leaves the claim standing, and the
 -- check still records; the check that answers the request reports after it.
-SELECT true FROM backup_storage_accounts
+SELECT deleting_keys FROM backup_storage_accounts
 WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim FOR UPDATE;
 
+-- name: CountBackupStorageAccountDeletedKey :exec
+-- A check is about to delete an extra access key, user/id. It is counted whichever claim the check
+-- holds, as a fact about the account, so it is shown until a check confirms it gone, even if this
+-- one never reports, and once, however many checks try. The account's row lock orders it with a
+-- report's hold, which reads the keys, and its record, which takes off those it confirmed gone.
+UPDATE backup_storage_accounts SET deleting_keys = CASE WHEN @key::text = ANY(deleting_keys) THEN deleting_keys
+    ELSE array_append(deleting_keys, @key::text) END
+WHERE workspace_id = @workspace_id AND id = @id;
+
+-- name: UncountBackupStorageAccountDeletedKey :exec
+-- AWS refused to delete a counted key, so it is still there and not being deleted.
+UPDATE backup_storage_accounts SET deleting_keys = array_remove(deleting_keys, @key::text)
+WHERE workspace_id = @workspace_id AND id = @id;
+
 -- name: RecordBackupStorageAccountCheck :exec
-UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp(),reported_claim = check_claim
+-- The report carries the keys being deleted that the check confirmed gone, read under the claim's
+-- hold, which are taken off; any it couldn't confirm, or counted since, stay. A check that failed
+-- at AWS while keys are being deleted, which may still work, is due again as one that failed in
+-- management is (see ReleaseBackupStorageAccountCheck), rather than a day on, unless a check has
+-- been asked for since; any other reaching AWS ends a run of failures. A failed check carries
+-- none, so the keys still being deleted are those the hold read.
+UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp(),reported_claim = check_claim,
+    lapses_at = NULL,deleting_keys = array(SELECT k FROM unnest(deleting_keys) k WHERE NOT k = ANY(@carried::text[])),
+    checked_at = CASE WHEN sqlc.narg(check_error)::text IS NULL OR cardinality(deleting_keys) = 0 OR checked_at IS NULL THEN checked_at
+        ELSE clock_timestamp() - interval '1 day' + make_interval(secs => least(60 * power(2, least(check_failures, 6)), 3600)) END,
+    check_failures = CASE WHEN sqlc.narg(check_error)::text IS NULL OR cardinality(deleting_keys) = 0 THEN 0 ELSE least(check_failures + 1, 1000) END
 WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND check_claim = @check_claim;
 
 -- name: ReleaseBackupStorageAccountCheck :exec
 -- A check that failed in management, or was stopped, gives its claim back unless a later claim
--- replaced it or it has reported, as a record whose commit failed only to answer may have. A stopped check is asked for again, as it was before it was claimed. A failure is
--- recorded on the account, keeping what the last check found, and the account is due again at
--- once, behind those due for longer, unless the owner has asked for a check since.
+-- replaced it or it has reported, as a record whose commit failed only to answer may have. A
+-- stopped check is asked for again, as it was before it was claimed. A failure is recorded on the
+-- account, keeping what the last check found, and the account is due again a minute on, then,
+-- after each failure in a row, twice as long, up to an hour, unless a check has been asked for
+-- since. A management failure that lasts is then tried hourly, with its alert raised, rather than
+-- at every pass.
 UPDATE backup_storage_accounts SET
-    checked_at = CASE WHEN sqlc.narg(check_error)::text IS NULL OR checked_at IS NULL THEN NULL ELSE clock_timestamp() - interval '1 day' END,
+    checked_at = CASE WHEN sqlc.narg(check_error)::text IS NULL OR checked_at IS NULL THEN NULL
+        ELSE clock_timestamp() - interval '1 day' + make_interval(secs => least(60 * power(2, least(check_failures, 6)), 3600)) END,
+    check_failures = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN check_failures ELSE least(check_failures + 1, 1000) END,
     check_error = coalesce(sqlc.narg(check_error)::text, check_error),
     reported_at = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_at ELSE clock_timestamp() END,
-    reported_claim = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_claim ELSE check_claim END
+    reported_claim = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_claim ELSE check_claim END,
+    lapses_at = NULL
 WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim AND reported_claim < check_claim;
 
 -- name: RevokingFoundBackupStorageKeys :many
@@ -392,12 +459,13 @@ UPDATE backup_storage_keys SET install_attempts = LEAST(install_attempts + CASE 
 WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: AlertingBackupStorageAccounts :many
--- The accounts whose latest check failed or found something the owner should look at.
+-- The accounts whose latest check failed or found something the owner should look at, or whose
+-- checks are deleting access keys, which may still work until a check confirms them gone.
 -- A found user whose revocation keeps failing is still a user management didn't make, and a key
 -- management holds whose revocation keeps failing may still work, as one whose user was moved off
 -- the workspace's path does. A key whose mint never finished holds a secret nobody has.
 SELECT a.id FROM backup_storage_accounts a
-WHERE a.workspace_id = @workspace_id AND (a.check_error IS NOT NULL OR COALESCE((a.report->>'alert')::bool,false)
+WHERE a.workspace_id = @workspace_id AND (a.check_error IS NOT NULL OR COALESCE((a.report->>'alert')::bool,false) OR cardinality(a.deleting_keys) > 0
     OR EXISTS(SELECT 1 FROM backup_storage_keys k WHERE k.workspace_id = a.workspace_id AND k.account_id = a.id
         AND k.state = 'revoking' AND k.attempts >= 3 AND (k.purpose = 'found' OR k.encrypted_secret IS NOT NULL)));
 

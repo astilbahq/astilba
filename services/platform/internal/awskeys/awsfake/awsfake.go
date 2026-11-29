@@ -48,6 +48,7 @@ type AWS struct {
 	objects  map[string]map[string][]byte
 	failures map[string][]string
 	calls    map[string]int
+	callers  map[string][]string
 	// Lag is how many requests an access key issued from now on fails with InvalidAccessKeyId
 	// before IAM has propagated it.
 	Lag    int
@@ -83,7 +84,7 @@ type key struct {
 
 // New starts a fake with no users and no buckets.
 func New() *AWS {
-	a := &AWS{users: map[string]*user{}, keys: map[string]*key{}, sessions: map[string]*key{}, admins: map[string]Admin{}, policies: map[string]string{}, buckets: map[string]string{}, objects: map[string]map[string][]byte{}, failures: map[string][]string{}, calls: map[string]int{}}
+	a := &AWS{users: map[string]*user{}, keys: map[string]*key{}, sessions: map[string]*key{}, admins: map[string]Admin{}, policies: map[string]string{}, buckets: map[string]string{}, objects: map[string]map[string][]byte{}, failures: map[string][]string{}, calls: map[string]int{}, callers: map[string][]string{}}
 	a.Server = httptest.NewServer(http.HandlerFunc(a.serve))
 	return a
 }
@@ -155,6 +156,13 @@ func (a *AWS) Calls(action string) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.calls[action]
+}
+
+// Callers names the user whose key made each call of action, in the order they came.
+func (a *AWS) Callers(action string) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.callers[action])
 }
 
 // Users lists the users under prefix.

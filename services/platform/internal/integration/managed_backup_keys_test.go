@@ -60,6 +60,9 @@ func newManagedAccount(t *testing.T, f *fixture, b *browser, ws uuid.UUID) manag
 		t.Fatal(err)
 	}
 	f.execution.AWS = client
+	// Tests check an account several times in a row; TestCheckRequestsAreMergedWithinTheCooldown
+	// keeps the cooldown.
+	f.execution.SetAccountCheckCooldown(0)
 	a := managedAccount{aws: fake, client: client, boundary: arn}
 	b.call("POST", "/api/v1/workspaces/"+ws.String()+"/backup-storage-accounts", map[string]any{"name": "Backups", "accessKeyId": admin.AccessKeyID, "secretAccessKey": admin.SecretAccessKey, "boundary": arn, "keyRotationDays": 90}, 201, &a.account)
 	return a
@@ -342,7 +345,9 @@ func TestAHandedOverKeyMovesWithItsWorkspace(t *testing.T) {
 
 	owner.call("POST", k.base+"/servers/"+k.first.server.String()+"/enrollment", nil, 201, nil)
 	owner.call("POST", k.base+"/servers/"+k.first.server.String()+"/revoke", nil, 204, nil)
+	// The revocation's own sweep may hold the key while this one runs.
 	runJob(t, to, keySweep{})
+	backupJobsIdle(t, to)
 	if users := k.aws.Users(awskeys.Path(k.ws.String())); len(users) != 0 {
 		t.Fatalf("revoking the server at its new installation left %v", users)
 	}

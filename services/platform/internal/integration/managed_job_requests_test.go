@@ -123,9 +123,15 @@ func arrive(t *testing.T, arrived <-chan struct{}, what string) {
 // again as it ends is inserted as it completes, so none can be between the two.
 func (k *keysFixture) idle(t *testing.T) {
 	t.Helper()
+	backupJobsIdle(t, k.f)
+}
+
+// backupJobsIdle is idle for f's installation.
+func backupJobsIdle(t *testing.T, f *fixture) {
+	t.Helper()
 	waitFor(t, "the key jobs didn't finish", 30*time.Second, func() bool {
 		var n int
-		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM river_job WHERE kind LIKE 'platform\_backup\_%' AND state IN ('available','running')`).Scan(&n); err != nil {
+		if err := f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM river_job WHERE kind LIKE 'platform\_backup\_%' AND state IN ('available','running')`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n == 0
