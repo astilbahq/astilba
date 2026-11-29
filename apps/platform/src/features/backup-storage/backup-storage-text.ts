@@ -3,8 +3,8 @@ import type { Schema } from "../../api/client";
 
 type Key = Schema["BackupStorageKey"];
 
-// The fixed codes management records for an AWS failure, an account check or a key's revocation
-// (docs/backups.md#managed-keys). The provider's own message is never recorded.
+// The fixed codes management records for an AWS failure, an account check or a key's revocation,
+// or a check that failed in management itself (docs/backups.md#managed-keys). The provider's own message is never recorded.
 const failures = {
   credential_refused: "credentialRefused",
   access_denied: "accessDenied",
@@ -18,6 +18,7 @@ const failures = {
   delete_conflict: "deleteConflict",
   not_listed: "notListed",
   moved_off_path: "movedOffPath",
+  management_failed: "managementFailed",
 } as const;
 
 // Turns a managed key's or storage account's machine values into plain words. Codes are an open
