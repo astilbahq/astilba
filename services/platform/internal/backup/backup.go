@@ -164,8 +164,9 @@ type Manifest struct {
 	DumpSettings map[string]string `json:"dumpSettings,omitempty"`
 	// ServerSettings are the backed-up server's value of each setting of
 	// domain.PostgresInitdb.Settings, which a restore's new cluster takes from its own initdb
-	// instead, less any the database's or a role's own setting hid from the dump's session: the
-	// dump carries the database's. Manifests written before they were recorded leave them out. As
+	// instead, or the maintenance role's own value, which no dump carries either, less any the
+	// database's setting or its role's setting in the database gave the dump's session: the dump
+	// carries those. Manifests written before they were recorded leave them out. As
 	// with DumpSettings, only a snapshot's own manifest holds them.
 	ServerSettings map[string]string `json:"serverSettings,omitempty"`
 }

@@ -232,31 +232,38 @@ func (e *Engine) upgradeLocaleCheck(ctx context.Context, db pgClient, a domain.A
 	return nil
 }
 
-// clientAuthenticationSQL reads, as one JSON object, the rules of the pg_hba.conf and pg_ident.conf
-// the server would read now, which only a superuser can see. The views parse the files afresh, so
-// an edit counts before the server reloads it, as it would for the isolated source, a fresh start;
-// a file one of them includes is read with it, and a line PostgreSQL can't parse comes with its
-// error. The keys are the fields' names, which the decoder matches exactly.
+// clientAuthenticationSQL reads, as one JSON object, the pg_hba.conf and pg_ident.conf the server
+// would read now and the rules it would parse from them, which only a superuser can see. The views
+// parse the files afresh, so an edit counts before the server reloads it, as it would for the
+// isolated source, a fresh start; a file one of them includes is read with it, and a line PostgreSQL
+// can't parse comes with its error. The keys are the fields' names, which the decoder matches
+// exactly.
 // inline-sql: reads a managed database's catalog, not the platform database.
 const clientAuthenticationSQL = `SELECT pg_catalog.json_build_object(
-	'hba', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Type', COALESCE(type, ''), 'Database', COALESCE(database::text, ''), 'User', COALESCE(user_name::text, ''), 'Address', COALESCE(address, ''), 'Netmask', COALESCE(netmask, ''), 'Method', COALESCE(auth_method, ''), 'Options', COALESCE(options::text, ''), 'Error', COALESCE(error, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules),
-	'ident', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Map', COALESCE(map_name, ''), 'System', COALESCE(sys_name, ''), 'User', COALESCE(pg_username, ''), 'Error', COALESCE(error, '')) ORDER BY map_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_ident_file_mappings))`
+	'HBAFile', pg_catalog.current_setting('hba_file'), 'IdentFile', pg_catalog.current_setting('ident_file'),
+	'HBAText', pg_catalog.pg_read_file(pg_catalog.current_setting('hba_file')), 'IdentText', pg_catalog.pg_read_file(pg_catalog.current_setting('ident_file')),
+	'HBA', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Type', COALESCE(type, ''), 'Database', COALESCE(database::text, ''), 'User', COALESCE(user_name::text, ''), 'Address', COALESCE(address, ''), 'Netmask', COALESCE(netmask, ''), 'Method', COALESCE(auth_method, ''), 'Options', COALESCE(options::text, ''), 'File', COALESCE(file_name, ''), 'Error', COALESCE(error, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules),
+	'Ident', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Map', COALESCE(map_name, ''), 'System', COALESCE(sys_name, ''), 'User', COALESCE(pg_username, ''), 'File', COALESCE(file_name, ''), 'Error', COALESCE(error, '')) ORDER BY map_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_ident_file_mappings))`
 
 // clientAuthentication is what clientAuthenticationSQL reads.
 type clientAuthentication struct {
-	HBA []struct {
+	HBAFile, IdentFile, HBAText, IdentText string
+	HBA                                    []struct {
 		domain.PostgresHBARule `json:",inline"`
-		Error                  string
-	} `json:"hba"`
+		File, Error            string
+	}
 	Ident []struct {
 		domain.PostgresIdentMap `json:",inline"`
-		Error                   string
-	} `json:"ident"`
+		File, Error             string
+	}
 }
 
 // readClientAuthentication reads the server's client authentication rules, as the superuser a
-// maintains the database as, and names each file whose rules aren't want's, or that has a line
-// PostgreSQL can't parse.
+// maintains the database as, and names each file whose rules aren't want's. The views drop a
+// token's quotes, so a quoted "all", a database, user or host named all, reads as the keyword all;
+// and they show what an included file or one a rule names with @ holds without saying so. So a
+// file with a quoted token or an @ outside its comments, one that includes another, or one with a
+// line PostgreSQL can't parse is named too: the image writes none of those.
 func (e *Engine) readClientAuthentication(ctx context.Context, db pgClient, a domain.Application, want domain.PostgresInitdb) ([]string, error) {
 	raw, err := e.pgQuery(ctx, db, a, clientAuthenticationSQL)
 	var read clientAuthentication
@@ -265,28 +272,36 @@ func (e *Engine) readClientAuthentication(ctx context.Context, db pgClient, a do
 	}
 	var differ []string
 	hba := make([]domain.PostgresHBARule, len(read.HBA))
+	plain := plainAuthenticationFile(read.HBAText)
 	for i, rule := range read.HBA {
-		if rule.Error != "" {
-			hba = nil
-			break
-		}
+		plain = plain && rule.Error == "" && rule.File == read.HBAFile
 		hba[i] = rule.PostgresHBARule
 	}
-	if hba == nil || !slices.Equal(hba, want.HBA) {
+	if !plain || !slices.Equal(hba, want.HBA) {
 		differ = append(differ, "pg_hba.conf")
 	}
 	ident := make([]domain.PostgresIdentMap, len(read.Ident))
+	plain = plainAuthenticationFile(read.IdentText)
 	for i, m := range read.Ident {
-		if m.Error != "" {
-			ident = nil
-			break
-		}
+		plain = plain && m.Error == "" && m.File == read.IdentFile
 		ident[i] = m.PostgresIdentMap
 	}
-	if ident == nil || !slices.Equal(ident, want.Ident) {
+	if !plain || !slices.Equal(ident, want.Ident) {
 		differ = append(differ, "pg_ident.conf")
 	}
 	return differ, nil
+}
+
+// plainAuthenticationFile is whether an authentication file has no double quote and no @ outside
+// its comments, which begin at a # outside quotes and end with the line.
+func plainAuthenticationFile(text string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if strings.ContainsAny(line, "\"@") {
+			return false
+		}
+	}
+	return true
 }
 
 // upgradeAuthenticationCheck refuses an upgrade whose new cluster would silently replace the

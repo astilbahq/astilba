@@ -196,6 +196,30 @@ func nativeBackupJourney(t *testing.T, e *Engine, p deployment.Plan, password st
 			t.Error(err)
 		}
 	}()
+	// The server's own lc_monetary, which a restore's new cluster takes from its initdb instead, is
+	// named in the restore's note (PLAT-634).
+	for _, statement := range []string{"ALTER SYSTEM SET lc_monetary = 'C'", "SELECT pg_reload_conf()"} {
+		if _, err = e.pgQuery(ctx, pgClient{container: c.ID}, a, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The server takes a reload a moment after it's asked to.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		out, err := e.pgQuery(ctx, pgClient{container: c.ID}, a, "SHOW lc_monetary")
+		if err == nil && strings.TrimSpace(string(out)) == "C" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server didn't take lc_monetary: %q %v", out, err)
+		}
+	}
+	defer func() {
+		for _, statement := range []string{"ALTER SYSTEM RESET lc_monetary", "SELECT pg_reload_conf()"} {
+			if _, err := e.pgQuery(ctx, pgClient{container: c.ID}, a, statement); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
 	in := backup.Installation{Policy: policy, Destination: backup.Destination{ID: policy.DestinationID, Name: "External recovery fixture", Kind: "filesystem", Root: root}, Access: backup.Access{Password: "native-repository-password-canary"}}
 	if r := deliver(command(backup.Command{Action: "install", Installation: in, RunID: uuid.New(), TargetID: uuid.New()})); r.State != "succeeded" {
 		t.Fatalf("install ended %s: %s", r.State, r.Note)
@@ -246,6 +270,9 @@ func nativeBackupJourney(t *testing.T, e *Engine, p deployment.Plan, password st
 	restored := s.Runs[len(s.Runs)-1]
 	if !restored.Verified || restored.State != "succeeded" || restored.TargetID != target || restored.RestoreRoles != domain.PostgresOwner {
 		t.Fatalf("restore not verified in the owner model: %+v", restored)
+	}
+	if !strings.HasSuffix(restored.Note, serverSettingsNote([]string{"lc_monetary"})) {
+		t.Fatalf("the restore's note doesn't name the server's lc_monetary: %q", restored.Note)
 	}
 	if _, err = e.volumePath(ctx, policy, target); err != nil {
 		t.Fatal(err)

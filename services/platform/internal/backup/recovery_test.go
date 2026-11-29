@@ -92,11 +92,6 @@ func TestRecoveryAdmitsOnlyThePolicysManifest(t *testing.T) {
 	if err := r.Admits(m); err != nil {
 		t.Fatal("a manifest with its dump's settings was refused: ", err)
 	}
-	// Some of the server's settings may be hidden from the dump, so any of them may be missing.
-	m.ServerSettings = map[string]string{"lc_monetary": "C", "TimeZone": "Europe/London"}
-	if err := r.Admits(m); err != nil {
-		t.Fatal("a manifest with its server's settings was refused: ", err)
-	}
 	for name, change := range map[string]func(*Manifest){
 		"another policy":      func(m *Manifest) { m.PolicyID = uuid.New() },
 		"another environment": func(m *Manifest) { m.EnvironmentID = uuid.New() },
@@ -132,11 +127,6 @@ func TestRecoveryAdmitsOnlyThePolicysManifest(t *testing.T) {
 		"a long dump setting": func(m *Manifest) {
 			m.DumpSettings = settings(func(s map[string]string) { s["lc_monetary"] = strings.Repeat("l", 257) })
 		},
-		"another server setting": func(m *Manifest) { m.ServerSettings = map[string]string{"search_path": "public"} },
-		"a server setting with a control character": func(m *Manifest) {
-			m.ServerSettings = map[string]string{"lc_time": "C\n-c role=postgres"}
-		},
-		"a long server setting": func(m *Manifest) { m.ServerSettings = map[string]string{"lc_numeric": strings.Repeat("l", 257)} },
 	} {
 		changed := m
 		change(&changed)

@@ -231,12 +231,13 @@ INSERT INTO public.stamped VALUES ('2026-06-01 12:00:00+00', 'stamped');`)
 
 	// A cluster from before the owner model whose initdb took locale variables or TZ keeps their
 	// values, which a restore's new cluster takes from its own initdb instead, so its backup records
-	// them and the restore's note names those this server gives other values. One the database's
-	// own setting hides from the dump comes with the dump, and isn't recorded (PLAT-634).
+	// them and the restore's note names those this server gives other values. So is the value the
+	// database user's role sets for itself, which no dump carries. One the database's own setting
+	// gives comes with the dump, and isn't recorded (PLAT-634).
 	t.Run("a legacy server's locale settings are named", func(t *testing.T) {
 		legacy := current
 		legacy.env = []string{"LC_MONETARY=C", "LC_NUMERIC=C", "TZ=Europe/London"}
-		_, _, m, err := backUp(t, legacy, "ALTER DATABASE app SET lc_numeric = 'C';")
+		_, _, m, err := backUp(t, legacy, "ALTER DATABASE app SET lc_numeric = 'C'; ALTER ROLE app SET lc_time = 'C';")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -246,11 +247,11 @@ INSERT INTO public.stamped VALUES ('2026-06-01 12:00:00+00', 'stamped');`)
 			recorded[setting[0]] = setting[1]
 		}
 		delete(recorded, "lc_numeric")
-		recorded["lc_monetary"], recorded["TimeZone"] = "C", "Europe/London"
+		recorded["lc_monetary"], recorded["lc_time"], recorded["TimeZone"] = "C", "C", "Europe/London"
 		if !maps.Equal(m.ServerSettings, recorded) {
 			t.Fatalf("the backup recorded %v, not %v", m.ServerSettings, recorded)
 		}
-		if changed := changedServerSettings(m, release); !slices.Equal(changed, []string{"lc_monetary", "TimeZone"}) {
+		if changed := changedServerSettings(m, release); !slices.Equal(changed, []string{"lc_monetary", "lc_time", "TimeZone"}) {
 			t.Fatalf("the restore would name %v", changed)
 		}
 		_, _, m, err = backUp(t, current, "")

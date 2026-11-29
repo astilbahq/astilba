@@ -249,13 +249,19 @@ func nativeUpgradeLocaleRefusals(t *testing.T, e *Engine, helper pgClient, sourc
 		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err == nil || err.Error() != authentication+"pg_hba.conf and pg_ident.conf"+reapply {
 			t.Fatalf("a cluster whose pg_hba.conf and pg_ident.conf changed wasn't refused by name: %v", err)
 		}
-		write(hbaFile.path, append(slices.Clone(hbaFile.written), "# a comment\n"...))
+		// The image's last rule with its keywords quoted, which name a database and a host called
+		// all, reads in pg_hba_file_rules as the image's own (PLAT-648).
+		write(hbaFile.path, []byte(strings.Replace(string(hbaFile.written), "\nhost all all all scram-sha-256", "\nhost \"all\" all \"all\" scram-sha-256", 1)))
+		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err == nil || err.Error() != authentication+"pg_hba.conf and pg_ident.conf"+reapply {
+			t.Fatalf("a cluster whose pg_hba.conf quotes the image's keywords wasn't refused by name: %v", err)
+		}
+		write(hbaFile.path, append(slices.Clone(hbaFile.written), "# a \"quoted\" comment\n"...))
 		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err == nil || err.Error() != authentication+"pg_ident.conf"+reapply {
 			t.Fatalf("a cluster whose pg_ident.conf maps a user wasn't refused by name: %v", err)
 		}
 		write(identFile.path, identFile.written)
 		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err != nil {
-			t.Fatal("a cluster whose authentication files were put back, but for a comment, was refused:", err)
+			t.Fatal("a cluster whose authentication files were put back, but for a comment with quotes, was refused:", err)
 		}
 		for _, statement := range []string{"DROP DATABASE app WITH (FORCE)", "CREATE DATABASE app TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'"} {
 			if _, err = e.pgQuery(ctx, cluster, maintenance, statement); err != nil {
