@@ -3,6 +3,7 @@ package integration
 import (
 	"encoding/json/v2"
 	"testing"
+	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/deployment"
@@ -39,14 +40,20 @@ func TestPreviewDatabaseMovesOffAReleaseRetiredBeforeItDeploys(t *testing.T) {
 	resolved = resolved.WithHash()
 	execSQL(t, h.hungBuild, "INSERT INTO visual_plans(id,workspace_id,environment_id,plan,host_review) VALUES($1,$2,$3,$4,false)", plan, h.ws, env, claimBytes(t, resolved))
 	execSQL(t, h.hungBuild, "UPDATE execution_operations SET state='succeeded' WHERE id=$1", operation)
-	// One pass drops the plan, and the next promotes the build again.
-	if again := previewPass(t, h, preview); again.State != "deploying" || again.Note != "Preparing the preview again on the current PostgreSQL release." {
-		t.Fatal("the preview did not drop the plan refused when applied", again.State, again.Note)
-	}
-	previewPass(t, h, preview)
-	var next *uuid.UUID
-	if err := h.f.st.Pool.QueryRow(t.Context(), "SELECT plan_id FROM preview_requests WHERE id=$1", preview.Id).Scan(&next); err != nil || next == nil || *next == plan {
-		t.Fatal("the preview did not prepare another plan", next, err)
+	// One pass drops the plan, and the next promotes the build again. The dropped plan leaves the
+	// request due, so a sweep may take either step before an announced pass.
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		var next *uuid.UUID
+		if err := h.f.st.Pool.QueryRow(t.Context(), "SELECT plan_id FROM preview_requests WHERE id=$1", preview.Id).Scan(&next); err != nil {
+			t.Fatal(err)
+		}
+		if next != nil && *next != plan {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the preview did not prepare another plan")
+		}
+		h.pullRequestHook(t)
 	}
 	var applied int
 	if err := h.f.st.Pool.QueryRow(t.Context(), "SELECT count(*) FROM execution_operations WHERE visual_plan_id=$1", plan).Scan(&applied); err != nil || applied != 0 {
