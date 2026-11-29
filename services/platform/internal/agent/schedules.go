@@ -410,15 +410,16 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 	} else {
 		err = e.backupSnapshot(runCtx, s, &r)
 	}
-	return e.endRun(ctx, runCtx, s, index, r, snapshot, cleared, err)
+	return e.endRun(ctx, runCtx, s, index, r, snapshot, restored, err)
 }
 
 // endRun settles run r, s.Runs[index], whose work ended with err, and whose command's context was
 // ctx and its own runCtx, either of which may have ended since. A restore's run restored
-// snapshot. A restore that refused its database warns that the database may have been
-// compromised, whatever else ended its run: the refusal is the run's outcome even when a cancel,
-// the run's time limit or the agent stopping lands just after it.
-func (e *Engine) endRun(ctx, runCtx context.Context, s *scheduleState, index int, r backup.Run, snapshot string, cleared []clusterSetting, err error) error {
+// snapshot, and restored ends its note: what the restore says the restored database lacks. A
+// restore that refused its database warns that the database may have been compromised, whatever
+// else ended its run: the refusal is the run's outcome even when a cancel, the run's time limit or
+// the agent stopping lands just after it.
+func (e *Engine) endRun(ctx, runCtx context.Context, s *scheduleState, index int, r backup.Run, snapshot, restored string, err error) error {
 	compromised := errors.As(err, new(clusterRefusal))
 	if err != nil && ctx.Err() != nil && settleUnstarted(s, time.Now().UTC()) {
 		// A run stopped before its first effect changed nothing.
