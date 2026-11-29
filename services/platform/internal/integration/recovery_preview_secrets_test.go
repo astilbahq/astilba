@@ -204,7 +204,8 @@ func TestRecoveryEndsAPreviewThatEndedBeforeTheWindow(t *testing.T) {
 // A preview recovery ends releases its hostnames, ports and volumes as its cleanup did, so a
 // primary's ingress plan on its host no longer names it, and so does one the database already had
 // ended whose host is no longer revoked. On a revoked host they stay listed, as revoking the host
-// left them, since the host may still have them. An open preview keeps its own.
+// left them, since the host may still have them. Recovery ends that preview as revoking its host
+// does, so the owner is still told to rotate its secrets. An open preview keeps its own.
 func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 	var previews seededPreviews
 	var host, onRevoked, onRevokedRequest, earlier uuid.UUID
@@ -276,5 +277,12 @@ func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 		if claimCounter(t, r.f, claims, r.ws, env) != 1 || claimCounter(t, r.f, volumes, r.ws, env) != 1 {
 			t.Fatal("recovery released the hostname or volume of", held)
 		}
+	}
+	if claimCounter(t, r.f, `SELECT count(*) FROM preview_requests WHERE id=$1 AND NOT released_by_revocation AND note LIKE '%ended before its window%'`, previews.requests[0]) != 1 {
+		t.Fatal("the preview recovery ended on a healthy host doesn't say why")
+	}
+	// As revoking its host would have left it: its note tells the owner to rotate its secrets.
+	if claimCounter(t, r.f, `SELECT count(*) FROM preview_requests WHERE id=$1 AND released_by_revocation AND note LIKE '%host was revoked%rotate those secrets%'`, onRevokedRequest) != 1 {
+		t.Fatal("the preview recovery ended on a revoked host lost its revocation warning")
 	}
 }

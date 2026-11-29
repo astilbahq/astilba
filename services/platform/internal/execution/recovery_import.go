@@ -257,10 +257,10 @@ func (s *Service) RecoverCrossHost(ctx context.Context, in RecoveryImport) (_ Re
 	}
 	// Its routes and volumes are released too, as its cleanup releases them, except on a revoked
 	// host, which keeps them as revoking it does.
-	if err = q.ReleaseEndedPreviewRouteClaims(ctx, in.WorkspaceID); err != nil {
+	if err = q.ReleaseEndedPreviewRouteClaims(ctx, db.ReleaseEndedPreviewRouteClaimsParams{WorkspaceID: in.WorkspaceID}); err != nil {
 		return out, err
 	}
-	if err = q.ReleaseEndedPreviewVolumes(ctx, in.WorkspaceID); err != nil {
+	if err = q.ReleaseEndedPreviewVolumes(ctx, db.ReleaseEndedPreviewVolumesParams{WorkspaceID: in.WorkspaceID}); err != nil {
 		return out, err
 	}
 	if err = portability.StoreRecoveredHistory(ctx, tx, in.WorkspaceID, source.History); err != nil {
