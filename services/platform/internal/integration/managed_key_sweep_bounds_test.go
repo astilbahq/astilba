@@ -818,3 +818,37 @@ func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
 		t.Fatal("the held destination's re-mint wasn't queued once its write ended")
 	}
 }
+
+// The latch of expired mints takes at most 1,000 keys a statement, those whose deadline passed
+// longest ago first, so however many a restart left, each pass makes progress within its part.
+func TestTheExpiredMintLatchTakesTheOldestThousandAtATime(t *testing.T) {
+	k := newKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	k.run(t, keySweep{})
+	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,mint_deadline)
+		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-expired-'||g,'minting',clock_timestamp() - make_interval(mins => g)
+		FROM backup_storage_keys k,generate_series(1,1001) g WHERE k.id=$1`, d.Keys[0].Id); err != nil {
+		t.Fatal(err)
+	}
+	newest := func() string {
+		t.Helper()
+		var state string
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT state FROM backup_storage_keys WHERE user_name='astilba-expired-1'`).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	for _, want := range []int64{1000, 1} {
+		latch, cancel := context.WithTimeout(ctx, 5*time.Second)
+		n, err := k.f.st.Queries.LatchExpiredMintingKeys(latch)
+		cancel()
+		if err != nil || n != want {
+			t.Fatalf("the latch latched %d expired keys, want %d: %v", n, want, err)
+		}
+		if state := newest(); want == 1000 && state != "minting" || want == 1 && state != "revoking" {
+			t.Fatalf("after latching %d keys the most recently expired one is %s", n, state)
+		}
+	}
+}

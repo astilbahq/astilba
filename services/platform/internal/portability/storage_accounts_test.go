@@ -1,6 +1,7 @@
 package portability
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"os"
 	"slices"
@@ -146,10 +147,19 @@ func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 		}
 	}
 	setValue(key, "installs", installs)
-	// An export never holds a key still minting, which the sweep latches across workspaces.
+	// An export never holds a key still minting, which the sweep latches across workspaces,
+	// however the archive spells the state.
 	setValue(key, "state", "minting")
 	if decodes() {
 		t.Error("a key still minting was accepted")
+	}
+	key["state"] = jsontext.Value(`"\` + `u006dinting"`)
+	if decodes() {
+		t.Errorf("a key still minting, spelt %s, was accepted", key["state"])
+	}
+	setValue(key, "state", "revoked")
+	if !decodes() {
+		t.Error("a revoked key was refused")
 	}
 	setValue(key, "state", nil)
 	for _, bad := range []any{"x", 1.5, MaxCounter + 1} {

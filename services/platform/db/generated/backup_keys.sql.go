@@ -1031,7 +1031,7 @@ WITH expired AS MATERIALIZED (
     FOR UPDATE OF k SKIP LOCKED
 )
 UPDATE backup_storage_keys k SET state='revoking',last_error=COALESCE(k.last_error,'timeout'),next_attempt_at=clock_timestamp()
-FROM latched l WHERE k.id = l.id AND k.state = 'minting' AND k.mint_deadline <= clock_timestamp()
+FROM latched l WHERE k.id = l.id
 `
 
 // unscoped: a key still minting past its deadline was left by a mint that stopped before it could

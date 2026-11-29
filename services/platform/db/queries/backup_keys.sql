@@ -126,7 +126,7 @@ WITH expired AS MATERIALIZED (
     FOR UPDATE OF k SKIP LOCKED
 )
 UPDATE backup_storage_keys k SET state='revoking',last_error=COALESCE(k.last_error,'timeout'),next_attempt_at=clock_timestamp()
-FROM latched l WHERE k.id = l.id AND k.state = 'minting' AND k.mint_deadline <= clock_timestamp();
+FROM latched l WHERE k.id = l.id;
 
 -- name: LatchServerBackupStorageKeys :many
 -- A revoked server's keys, except those handed over at its current revocation.
