@@ -383,16 +383,10 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 		return errors.New("unsupported extension version")
 	}
 
-	raw, err = e.pgQuery(ctx, db, a, serverSettingsSQL)
+	// The database user's own sessions read them, with the helper's options, which set none of them.
+	raw, err = e.dataOutput(ctx, db, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", a.Postgres.Username, "-d", a.Postgres.Database, "-c", serverSettingsSQL)
 	if err != nil || json.Unmarshal(raw, &m.ServerSettings) != nil {
-		return errors.New("cannot read the database's server settings")
-	}
-	// The values are only compared with a release's, so any text can be recorded; the bound keeps
-	// the manifest within what a restore reads, which a locale name of any length could pass.
-	for _, value := range m.ServerSettings {
-		if len(value) > 256 {
-			return errors.New("the database's server has a locale or time zone setting longer than a backup can record")
-		}
+		return errors.New("cannot read the database's server settings in a session as its user")
 	}
 	m.Image = image
 	m.Database = a.Postgres.Database
@@ -401,11 +395,10 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 }
 
 // serverSettingsSQL reads the value of each setting of PostgresInitdb.Settings, which a restore's
-// new cluster takes from its own initdb, that a session of the database reads from the server or
-// from its role's own setting, which no dump carries either; before the owner model that role is
-// the database user. A value the database's setting, or its role's setting in the database, gives
-// is left out: the dump carries those, and the restore names any it leaves out. No option the
-// agent's sessions set touches these settings.
+// new cluster takes from its own initdb, that a session of the database's user reads from the
+// server or from the user's own role setting, which no dump carries either. A value the
+// database's setting, or the user's setting in the database, gives is left out: the dump carries
+// those, and the restore names any it leaves out.
 var serverSettingsSQL = func() string {
 	names := make([]string, 0, 7)
 	for _, setting := range (domain.PostgresInitdb{}).Settings() {

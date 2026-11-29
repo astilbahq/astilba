@@ -241,7 +241,8 @@ func clearedNote(settings []clusterSetting) string {
 }
 
 // changedServerSettings names, in the order Settings lists them, the settings m records the
-// backed-up server giving a value other than the one release's initdb gives the restored cluster.
+// backed-up database's user had, from its server or its own role setting, other than the one
+// release's initdb gives the restored cluster.
 // A dump carries only the database's own settings, so the restored database reads the new server's
 // value. A manifest from before backups recorded the server's settings names none.
 func changedServerSettings(m backup.Manifest, release domain.PostgresRelease) []string {
@@ -254,9 +255,9 @@ func changedServerSettings(m backup.Manifest, release domain.PostgresRelease) []
 	return changed
 }
 
-// serverSettingsNote tells an owner which of the backed-up server's settings the restored
-// database's server gives other values, and how the database can have the old ones again. It names
-// settings, never their values.
+// serverSettingsNote tells an owner which settings the restored database's server gives other values
+// than the backed-up database's user had, from its server or its own role setting, and how the
+// database can have the old ones again. It names settings, never their values.
 func serverSettingsNote(names []string) string {
 	if len(names) == 0 {
 		return ""
@@ -265,11 +266,11 @@ func serverSettingsNote(names []string) string {
 	if len(names) > 1 {
 		named = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 	}
-	differ, them, values := "differ", "them", "values"
+	other, them, values := "other values of", "them", "values"
 	if len(names) == 1 {
-		differ, them, values = "differs", "it", "value"
+		other, them, values = "another", "it", "value"
 	}
-	note := " The backed-up server's " + named + " " + differ + " from this server's, which the restored database now has: set " + them + " for the database with ALTER DATABASE ... SET where the application needs the old " + values
+	note := " The backed-up database's user had " + other + " " + named + " than this server gives the restored database: set " + them + " with ALTER DATABASE ... SET where the application needs the old " + values
 	if slices.Contains(names, "lc_messages") {
 		note += "; lc_messages needs the superuser"
 	}

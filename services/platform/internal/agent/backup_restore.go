@@ -165,7 +165,7 @@ func (e *Engine) snapshotManifest(ctx context.Context, in backup.Installation, s
 // with the archive before it returns. A logical restore runs in the database's own release, which
 // it returns, and the target is recorded as written by that release. It also returns what the
 // restore's note says the restored database lacks: database settings its user can't choose, and the
-// backed-up server's settings this server gives other values.
+// settings this server gives other values than the backed-up database's user had.
 func (e *Engine) restoreArchive(ctx context.Context, in backup.Installation, run, target uuid.UUID, snapshot, archive string, m backup.Manifest, credential string, begin func() error) (string, domain.PostgresRelease, error) {
 	// Reserve headroom for the downloaded archive and expanded database, retaining
 	// both old and new volumes. Refuse unknown capacity rather than assuming room.

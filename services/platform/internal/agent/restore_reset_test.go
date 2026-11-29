@@ -101,7 +101,7 @@ func TestSettingNameMatchesAsTheServerDoes(t *testing.T) {
 	}
 }
 
-// A restore names the backed-up server's settings the restored database's server gives other values,
+// A restore names the settings the restored database's server gives other values than the backed-up database's user had,
 // never the values, and says how the database can have them again (PLAT-634).
 func TestServerSettingsNoteNamesWhatTheRestoreChanged(t *testing.T) {
 	release, _ := domain.PostgresReleaseOf(domain.PostgresImage)
@@ -118,17 +118,17 @@ func TestServerSettingsNoteNamesWhatTheRestoreChanged(t *testing.T) {
 		t.Fatalf("a manifest without the server's settings changed %v", changed)
 	}
 	monetary := map[string]string{"lc_monetary": "C", "lc_time": release.Initdb.Time}
-	if note := serverSettingsNote(changedServerSettings(backup.Manifest{ServerSettings: monetary}, release)); note != " The backed-up server's lc_monetary differs from this server's, which the restored database now has: set it for the database with ALTER DATABASE ... SET where the application needs the old value." {
+	if note := serverSettingsNote(changedServerSettings(backup.Manifest{ServerSettings: monetary}, release)); note != " The backed-up database's user had another lc_monetary than this server gives the restored database: set it with ALTER DATABASE ... SET where the application needs the old value." {
 		t.Fatalf("the note is %q", note)
 	}
 	for name := range all {
 		all[name] = "other"
 	}
 	note := serverSettingsNote(changedServerSettings(backup.Manifest{ServerSettings: all}, release))
-	if note != " The backed-up server's lc_messages, lc_monetary, lc_numeric, lc_time, DateStyle, default_text_search_config and TimeZone differ from this server's, which the restored database now has: set them for the database with ALTER DATABASE ... SET where the application needs the old values; lc_messages needs the superuser." {
+	if note != " The backed-up database's user had other values of lc_messages, lc_monetary, lc_numeric, lc_time, DateStyle, default_text_search_config and TimeZone than this server gives the restored database: set them with ALTER DATABASE ... SET where the application needs the old values; lc_messages needs the superuser." {
 		t.Fatalf("the note is %q", note)
 	}
-	if strings.Contains(note, "other") || len(note) > serverSettingsNoteLimit || len(recoveredNote)+clearedNoteLimit+serverSettingsNoteLimit > 1024 {
+	if len(note) > serverSettingsNoteLimit || len(recoveredNote)+clearedNoteLimit+serverSettingsNoteLimit > 1024 {
 		t.Fatalf("the notes take %d, %d and %d bytes", len(recoveredNote), clearedNoteLimit, len(note))
 	}
 	if serverSettingsNote(nil) != "" {

@@ -27,6 +27,20 @@ func (e *Engine) restic(ctx context.Context, in backup.Installation, dir string,
 // errResticVersion is resticTo's refusal to run anything but the pinned restic.
 var errResticVersion = errors.New("supported restic version required")
 
+// writeManifest writes m as dir's manifest.json, and returns what it wrote. It refuses one longer
+// than a restore reads, which a database's server could give it, so no snapshot is kept that no
+// restore can read.
+func writeManifest(dir string, m backup.Manifest) ([]byte, error) {
+	raw, err := stablejson.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > backup.MaxManifestBytes {
+		return nil, errors.New("the backup's manifest is longer than a restore reads")
+	}
+	return raw, os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600)
+}
+
 // resticTo runs restic against the installation's repository, writing its standard output to out.
 func (e *Engine) resticTo(ctx context.Context, in backup.Installation, dir string, out io.Writer, args ...string) error {
 	cli := e.ResticCLI
@@ -172,8 +186,7 @@ func (e *Engine) backupSnapshot(ctx context.Context, s *scheduleState, r *backup
 	if err != nil {
 		return err
 	}
-	raw, _ := stablejson.Marshal(m)
-	if err = os.WriteFile(filepath.Join(stage, "manifest.json"), raw, 0600); err != nil {
+	if _, err = writeManifest(stage, m); err != nil {
 		return err
 	}
 	e.point("backup-uploading")
