@@ -20,8 +20,10 @@
     "checked": "Last checked {{date}}.",
     "notChecked": "Not checked yet.",
     "checkFailed": "The latest check failed: {{reason}}",
-    "extraKeys_one": "The latest check found {{count}} access key that management didn’t make on one of its users, and deleted it. Someone holding the admin key may have made it.",
-    "extraKeys_other": "The latest check found {{count}} access keys that management didn’t make on its users, and deleted them. Someone holding the admin key may have made them.",
+    "extraKeys_one": "The latest check that completed confirmed that {{count}} access key management didn’t make, found on one of its users, has been deleted. Someone holding the admin key may have made it.",
+    "extraKeys_other": "The latest check that completed confirmed that {{count}} access keys management didn’t make, found on its users, have been deleted. Someone holding the admin key may have made them.",
+    "deletingKeys_one": "A check found {{count}} access key that management didn’t make on one of its users, and is deleting it. It may still work until a check confirms it’s gone. Someone holding the admin key may have made it.",
+    "deletingKeys_other": "Checks found {{count}} access keys that management didn’t make on its users, and are deleting them. They may still work until a check confirms they’re gone. Someone holding the admin key may have made them.",
     "check": "Check now",
     "checking": "Checking…",
     "peers": "Peer installations",
@@ -152,7 +154,7 @@
     "deleteConflict": "AWS won’t delete the user while something else is attached to it, such as a console password, an MFA device, a group or another policy. Management keeps it denied all access meanwhile. Remove those in the AWS console so management can delete it.",
     "notListed": "AWS refused the request for the user, and doesn’t list it under the workspace’s path, which is how IAM can answer for a user that no longer exists. Management counts it revoked once the user, if it existed, would be listed.",
     "movedOffPath": "The user is no longer under the workspace’s path, so the admin key can’t change it, but AWS still accepts its key. Someone with wider IAM rights moved it. Delete the user in the AWS console, or move it back so management can revoke it.",
-    "managementFailed": "Management couldn’t finish the check. It tries again shortly, and its logs say why.",
+    "managementFailed": "Management couldn’t finish the check. It tries again after a minute, then less often while it keeps failing, up to once an hour. Its logs give the kind of failure.",
     "other": "Failure code {{code}}."
   }
 }

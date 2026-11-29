@@ -131,7 +131,7 @@ func (s *Service) CreateBackupStorageAccount(ctx context.Context, p store.Princi
 	defer func() { done(sealed) }()
 	err = s.scope(ctx, p, ws, ownerSettings, "backup.account.create", account, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
+		rows, err := q.ListBackupStorageAccounts(ctx, ws)
 		if err != nil {
 			return err
 		}
@@ -230,7 +230,7 @@ func (s *Service) BackupStorageAccounts(ctx context.Context, p store.Principal, 
 		if err != nil {
 			return err
 		}
-		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
+		rows, err := q.ListBackupStorageAccounts(ctx, ws)
 		if err != nil {
 			return err
 		}
@@ -359,7 +359,7 @@ func accountView(ws, installation uuid.UUID, row db.ListBackupStorageAccountsRow
 	if peers == nil {
 		peers = []uuid.UUID{}
 	}
-	return api.BackupStorageAccount{Id: row.ID, Name: row.Name, AwsAccount: row.AwsAccount, AdminArn: row.AdminArn, Boundary: row.Boundary, Path: awskeys.Path(ws.String()), InstallationId: installation, Generation: row.Generation, Peers: peers, KeyRotationDays: rotationDaysView(row.KeyRotationDays), CheckedAt: row.ReportedAt, Checking: row.Checking, CheckError: textPointer(row.CheckError), FoundUsers: report.Found, ExtraKeysDeleted: report.ExtraKeysDeleted}, nil
+	return api.BackupStorageAccount{Id: row.ID, Name: row.Name, AwsAccount: row.AwsAccount, AdminArn: row.AdminArn, Boundary: row.Boundary, Path: awskeys.Path(ws.String()), InstallationId: installation, Generation: row.Generation, Peers: peers, KeyRotationDays: rotationDaysView(row.KeyRotationDays), CheckedAt: row.ReportedAt, Checking: row.Checking, CheckError: textPointer(row.CheckError), FoundUsers: report.Found, ExtraKeysDeleted: report.ExtraKeysDeleted, ExtraKeysPending: int(row.ExtraKeysPending)}, nil
 }
 
 // rotationDays is an account's key_rotation_days, or NULL for none. The contract bounds it.
@@ -404,9 +404,13 @@ func (s *Service) SetBackupStorageKeyRotation(ctx context.Context, p store.Princ
 	return s.backupStorageAccount(ctx, p, ws, account)
 }
 
-// CheckBackupStorageAccount asks for the account check to run on the next pass.
+// CheckBackupStorageAccount asks for the account check to run on the next pass. A check asked for
+// while one is waiting joins it, and an account is checked at most once in accountCheckCooldown,
+// however often checks are asked for (see ClaimDueBackupStorageAccountCheck).
 func (s *Service) CheckBackupStorageAccount(ctx context.Context, p store.Principal, ws, account uuid.UUID) error {
-	return s.scope(ctx, p, ws, workspaceAccess{Write: true, Owner: true}, "backup.account.check", account, func(tx pgx.Tx) error {
+	// A check uses the account's admin credential at AWS and can delete access keys, as the
+	// owner's other changes to the account do, so it needs the owner's identity confirmed recently.
+	return s.scope(ctx, p, ws, ownerSettings, "backup.account.check", account, func(tx pgx.Tx) error {
 		if _, err := db.New(tx).BackupStorageAccount(ctx, db.BackupStorageAccountParams{WorkspaceID: ws, ID: account}); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NotFound
 		} else if err != nil {
@@ -458,7 +462,7 @@ func (s *Service) RevokeFoundBackupStorageUser(ctx context.Context, p store.Prin
 	key := uuid.New()
 	return s.scope(ctx, p, ws, ownerSettings, "backup.key.revoke", key, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
+		rows, err := q.ListBackupStorageAccounts(ctx, ws)
 		if err != nil {
 			return err
 		}
@@ -520,7 +524,7 @@ func (s *Service) AcknowledgeFoundBackupStorageUser(ctx context.Context, p store
 	ack := uuid.New()
 	return s.scope(ctx, p, ws, ownerSettings, "backup.key.acknowledge", ack, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
+		rows, err := q.ListBackupStorageAccounts(ctx, ws)
 		if err != nil {
 			return err
 		}

@@ -2059,7 +2059,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Asks for the account check to run again now. */
+        /** @description Asks for the account check to run again now. A check asked for while one is waiting joins it, and an account is checked at most once a minute, so one asked for sooner starts at the first pass after that minute. Needs recent authentication. */
         post: operations["CheckBackupStorageAccount"];
         delete?: never;
         options?: never;
@@ -5029,8 +5029,10 @@ export interface components {
             /** @description Why the latest account check failed, as a fixed code. */
             checkError: string | null;
             foundUsers: components["schemas"]["BackupStorageFoundUser"][];
-            /** @description Access keys the latest check found on minted users that management never made, and deleted. */
+            /** @description Access keys that checks found on minted users that management never made and deleted, which the latest check that completed confirmed gone. */
             extraKeysDeleted: number;
+            /** @description Access keys that checks found on minted users that management never made and set out to delete, which no check that completed has yet confirmed gone, so they may still work. A check that fails at AWS while any remain is tried again after a minute, then less often while it keeps failing, up to once an hour. */
+            extraKeysPending: number;
         };
         /** @description A storage key management minted for a managed destination. */
         BackupStorageKey: {

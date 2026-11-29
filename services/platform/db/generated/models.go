@@ -144,6 +144,11 @@ type AutomationCredential struct {
 	RevokedAt     *time.Time `json:"revoked_at"`
 }
 
+type BackupAccountCheckTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ServedAt    time.Time `json:"served_at"`
+}
+
 type BackupCutover struct {
 	WorkspaceID   uuid.UUID `json:"workspace_id"`
 	EnvironmentID uuid.UUID `json:"environment_id"`
@@ -238,6 +243,9 @@ type BackupStorageAccount struct {
 	KeyRotationDays     pgtype.Int4 `json:"key_rotation_days"`
 	CheckClaim          int64       `json:"check_claim"`
 	ReportedClaim       int64       `json:"reported_claim"`
+	DeletingKeys        []string    `json:"deleting_keys"`
+	CheckFailures       int32       `json:"check_failures"`
+	LapsesAt            *time.Time  `json:"lapses_at"`
 }
 
 type BackupStorageAcknowledgement struct {

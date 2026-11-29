@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,9 +168,10 @@ func TestOwnersAskingForTheCheckAndSweepAtOnceDontDeadlock(t *testing.T) {
 
 // A check that fails in management, here because the account's sealed credential can't be
 // opened, shows why on the account rather than checking for ten minutes, and raises its alert.
-// The pass still checks the other accounts before it fails, and the job tries the account again
-// within moments.
-func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
+// The pass still checks the other accounts, and ends without failing: the account is tried again
+// a minute on, then, while it keeps failing, twice as long after each failure, up to an hour. A
+// check asked for once management can open the credential again reports, and ends the run.
+func TestACheckThatFailsInManagementIsShownAndBacksOff(t *testing.T) {
 	k := newKeysFixture(t)
 	// Another workspace's account, which the same pass checks.
 	ws := k.b.createWorkspaceWithoutMFARequirement("Second").Id
@@ -198,27 +198,13 @@ func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
 	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM river_job WHERE kind=$1 ORDER BY id DESC LIMIT 1`, accountCheck{}.Kind()).Scan(&job); err != nil {
 		t.Fatal(err)
 	}
-	// The pass checks the other account, leaves the failed one alone, and fails: by the time its
-	// failure is recorded, the other account has reported.
-	waitFor(t, "the pass didn't end in failure", 30*time.Second, func() bool {
-		var failures int
-		var reported bool
-		if err := k.f.st.Pool.QueryRow(ctx, `SELECT coalesce(array_length(errors,1),0),(SELECT reported_at>$3 FROM backup_storage_accounts WHERE id=$2) FROM river_job WHERE id=$1`, job, second.Id, before).Scan(&failures, &reported); err != nil {
+	waitFor(t, "the pass didn't end", 30*time.Second, func() bool {
+		var state string
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT state FROM river_job WHERE id=$1`, job).Scan(&state); err != nil {
 			t.Fatal(err)
 		}
-		if failures > 0 && !reported {
-			t.Fatal("the pass failed before checking the other account")
-		}
-		return failures > 0
+		return state == "completed"
 	})
-	// The pass tried the failed account once, rather than again each time it was released.
-	var message string
-	if err := k.f.st.Pool.QueryRow(ctx, `SELECT errors[1]->>'error' FROM river_job WHERE id=$1`, job).Scan(&message); err != nil {
-		t.Fatal(err)
-	}
-	if n := strings.Count(message, k.account.Id.String()); n != 1 {
-		t.Fatalf("the pass tried the failed account %d times: %s", n, message)
-	}
 	accounts := func() map[uuid.UUID]api.BackupStorageAccount {
 		out := map[uuid.UUID]api.BackupStorageAccount{}
 		for _, base := range []string{k.base, otherBase} {
@@ -230,26 +216,54 @@ func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
 		}
 		return out
 	}
-	var got map[uuid.UUID]api.BackupStorageAccount
-	waitFor(t, "the failed check wasn't shown", 30*time.Second, func() bool {
-		got = accounts()
-		failed := got[k.account.Id]
-		return !failed.Checking && failed.CheckError != nil && *failed.CheckError == "management_failed"
-	})
-	if checked := got[second.Id]; checked.Checking || checked.CheckError != nil {
+	got := accounts()
+	if failed := got[k.account.Id]; failed.Checking || failed.CheckError == nil || *failed.CheckError != "management_failed" {
+		t.Fatalf("the failed check shows %+v", failed)
+	}
+	if checked := got[second.Id]; checked.Checking || checked.CheckError != nil || checked.CheckedAt == nil || !checked.CheckedAt.After(before) {
 		t.Fatalf("the other account shows %+v", checked)
 	}
 	alertSweep(t, k.f, k.ws)
 	if !accountAlerting(t, k.b, k.base, k.account.Id) {
 		t.Fatal("a check that failed in management raised no alert")
 	}
+	// retry is how many checks in a row have failed, and how long until the account is due again.
+	retry := func() (int, time.Duration) {
+		t.Helper()
+		var failures int
+		var wait float64
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT check_failures,extract(epoch FROM checked_at + interval '1 day' - clock_timestamp()) FROM backup_storage_accounts WHERE id=$1`, k.account.Id).Scan(&failures, &wait); err != nil {
+			t.Fatal(err)
+		}
+		return failures, time.Duration(wait * float64(time.Second))
+	}
+	// The pass tried the failed account once, rather than again each time it was released.
+	if failures, wait := retry(); failures != 1 || wait < 30*time.Second || wait > 65*time.Second {
+		t.Fatalf("after one failure: %d failures, due in %s", failures, wait)
+	}
+	// Due again and failing again, it waits twice as long.
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=checked_at-interval '1 hour' WHERE id=$1`, k.account.Id)
+	runJob(t, k.f, accountCheck{})
+	if failures, wait := retry(); failures != 2 || wait < 90*time.Second || wait > 125*time.Second {
+		t.Fatalf("after two failures: %d failures, due in %s", failures, wait)
+	}
+	k.exec(t, `UPDATE backup_storage_accounts SET check_failures=20,checked_at=checked_at-interval '1 hour' WHERE id=$1`, k.account.Id)
+	runJob(t, k.f, accountCheck{})
+	if failures, wait := retry(); failures != 21 || wait < 55*time.Minute || wait > time.Hour+5*time.Second {
+		t.Fatalf("after many failures: %d failures, due in %s", failures, wait)
+	}
 
-	// Once management can open the credential again, the job's retry checks the account.
+	// Once management can open the credential again, a check asked for reports, and the next
+	// failure would be tried again a minute on.
 	k.exec(t, `UPDATE backup_storage_accounts SET encrypted_credential=$2 WHERE id=$1`, k.account.Id, sealed)
-	waitFor(t, "the failed check wasn't tried again", 90*time.Second, func() bool {
+	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	waitFor(t, "the account asked for again wasn't checked", 30*time.Second, func() bool {
 		a := accounts()[k.account.Id]
 		return !a.Checking && a.CheckError == nil
 	})
+	if failures, _ := retry(); failures != 0 {
+		t.Fatalf("a report left %d failures counted", failures)
+	}
 	alertSweep(t, k.f, k.ws)
 	if accountAlerting(t, k.b, k.base, k.account.Id) {
 		t.Fatal("a clean check left the alert firing")
@@ -283,14 +297,14 @@ func TestAnUnreportedClaimLapsesAfterItsLease(t *testing.T) {
 		}
 		return at
 	}
-	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '5 minutes',check_claim=check_claim+1 WHERE id=$1`, k.account.Id)
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '5 minutes',lapses_at=now()+interval '5 minutes',check_claim=check_claim+1 WHERE id=$1`, k.account.Id)
 	young := reported()
 	runJob(t, k.f, accountCheck{})
 	if !reported().Equal(young) || !storageAccountNow(t, k.b, k.base).Checking {
 		t.Fatal("a claim within its lease was taken from its check")
 	}
 	// Its last report is stamped later than the claim, as it is once the clock has stepped back.
-	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '11 minutes',check_claim=check_claim+1,reported_at=now()+interval '1 hour' WHERE id=$1`, k.account.Id)
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '11 minutes',lapses_at=now()-interval '1 minute',check_claim=check_claim+1,reported_at=now()+interval '1 hour' WHERE id=$1`, k.account.Id)
 	lapsed := reported()
 	// Another pass, such as the one the workers run at start, may claim the account before this
 	// one, which then finds nothing due and finishes while that check is still under way.

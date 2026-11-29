@@ -145,12 +145,13 @@ func (q *Queries) AddBackupStorageAccountPeer(ctx context.Context, arg AddBackup
 
 const alertingBackupStorageAccounts = `-- name: AlertingBackupStorageAccounts :many
 SELECT a.id FROM backup_storage_accounts a
-WHERE a.workspace_id = $1 AND (a.check_error IS NOT NULL OR COALESCE((a.report->>'alert')::bool,false)
+WHERE a.workspace_id = $1 AND (a.check_error IS NOT NULL OR COALESCE((a.report->>'alert')::bool,false) OR cardinality(a.deleting_keys) > 0
     OR EXISTS(SELECT 1 FROM backup_storage_keys k WHERE k.workspace_id = a.workspace_id AND k.account_id = a.id
         AND k.state = 'revoking' AND k.attempts >= 3 AND (k.purpose = 'found' OR k.encrypted_secret IS NOT NULL)))
 `
 
-// The accounts whose latest check failed or found something the owner should look at.
+// The accounts whose latest check failed or found something the owner should look at, or whose
+// checks are deleting access keys, which may still work until a check confirms them gone.
 // A found user whose revocation keeps failing is still a user management didn't make, and a key
 // management holds whose revocation keeps failing may still work, as one whose user was moved off
 // the workspace's path does. A key whose mint never finished holds a secret nobody has.
@@ -216,7 +217,7 @@ func (q *Queries) BackupDestinationKeyState(ctx context.Context, arg BackupDesti
 }
 
 const backupStorageAccount = `-- name: BackupStorageAccount :one
-SELECT id,workspace_id,name,aws_account,admin_arn,boundary,generation,peers,encrypted_credential,report
+SELECT id,workspace_id,name,aws_account,admin_arn,boundary,generation,peers,encrypted_credential,report,deleting_keys
 FROM backup_storage_accounts WHERE workspace_id = $1 AND id = $2
 `
 
@@ -236,6 +237,7 @@ type BackupStorageAccountRow struct {
 	Peers               []uuid.UUID `json:"peers"`
 	EncryptedCredential []byte      `json:"encrypted_credential"`
 	Report              []byte      `json:"report"`
+	DeletingKeys        []string    `json:"deleting_keys"`
 }
 
 func (q *Queries) BackupStorageAccount(ctx context.Context, arg BackupStorageAccountParams) (BackupStorageAccountRow, error) {
@@ -252,6 +254,7 @@ func (q *Queries) BackupStorageAccount(ctx context.Context, arg BackupStorageAcc
 		&i.Peers,
 		&i.EncryptedCredential,
 		&i.Report,
+		&i.DeletingKeys,
 	)
 	return i, err
 }
@@ -302,18 +305,31 @@ func (q *Queries) BackupStorageKey(ctx context.Context, arg BackupStorageKeyPara
 }
 
 const claimDueBackupStorageAccountCheck = `-- name: ClaimDueBackupStorageAccountCheck :one
-UPDATE backup_storage_accounts SET checked_at=clock_timestamp(),check_claim=check_claim+1
-WHERE id=(SELECT a.id FROM backup_storage_accounts a
-    WHERE (a.checked_at IS NULL OR a.checked_at < clock_timestamp() - interval '1 day'
-        OR (a.reported_claim < a.check_claim AND a.checked_at < clock_timestamp() - make_interval(secs => $1::float8)))
-      AND NOT a.id = ANY($2::uuid[])
-    ORDER BY a.checked_at NULLS FIRST,a.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id,check_claim
+WITH claimed AS (
+    UPDATE backup_storage_accounts SET checked_at=clock_timestamp(),check_claim=check_claim+1,
+        lapses_at=clock_timestamp() + make_interval(secs => $1::float8)
+    WHERE id=(SELECT a.id FROM backup_storage_accounts a
+        LEFT JOIN backup_account_check_turns t ON t.workspace_id = a.workspace_id
+        WHERE ((a.checked_at IS NULL AND (a.reported_at IS NULL
+                  OR a.reported_at > now() + make_interval(secs => $2::float8)
+                  OR a.reported_at <= now() - make_interval(secs => $2::float8)))
+              OR a.checked_at < now() - interval '1 day'
+              OR (a.lapses_at < now() AND a.reported_claim < a.check_claim))
+          AND NOT a.id = ANY($3::uuid[])
+        ORDER BY t.served_at NULLS FIRST,a.checked_at NULLS FIRST,a.id
+        LIMIT 1 FOR UPDATE OF a SKIP LOCKED)
+    RETURNING workspace_id,id,check_claim
+), turn AS (
+    INSERT INTO backup_account_check_turns(workspace_id,served_at) SELECT workspace_id,clock_timestamp() FROM claimed
+    ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at
+)
+SELECT workspace_id,id,check_claim FROM claimed
 `
 
 type ClaimDueBackupStorageAccountCheckParams struct {
-	LeaseSeconds float64     `json:"lease_seconds"`
-	Tried        []uuid.UUID `json:"tried"`
+	LeaseSeconds    float64     `json:"lease_seconds"`
+	CooldownSeconds float64     `json:"cooldown_seconds"`
+	Tried           []uuid.UUID `json:"tried"`
 }
 
 type ClaimDueBackupStorageAccountCheckRow struct {
@@ -328,8 +344,23 @@ type ClaimDueBackupStorageAccountCheckRow struct {
 // account's latest. A check that fails in management gives its claim back. One that can't, because
 // it died or the database was away, lapses once the lease, longer than the job may run, passes
 // without a report from that claim. A pass leaves out the accounts it has tried.
+//
+// An account asked for is checked once its last report is cooldown old, so however often checks
+// are asked for, each account is checked at most once in that time. A report stamped more than
+// the cooldown ahead of now, as one is once the clock has stepped back further than that, doesn't
+// hold it back; a smaller step only lengthens the wait by the step. Only an unreported claim
+// lapses, so a lapse time a previous release left on a claim it then reported is ignored.
+//
+// The claim takes an account of the workspace whose turn came longest ago, or that has had none,
+// and records the turn, so each workspace with a check due has one before any has a second, in a
+// pass and across passes. Within a workspace, an account asked for goes first, then the one due
+// longest.
+//
+// Each of the three ways to be due is a range of one index, so a pass with nothing due reads
+// none of the other accounts. They compare with now(), which an index can, unlike clock_timestamp();
+// the claim is a statement of its own, so now() is when it began.
 func (q *Queries) ClaimDueBackupStorageAccountCheck(ctx context.Context, arg ClaimDueBackupStorageAccountCheckParams) (ClaimDueBackupStorageAccountCheckRow, error) {
-	row := q.db.QueryRow(ctx, claimDueBackupStorageAccountCheck, arg.LeaseSeconds, arg.Tried)
+	row := q.db.QueryRow(ctx, claimDueBackupStorageAccountCheck, arg.LeaseSeconds, arg.CooldownSeconds, arg.Tried)
 	var i ClaimDueBackupStorageAccountCheckRow
 	err := row.Scan(&i.WorkspaceID, &i.ID, &i.CheckClaim)
 	return i, err
@@ -515,6 +546,27 @@ type ClearServerBackupRemintsParams struct {
 // no longer stands.
 func (q *Queries) ClearServerBackupRemints(ctx context.Context, arg ClearServerBackupRemintsParams) error {
 	_, err := q.db.Exec(ctx, clearServerBackupRemints, arg.WorkspaceID, arg.ServerID)
+	return err
+}
+
+const countBackupStorageAccountDeletedKey = `-- name: CountBackupStorageAccountDeletedKey :exec
+UPDATE backup_storage_accounts SET deleting_keys = CASE WHEN $1::text = ANY(deleting_keys) THEN deleting_keys
+    ELSE array_append(deleting_keys, $1::text) END
+WHERE workspace_id = $2 AND id = $3
+`
+
+type CountBackupStorageAccountDeletedKeyParams struct {
+	Key         string    `json:"key"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// A check is about to delete an extra access key, user/id. It is counted whichever claim the check
+// holds, as a fact about the account, so it is shown until a check confirms it gone, even if this
+// one never reports, and once, however many checks try. The account's row lock orders it with a
+// report's hold, which reads the keys, and its record, which takes off those it confirmed gone.
+func (q *Queries) CountBackupStorageAccountDeletedKey(ctx context.Context, arg CountBackupStorageAccountDeletedKeyParams) error {
+	_, err := q.db.Exec(ctx, countBackupStorageAccountDeletedKey, arg.Key, arg.WorkspaceID, arg.ID)
 	return err
 }
 
@@ -756,7 +808,7 @@ func (q *Queries) HandOverServerBackupStorageKeys(ctx context.Context, arg HandO
 }
 
 const holdBackupStorageAccountClaim = `-- name: HoldBackupStorageAccountClaim :one
-SELECT true FROM backup_storage_accounts
+SELECT deleting_keys FROM backup_storage_accounts
 WHERE workspace_id = $1 AND id = $2 AND check_claim = $3 FOR UPDATE
 `
 
@@ -766,15 +818,16 @@ type HoldBackupStorageAccountClaimParams struct {
 	CheckClaim  int64     `json:"check_claim"`
 }
 
-// Whether the check holding claim may record, locking the account while it does. Only a later
+// Whether the check holding claim may record, locking the account while it does, and the extra
+// access keys being deleted, of which its report carries those it confirmed gone. Only a later
 // claim, whose check read IAM after this one, replaces it, whether that check is still running,
 // has reported or has given its claim back. A request since leaves the claim standing, and the
 // check still records; the check that answers the request reports after it.
-func (q *Queries) HoldBackupStorageAccountClaim(ctx context.Context, arg HoldBackupStorageAccountClaimParams) (bool, error) {
+func (q *Queries) HoldBackupStorageAccountClaim(ctx context.Context, arg HoldBackupStorageAccountClaimParams) ([]string, error) {
 	row := q.db.QueryRow(ctx, holdBackupStorageAccountClaim, arg.WorkspaceID, arg.ID, arg.CheckClaim)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
+	var deleting_keys []string
+	err := row.Scan(&deleting_keys)
+	return deleting_keys, err
 }
 
 const insertBackupStorageAccount = `-- name: InsertBackupStorageAccount :exec
@@ -959,6 +1012,20 @@ func (q *Queries) KeyPendingInstalls(ctx context.Context, arg KeyPendingInstalls
 		return nil, err
 	}
 	return items, nil
+}
+
+const lapseUnmarkedBackupStorageAccountClaims = `-- name: LapseUnmarkedBackupStorageAccountClaims :exec
+UPDATE backup_storage_accounts SET lapses_at = checked_at + make_interval(secs => $1::float8)
+WHERE lapses_at IS NULL AND checked_at IS NOT NULL AND reported_claim < check_claim
+`
+
+// unscoped: the account check sweeps every workspace. The previous release's claims have no
+// lapses_at, and it lapsed one that hadn't reported once the lease had passed since checked_at.
+// The check gives such claims that lease before its first pass since management started. Only one
+// management process runs, so any it finds is one whose check died with the process before it.
+func (q *Queries) LapseUnmarkedBackupStorageAccountClaims(ctx context.Context, leaseSeconds float64) error {
+	_, err := q.db.Exec(ctx, lapseUnmarkedBackupStorageAccountClaims, leaseSeconds)
+	return err
 }
 
 const latchBackupStorageKey = `-- name: LatchBackupStorageKey :execrows
@@ -1151,35 +1218,32 @@ func (q *Queries) LatchSupersededDestinationKeys(ctx context.Context, arg LatchS
 
 const listBackupStorageAccounts = `-- name: ListBackupStorageAccounts :many
 SELECT id,name,aws_account,admin_arn,boundary,generation,peers,key_rotation_days,reported_at,check_error,report,created_at,
-    (checked_at IS NULL OR (reported_claim < check_claim AND checked_at > clock_timestamp() - make_interval(secs => $1::float8)))::bool AS checking
-FROM backup_storage_accounts WHERE workspace_id = $2 ORDER BY name,id LIMIT 100
+    cardinality(deleting_keys)::integer AS extra_keys_pending,
+    (checked_at IS NULL OR (reported_claim < check_claim AND coalesce(lapses_at > clock_timestamp(),false)))::bool AS checking
+FROM backup_storage_accounts WHERE workspace_id = $1 ORDER BY name,id LIMIT 100
 `
 
-type ListBackupStorageAccountsParams struct {
-	LeaseSeconds float64   `json:"lease_seconds"`
-	WorkspaceID  uuid.UUID `json:"workspace_id"`
-}
-
 type ListBackupStorageAccountsRow struct {
-	ID              uuid.UUID   `json:"id"`
-	Name            string      `json:"name"`
-	AwsAccount      string      `json:"aws_account"`
-	AdminArn        string      `json:"admin_arn"`
-	Boundary        string      `json:"boundary"`
-	Generation      int64       `json:"generation"`
-	Peers           []uuid.UUID `json:"peers"`
-	KeyRotationDays pgtype.Int4 `json:"key_rotation_days"`
-	ReportedAt      *time.Time  `json:"reported_at"`
-	CheckError      pgtype.Text `json:"check_error"`
-	Report          []byte      `json:"report"`
-	CreatedAt       time.Time   `json:"created_at"`
-	Checking        bool        `json:"checking"`
+	ID               uuid.UUID   `json:"id"`
+	Name             string      `json:"name"`
+	AwsAccount       string      `json:"aws_account"`
+	AdminArn         string      `json:"admin_arn"`
+	Boundary         string      `json:"boundary"`
+	Generation       int64       `json:"generation"`
+	Peers            []uuid.UUID `json:"peers"`
+	KeyRotationDays  pgtype.Int4 `json:"key_rotation_days"`
+	ReportedAt       *time.Time  `json:"reported_at"`
+	CheckError       pgtype.Text `json:"check_error"`
+	Report           []byte      `json:"report"`
+	CreatedAt        time.Time   `json:"created_at"`
+	ExtraKeysPending int32       `json:"extra_keys_pending"`
+	Checking         bool        `json:"checking"`
 }
 
-// checking is a check asked for and not yet claimed, or one claimed within the lease, longer than
-// a check runs, that hasn't reported.
-func (q *Queries) ListBackupStorageAccounts(ctx context.Context, arg ListBackupStorageAccountsParams) ([]ListBackupStorageAccountsRow, error) {
-	rows, err := q.db.Query(ctx, listBackupStorageAccounts, arg.LeaseSeconds, arg.WorkspaceID)
+// checking is a check asked for and not yet claimed, or one claimed that hasn't reported, given
+// its claim back or lapsed. extra_keys_pending are the keys checks are deleting.
+func (q *Queries) ListBackupStorageAccounts(ctx context.Context, workspaceID uuid.UUID) ([]ListBackupStorageAccountsRow, error) {
+	rows, err := q.db.Query(ctx, listBackupStorageAccounts, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -1200,6 +1264,7 @@ func (q *Queries) ListBackupStorageAccounts(ctx context.Context, arg ListBackupS
 			&i.CheckError,
 			&i.Report,
 			&i.CreatedAt,
+			&i.ExtraKeysPending,
 			&i.Checking,
 		); err != nil {
 			return nil, err
@@ -1283,23 +1348,35 @@ func (q *Queries) RecordBackupRemintFailure(ctx context.Context, arg RecordBacku
 }
 
 const recordBackupStorageAccountCheck = `-- name: RecordBackupStorageAccountCheck :exec
-UPDATE backup_storage_accounts SET check_error = $1,report = $2,reported_at = clock_timestamp(),reported_claim = check_claim
-WHERE workspace_id = $3 AND id = $4 AND generation = $5 AND check_claim = $6
+UPDATE backup_storage_accounts SET check_error = $1,report = $2,reported_at = clock_timestamp(),reported_claim = check_claim,
+    lapses_at = NULL,deleting_keys = array(SELECT k FROM unnest(deleting_keys) k WHERE NOT k = ANY($3::text[])),
+    checked_at = CASE WHEN $1::text IS NULL OR cardinality(deleting_keys) = 0 OR checked_at IS NULL THEN checked_at
+        ELSE clock_timestamp() - interval '1 day' + make_interval(secs => least(60 * power(2, least(check_failures, 6)), 3600)) END,
+    check_failures = CASE WHEN $1::text IS NULL OR cardinality(deleting_keys) = 0 THEN 0 ELSE least(check_failures + 1, 1000) END
+WHERE workspace_id = $4 AND id = $5 AND generation = $6 AND check_claim = $7
 `
 
 type RecordBackupStorageAccountCheckParams struct {
 	CheckError  pgtype.Text `json:"check_error"`
 	Report      []byte      `json:"report"`
+	Carried     []string    `json:"carried"`
 	WorkspaceID uuid.UUID   `json:"workspace_id"`
 	ID          uuid.UUID   `json:"id"`
 	Generation  int64       `json:"generation"`
 	CheckClaim  int64       `json:"check_claim"`
 }
 
+// The report carries the keys being deleted that the check confirmed gone, read under the claim's
+// hold, which are taken off; any it couldn't confirm, or counted since, stay. A check that failed
+// at AWS while keys are being deleted, which may still work, is due again as one that failed in
+// management is (see ReleaseBackupStorageAccountCheck), rather than a day on, unless a check has
+// been asked for since; any other reaching AWS ends a run of failures. A failed check carries
+// none, so the keys still being deleted are those the hold read.
 func (q *Queries) RecordBackupStorageAccountCheck(ctx context.Context, arg RecordBackupStorageAccountCheckParams) error {
 	_, err := q.db.Exec(ctx, recordBackupStorageAccountCheck,
 		arg.CheckError,
 		arg.Report,
+		arg.Carried,
 		arg.WorkspaceID,
 		arg.ID,
 		arg.Generation,
@@ -1479,10 +1556,13 @@ func (q *Queries) RelatchRevokedBackupStorageKey(ctx context.Context, arg Relatc
 
 const releaseBackupStorageAccountCheck = `-- name: ReleaseBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET
-    checked_at = CASE WHEN $1::text IS NULL OR checked_at IS NULL THEN NULL ELSE clock_timestamp() - interval '1 day' END,
+    checked_at = CASE WHEN $1::text IS NULL OR checked_at IS NULL THEN NULL
+        ELSE clock_timestamp() - interval '1 day' + make_interval(secs => least(60 * power(2, least(check_failures, 6)), 3600)) END,
+    check_failures = CASE WHEN $1::text IS NULL THEN check_failures ELSE least(check_failures + 1, 1000) END,
     check_error = coalesce($1::text, check_error),
     reported_at = CASE WHEN $1::text IS NULL THEN reported_at ELSE clock_timestamp() END,
-    reported_claim = CASE WHEN $1::text IS NULL THEN reported_claim ELSE check_claim END
+    reported_claim = CASE WHEN $1::text IS NULL THEN reported_claim ELSE check_claim END,
+    lapses_at = NULL
 WHERE workspace_id = $2 AND id = $3 AND check_claim = $4 AND reported_claim < check_claim
 `
 
@@ -1494,9 +1574,12 @@ type ReleaseBackupStorageAccountCheckParams struct {
 }
 
 // A check that failed in management, or was stopped, gives its claim back unless a later claim
-// replaced it or it has reported, as a record whose commit failed only to answer may have. A stopped check is asked for again, as it was before it was claimed. A failure is
-// recorded on the account, keeping what the last check found, and the account is due again at
-// once, behind those due for longer, unless the owner has asked for a check since.
+// replaced it or it has reported, as a record whose commit failed only to answer may have. A
+// stopped check is asked for again, as it was before it was claimed. A failure is recorded on the
+// account, keeping what the last check found, and the account is due again a minute on, then,
+// after each failure in a row, twice as long, up to an hour, unless a check has been asked for
+// since. A management failure that lasts is then tried hourly, with its alert raised, rather than
+// at every pass.
 func (q *Queries) ReleaseBackupStorageAccountCheck(ctx context.Context, arg ReleaseBackupStorageAccountCheckParams) error {
 	_, err := q.db.Exec(ctx, releaseBackupStorageAccountCheck,
 		arg.CheckError,
@@ -1817,6 +1900,23 @@ func (q *Queries) UnacknowledgedPeerBackupStorageUsers(ctx context.Context, work
 		return nil, err
 	}
 	return items, nil
+}
+
+const uncountBackupStorageAccountDeletedKey = `-- name: UncountBackupStorageAccountDeletedKey :exec
+UPDATE backup_storage_accounts SET deleting_keys = array_remove(deleting_keys, $1::text)
+WHERE workspace_id = $2 AND id = $3
+`
+
+type UncountBackupStorageAccountDeletedKeyParams struct {
+	Key         string    `json:"key"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// AWS refused to delete a counted key, so it is still there and not being deleted.
+func (q *Queries) UncountBackupStorageAccountDeletedKey(ctx context.Context, arg UncountBackupStorageAccountDeletedKeyParams) error {
+	_, err := q.db.Exec(ctx, uncountBackupStorageAccountDeletedKey, arg.Key, arg.WorkspaceID, arg.ID)
+	return err
 }
 
 const updateBackupPolicyConfiguration = `-- name: UpdateBackupPolicyConfiguration :exec
