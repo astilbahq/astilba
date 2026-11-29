@@ -1296,7 +1296,7 @@ UPDATE backup_storage_accounts SET
     check_error = coalesce($1::text, check_error),
     reported_at = CASE WHEN $1::text IS NULL THEN reported_at ELSE clock_timestamp() END,
     reported_claim = CASE WHEN $1::text IS NULL THEN reported_claim ELSE check_claim END
-WHERE workspace_id = $2 AND id = $3 AND check_claim = $4
+WHERE workspace_id = $2 AND id = $3 AND check_claim = $4 AND reported_claim < check_claim
 `
 
 type ReleaseBackupStorageAccountCheckParams struct {
@@ -1307,7 +1307,7 @@ type ReleaseBackupStorageAccountCheckParams struct {
 }
 
 // A check that failed in management, or was stopped, gives its claim back unless a later claim
-// replaced it. A stopped check is asked for again, as it was before it was claimed. A failure is
+// replaced it or it has reported, as a record whose commit failed only to answer may have. A stopped check is asked for again, as it was before it was claimed. A failure is
 // recorded on the account, keeping what the last check found, and the account is due again at
 // once, behind those due for longer, unless the owner has asked for a check since.
 func (q *Queries) ReleaseBackupStorageAccountCheck(ctx context.Context, arg ReleaseBackupStorageAccountCheckParams) error {

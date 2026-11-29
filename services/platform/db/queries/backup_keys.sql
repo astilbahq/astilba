@@ -59,7 +59,7 @@ WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND
 
 -- name: ReleaseBackupStorageAccountCheck :exec
 -- A check that failed in management, or was stopped, gives its claim back unless a later claim
--- replaced it. A stopped check is asked for again, as it was before it was claimed. A failure is
+-- replaced it or it has reported, as a record whose commit failed only to answer may have. A stopped check is asked for again, as it was before it was claimed. A failure is
 -- recorded on the account, keeping what the last check found, and the account is due again at
 -- once, behind those due for longer, unless the owner has asked for a check since.
 UPDATE backup_storage_accounts SET
@@ -67,7 +67,7 @@ UPDATE backup_storage_accounts SET
     check_error = coalesce(sqlc.narg(check_error)::text, check_error),
     reported_at = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_at ELSE clock_timestamp() END,
     reported_claim = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_claim ELSE check_claim END
-WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim;
+WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim AND reported_claim < check_claim;
 
 -- name: RevokingFoundBackupStorageKeys :many
 -- The found users management is revoking, for the accounts' views.

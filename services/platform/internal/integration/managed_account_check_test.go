@@ -459,8 +459,9 @@ func (g *callGate) reached(t *testing.T) {
 
 // A check gives its claim back only while no later claim has replaced it. A stopped check is asked
 // for again; a failure is recorded and leaves the account due behind those due for longer, or
-// asked for if the owner asked since. Claims are counted, so a report stamped later than a claim,
-// as one is once the clock has stepped back, doesn't replace it.
+// asked for if the owner asked since. A claim that has reported, as one whose record's commit failed
+// only to answer may have, has nothing to give back. Claims are counted, so a report stamped later
+// than a claim, as one is once the clock has stepped back, doesn't replace it.
 func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	k := newKeysFixture(t)
 	k.idle(t)
@@ -498,7 +499,7 @@ func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	read := func() state {
 		t.Helper()
 		var s state
-		if err := k.f.st.Pool.QueryRow(ctx, `SELECT checked_at IS NULL,coalesce(checked_at < now()-interval '1 day',false),reported_claim=check_claim,check_error FROM backup_storage_accounts WHERE id=$1`, id).Scan(&s.asked, &s.due, &s.reported, &s.code); err != nil {
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT checked_at IS NULL,coalesce(checked_at < clock_timestamp()-interval '23 hours',false),reported_claim=check_claim,check_error FROM backup_storage_accounts WHERE id=$1`, id).Scan(&s.asked, &s.due, &s.reported, &s.code); err != nil {
 			t.Fatal(err)
 		}
 		return s
@@ -530,6 +531,12 @@ func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	release(claimed, "management_failed")
 	if s := read(); !s.asked || s.code != nil {
 		t.Fatalf("a claim a later one reported over was given back: %+v", s)
+	}
+	claimed = claim()
+	exec(`reported_at=clock_timestamp(),reported_claim=check_claim`)
+	release(claimed, "management_failed")
+	if s := read(); s.asked || s.due || s.code != nil {
+		t.Fatalf("a claim that had reported was given back: %+v", s)
 	}
 	claimed = claim()
 	exec(`reported_at=clock_timestamp()+interval '1 hour'`)

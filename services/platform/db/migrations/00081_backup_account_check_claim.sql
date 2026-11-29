@@ -7,11 +7,11 @@
 -- compares times taken in different transactions, which a clock that steps back would reorder.
 -- See internal/execution/backup_account_check.go.
 --
--- Additive: the previous release neither reads nor writes them. A claim it made while this one
--- runs reads to this one as reported, as an account it checked is.
-ALTER TABLE backup_storage_accounts
-    ADD COLUMN check_claim bigint NOT NULL DEFAULT 0,
-    ADD COLUMN reported_claim bigint NOT NULL DEFAULT 0;
+-- Additive: the previous release neither reads nor writes them. A claim it made, before or while
+-- this one runs, reads to this one as reported, so one whose check died is due again a day after
+-- it, as in the previous release.
+ALTER TABLE backup_storage_accounts ADD COLUMN check_claim bigint NOT NULL DEFAULT 0;
+ALTER TABLE backup_storage_accounts ADD COLUMN reported_claim bigint NOT NULL DEFAULT 0;
 
 INSERT INTO schema_additive_migrations (version) VALUES (81);
 
