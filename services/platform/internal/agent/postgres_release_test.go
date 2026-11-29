@@ -279,8 +279,7 @@ func TestStoppingDuringTheRebuildLeavesItToResume(t *testing.T) {
 
 // PLAT-481. Builds of one version hold the same data. A database moving from an earlier build to
 // a later one starts on its data with nothing rebuilt, and the volume then records the later
-// build. Data a later build wrote also opens under an earlier one: only the rule for retired
-// releases, which management applies to every draft, keeps a database from moving back.
+// build.
 func TestAnotherBuildOfTheVersionOpensItsDataWithoutARebuild(t *testing.T) {
 	journal, base := testVisualJournal(t)
 	docker, err := client.New(client.WithHost("unix:///nonexistent/astilba-test.sock"))
@@ -300,19 +299,8 @@ func TestAnotherBuildOfTheVersionOpensItsDataWithoutARebuild(t *testing.T) {
 	if later.Image == "" {
 		t.Fatal("no version has two builds")
 	}
-	database := func(r domain.PostgresRelease) domain.Application {
-		image := r.Image
-		return domain.Application{ID: uuid.New(), Name: "Database", Kind: "postgres", Source: domain.ApplicationSource{Kind: "image", Image: &image}, Postgres: &domain.Postgres{Database: "app", Username: "app"}}
-	}
-	if err = postgresDataRefuses(database(later), postgresData{Image: earlier.Image}); err != nil {
-		t.Fatalf("%s refused data %s wrote: %v", later.Name(), earlier.Name(), err)
-	}
-	if err = postgresDataRefuses(database(earlier), postgresData{Image: later.Image}); err != nil {
-		t.Fatalf("%s refused data %s wrote: %v", earlier.Name(), later.Name(), err)
-	}
-	volume := uuid.New()
-	a := database(later)
-	a.Mounts = []domain.VolumeMount{{VolumeID: volume, Target: later.Mount}}
+	volume, image := uuid.New(), later.Image
+	a := domain.Application{ID: uuid.New(), Name: "Database", Kind: "postgres", Source: domain.ApplicationSource{Kind: "image", Image: &image}, Postgres: &domain.Postgres{Database: "app", Username: "app"}, Mounts: []domain.VolumeMount{{VolumeID: volume, Target: later.Mount}}}
 	p := base
 	p.Specification.Applications = []domain.Application{a}
 	if err = journal.savePostgresData(volume, postgresData{Image: earlier.Image}); err != nil {

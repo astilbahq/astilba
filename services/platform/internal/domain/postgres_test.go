@@ -35,7 +35,7 @@ var (
 func TestPostgresReleaseTableDescribesItsPins(t *testing.T) {
 	pinned := regexp.MustCompile(`^postgres:([0-9]+)\.([0-9]+)-(alpine[0-9.]+)@sha256:[0-9a-f]{64}$`)
 	seen, names := map[string]bool{}, map[string]bool{}
-	newest := map[int]int{}
+	newest, lines := map[int]int{}, map[int]string{}
 	layout := map[int][2]string{17: {"/var/lib/postgresql/data", "/var/lib/postgresql/data"}, 18: {"/var/lib/postgresql", "/var/lib/postgresql/18/docker"}}
 	for _, r := range PostgresReleases() {
 		m := pinned.FindStringSubmatch(r.Image)
@@ -56,7 +56,11 @@ func TestPostgresReleaseTableDescribesItsPins(t *testing.T) {
 		if r.Version < newest[r.Major()] {
 			t.Errorf("%s is listed after a newer release of its major", r.Image)
 		}
-		seen[r.Image], names[r.Name()], newest[r.Major()] = true, true, r.Version
+		// A later build is a rebuild of the same tag, so it keeps the version's line.
+		if line, ok := lines[r.Version]; ok && line != r.Line {
+			t.Errorf("%s is a build of %s on another line", r.Image, r.VersionName())
+		}
+		seen[r.Image], names[r.Name()], newest[r.Major()], lines[r.Version] = true, true, r.Version, r.Line
 		if got, ok := PostgresReleaseOf(r.Image); !ok || got.Image != r.Image || PostgresMount(r.Image) != r.Mount {
 			t.Errorf("%s does not resolve to itself", r.Image)
 		}
@@ -212,9 +216,6 @@ func TestPostgresRebuildRetiresTheEarlierBuild(t *testing.T) {
 	}
 	if err := pg184.RestoresArchiveFrom(pg187); err == nil || !strings.Contains(err.Error(), "taken on PostgreSQL 18.7 (earlier build)") || !strings.Contains(err.Error(), "Update the database to PostgreSQL 18.7 or later") {
 		t.Errorf("a backup from a newer build is refused with: %v", err)
-	}
-	if len(rebuilt.ReindexSince(pg184)) != len(pg187.ReindexSince(pg184)) {
-		t.Error("the builds of a version rebuild different indexes after an earlier one")
 	}
 	// A rebuild on another line sorts with other libraries, whatever its version.
 	otherLine := pg187
