@@ -80,8 +80,9 @@ running; it is not an external uptime service.
   whose kind management's logs give, or found a user under the workspace's path that isn't one of
   management's or a peer installation's, a user without the boundary, or another access key on
   one of management's users, which it deleted, or is still deleting until a check that completes
-  confirms it gone, even if the check that set out to delete it failed. Its resource is the storage account. A later check that
-  finds none of these, with no key still being deleted, establishes recovery.
+  confirms it gone, even if the check that set out to delete it failed. Its resource is the
+  storage account. A later check that finds none of these, with no key still being deleted,
+  establishes recovery.
 - **A backup storage account has a peer installation's user to acknowledge:** the account check
   found a user with the boundary tagged with one of the account's [peer
   installations](backups.md#managed-keys), which someone holding a leaked admin key could also
