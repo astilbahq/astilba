@@ -418,6 +418,7 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 		// session can't take, such as a text search configuration the user's own search_path
 		// finds, or one since dropped, is recorded as written: no initdb gives that, so the
 		// restore's note names it.
+		// inline-sql: reads a managed database's setting, not the platform database.
 		if out, err := e.pgQuery(ctx, db, a, "SELECT pg_catalog.set_config("+quoteLiteral(name)+", "+quoteLiteral(value)+", true)"); err == nil {
 			value = strings.TrimSuffix(string(out), "\n")
 		}
