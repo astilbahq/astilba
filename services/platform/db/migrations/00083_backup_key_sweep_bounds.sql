@@ -48,19 +48,22 @@ FOR EACH ROW WHEN (NEW.purpose = 'server' AND NEW.state = 'active' AND NEW.lists
 -- destination woken longest ago, so it reads a turn, a wake and a few index probes of the
 -- destination's keys, however many destinations and keys any workspace has. A look that finds the
 -- destination needs no key parks it until it could next need one by time alone (its newest key's
--- rotation, or the end of a back-off); anything else that can make it need one wakes it. A
--- destination's minting keys are found without reading every key it ever had.
+-- rotation, or the end of a back-off); anything else that can make it need one wakes it. Whether
+-- a destination has a key minting, or ever had one activated, is found without reading every key
+-- it ever had.
 CREATE INDEX backup_storage_keys_destination_minting ON backup_storage_keys(workspace_id,destination_id) WHERE state = 'minting';
+CREATE INDEX backup_storage_keys_destination_activated ON backup_storage_keys(workspace_id,destination_id) WHERE purpose = 'server' AND activated_at IS NOT NULL;
 CREATE TABLE backup_remint_turns (
  workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
  ready_at timestamptz NOT NULL
 );
 CREATE INDEX backup_remint_turns_ready ON backup_remint_turns(ready_at,workspace_id);
--- Wakes are only ever inserted by the writes that wake a destination and deleted by the look that
--- answers them, so a write that wakes one never waits on another's wake. A wake doesn't hold its
--- destination, which may be deleted in the statement that woke it, as a placeholder is with its
--- keys: the look answers the wake of one that has gone.
+-- A write that wakes a destination only inserts its wake, so it never waits on another's, and the
+-- look that answers a destination's wakes deletes them. A wake doesn't hold its destination, which
+-- may be deleted in the statement that woke it, as a placeholder is with its keys: the look answers
+-- the wake of one that has gone.
 CREATE TABLE backup_remint_wakes (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
  destination_id uuid NOT NULL, wake_at timestamptz NOT NULL
 );
@@ -71,19 +74,40 @@ SELECT workspace_id,id,clock_timestamp() FROM backup_destinations WHERE account_
 INSERT INTO backup_remint_turns(workspace_id,ready_at)
 SELECT DISTINCT workspace_id,clock_timestamp() FROM backup_destinations WHERE account_id IS NOT NULL;
 
--- Wakes destinations at wake_at, bringing their workspaces' turns forward to then, or to now if
--- that has passed. Turns are taken in workspace order, so two writes waking several workspaces
--- can't deadlock on them.
+-- Wakes managed destinations at wake_at. As the writing transaction commits, each wake brings its
+-- workspace's turn forward to then, or to now if that has passed, and a destination keeps only its
+-- earliest wake, so however often its writes wake it, a look answers one. The turn is the last row
+-- a write locks, so a write, even one outside its workspace's write turn such as the sweep's latch
+-- of every workspace's expired mints, never holds the turn while it waits on another row, nor
+-- waits on a turn while it holds a row another write wants. A claim holding the turn makes the
+-- write wait only for the claim; the write's wake, not yet committed, is outside the claim's look
+-- and keeps the destination woken. Writes settle a workspace's wakes one at a time, in its turn,
+-- and wakes are inserted, and so turns taken, in workspace order.
 -- +goose StatementBegin
 CREATE FUNCTION backup_remint_wake(workspaces uuid[],destinations uuid[],wake_at timestamptz) RETURNS void LANGUAGE sql AS $$
     INSERT INTO backup_remint_wakes(workspace_id,destination_id,wake_at)
     SELECT w,d,wake_at FROM unnest(workspaces,destinations) AS u(w,d)
-    WHERE EXISTS(SELECT FROM backup_destinations x WHERE x.workspace_id = w AND x.id = d AND x.account_id IS NOT NULL);
-    INSERT INTO backup_remint_turns(workspace_id,ready_at)
-    SELECT w,GREATEST(wake_at,clock_timestamp()) FROM (SELECT DISTINCT w FROM unnest(workspaces) AS u(w) ORDER BY w) u
-    ON CONFLICT (workspace_id) DO UPDATE SET ready_at = LEAST(backup_remint_turns.ready_at,excluded.ready_at);
+    WHERE EXISTS(SELECT FROM backup_destinations x WHERE x.workspace_id = w AND x.id = d AND x.account_id IS NOT NULL)
+    ORDER BY w,d;
+$$;
+CREATE FUNCTION backup_remint_woken() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM backup_remint_wakes w WHERE w.id = NEW.id) THEN
+        RETURN NULL; -- an earlier wake of the same destination in this transaction answered it
+    END IF;
+    INSERT INTO backup_remint_turns(workspace_id,ready_at) VALUES (NEW.workspace_id,GREATEST(NEW.wake_at,clock_timestamp()))
+    ON CONFLICT (workspace_id) DO UPDATE SET ready_at = excluded.ready_at WHERE backup_remint_turns.ready_at > excluded.ready_at;
+    DELETE FROM backup_remint_wakes w
+    WHERE w.workspace_id = NEW.workspace_id AND w.destination_id = NEW.destination_id AND (w.wake_at,w.id) > (NEW.wake_at,NEW.id);
+    DELETE FROM backup_remint_wakes w
+    WHERE w.id = NEW.id AND EXISTS(SELECT FROM backup_remint_wakes o
+        WHERE o.workspace_id = NEW.workspace_id AND o.destination_id = NEW.destination_id AND o.id <> NEW.id);
+    RETURN NULL;
+END
 $$;
 -- +goose StatementEnd
+CREATE CONSTRAINT TRIGGER backup_remint_woken AFTER INSERT ON backup_remint_wakes DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION backup_remint_woken();
 
 -- A server key's destination wakes whenever the key is made, changes state or activates, or is
 -- deleted: whether it has a key active, a mint under way, or ever had one is read from them.
@@ -180,6 +204,8 @@ DROP FUNCTION backup_remint_account_wake();
 DROP FUNCTION backup_remint_server_wake();
 DROP FUNCTION backup_remint_destination_wake();
 DROP FUNCTION backup_remint_key_wake();
+DROP TRIGGER backup_remint_woken ON backup_remint_wakes;
+DROP FUNCTION backup_remint_woken();
 DROP FUNCTION backup_remint_wake(uuid[],uuid[],timestamptz);
 DROP TABLE backup_remint_wakes;
 DROP TABLE backup_remint_turns;

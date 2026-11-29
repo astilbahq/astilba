@@ -485,16 +485,16 @@ func rowsRead(t *testing.T, raw []byte) float64 {
 // A re-mint claim reads the readiest workspace's turn and that workspace's destination woken
 // longest ago, with an index probe for each of its keys' states, however many destinations and
 // keys other workspaces have: its plan reads a bounded number of rows with 2,000 destinations
-// woken in another workspace, one of which has 9,990 keys it no longer uses, and so does a claim
-// in that workspace.
+// woken in another workspace, one of which has no active key and 9,990 it never activated, older
+// than the one it did, and so does a claim in that workspace.
 func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
 	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 
-	// The other workspace's managed destination, with 9,990 keys it no longer uses, is copied
-	// 2,000 times, as an import could give it.
+	// The other workspace's managed destination, whose key is revoked and which has 9,990 older
+	// keys it never activated, is copied 2,000 times, as an import could give it.
 	o := k.secondAccount(t)
 	crafted := newReportingPolicy(t, k.f, k.b, o.ws, "Crafted")
 	var account uuid.UUID
@@ -504,11 +504,12 @@ func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
 	var od api.BackupDestination
 	k.b.call("POST", o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": crafted.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": account}, 201, &od)
 	const destinations, keys = 2000, 9990
-	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,revoked_at,encrypted_secret)
-		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-unused-'||g,'AKIAUNUSED'||lpad(g::text,9,'0'),'revoked',clock_timestamp(),clock_timestamp(),'\x00'::bytea
+	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,revoked_at,created_at)
+		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-unused-'||g,'revoked',clock_timestamp(),k.created_at - interval '1 day'
 		FROM backup_storage_keys k,generate_series(1,$2::int) g WHERE k.id=$1`, od.Keys[0].Id, keys); err != nil {
 		t.Fatal(err)
 	}
+	k.exec(t, `UPDATE backup_storage_keys SET state='revoked',revoked_at=clock_timestamp() WHERE id=$1`, od.Keys[0].Id)
 	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_destinations
 		SELECT (jsonb_populate_record(d,jsonb_build_object('id',gen_random_uuid()))).* FROM backup_destinations d,generate_series(1,$2::int) WHERE d.id=$1`,
 		od.Id, destinations); err != nil {
@@ -531,13 +532,24 @@ func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 	for _, want := range []uuid.UUID{k.ws, o.ws} {
+		// The take moves the turn, so its plan is read in a savepoint that is then undone.
+		explained, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var take []byte
-		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "TakeRemintTurn"), []uuid.UUID{}).Scan(&take); err != nil {
+		if err = explained.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "TakeRemintTurn"), []uuid.UUID{}).Scan(&take); err != nil {
+			t.Fatal(err)
+		}
+		if err = explained.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
 		taken, err := db.New(tx).TakeRemintTurn(ctx, []uuid.UUID{})
 		if err != nil || taken != want {
 			t.Fatalf("took %s, want workspace %s: %v", taken, want, err)
+		}
+		if _, err = db.New(tx).LockRemintTurn(ctx, taken); err != nil {
+			t.Fatal(err)
 		}
 		var claim []byte
 		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "ClaimTurnRemint"), taken).Scan(&claim); err != nil {
@@ -574,7 +586,114 @@ func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
 	}
 	k.run(t, keySweep{})
 	parked(90)
-	k.b.call("PUT", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/key-rotation", map[string]int{"keyRotationDays": 30}, 200, nil)
+	// However often its writes wake it, the destination keeps only its earliest wake.
+	for _, days := range []int{31, 30, 31, 30} {
+		k.b.call("PUT", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/key-rotation", map[string]int{"keyRotationDays": days}, 200, nil)
+	}
+	var wakes int
+	var woken bool
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*),bool_and(wake_at <= clock_timestamp()) FROM backup_remint_wakes WHERE destination_id=$1`, d.Id).Scan(&wakes, &woken); err != nil || wakes != 1 || !woken {
+		t.Fatalf("the destination has %d wakes, woken %v, want one now: %v", wakes, woken, err)
+	}
 	k.run(t, keySweep{})
 	parked(30)
+}
+
+// A write that wakes a destination outside its workspace's write turn, such as the sweep's latch of
+// every workspace's expired mints, doesn't wait on a turn a tenant's open transaction has woken:
+// otherwise the latch, holding the expired key, and a revocation of its server, holding the turn
+// and then revoking the key, would each wait on the other.
+func TestAnOpenRevocationDoesntHoldUpTheExpiredMintLatch(t *testing.T) {
+	k := newKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	var expired uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,mint_deadline)
+		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-expired','minting',clock_timestamp() - interval '1 minute'
+		FROM backup_storage_keys k WHERE k.id=$1 RETURNING id`, d.Keys[0].Id).Scan(&expired); err != nil {
+		t.Fatal(err)
+	}
+	revocation, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revocation.Rollback(ctx)
+	if _, err = revocation.Exec(ctx, `UPDATE servers SET revoked=true WHERE workspace_id=$1 AND id=$2`, k.ws, k.first.server); err != nil {
+		t.Fatal(err)
+	}
+	latch, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	n, err := k.f.st.Queries.LatchExpiredMintingKeys(latch)
+	if err != nil || n != 1 {
+		t.Fatalf("the latch latched %d expired keys while the revocation was open, want 1: %v", n, err)
+	}
+	// The revocation then goes on to its server's keys, and both its wake and the latch's keep the
+	// destination woken.
+	if _, err = revocation.Exec(ctx, `UPDATE backup_storage_keys SET state='revoking',next_attempt_at=clock_timestamp() WHERE workspace_id=$1 AND holder_server_id=$2 AND state IN ('minting','active')`, k.ws, k.first.server); err != nil {
+		t.Fatal(err)
+	}
+	if err = revocation.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var wakes int
+	var ready bool
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM backup_remint_wakes WHERE destination_id=$1),(SELECT ready_at <= clock_timestamp() FROM backup_remint_turns WHERE workspace_id=$2)`, d.Id, k.ws).Scan(&wakes, &ready); err != nil || wakes != 1 || !ready {
+		t.Fatalf("the destination has %d wakes and its workspace's turn is ready %v, want one wake and a ready turn: %v", wakes, ready, err)
+	}
+}
+
+// A look that a workspace's held lock holds up runs out of its workspace's share rather than the
+// pass's, and its turn has already moved behind every workspace waiting, so the next workspace's
+// destination is still looked at in that pass, and the held one is in the next.
+func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
+	k := newKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	o := k.secondAccount(t)
+	other := newReportingPolicy(t, k.f, k.b, o.ws, "Other")
+	var account uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	var od api.BackupDestination
+	k.b.call("POST", o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": other.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": account}, 201, &od)
+	k.run(t, keySweep{})
+
+	// Both owners ask for a new key; the first workspace's turn is readiest, and its destination's
+	// wake is held by a write.
+	k.exec(t, `UPDATE backup_destinations SET rekey_requested_at=clock_timestamp() WHERE id = ANY($1)`, []uuid.UUID{d.Id, od.Id})
+	k.exec(t, `UPDATE backup_remint_turns SET ready_at=clock_timestamp() - CASE WHEN workspace_id=$1 THEN interval '2 minutes' ELSE interval '1 minute' END WHERE workspace_id = ANY($2)`, k.ws, []uuid.UUID{k.ws, o.ws})
+	holder, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	if _, err = holder.Exec(ctx, `SELECT FROM backup_remint_wakes WHERE destination_id=$1 FOR UPDATE`, d.Id); err != nil {
+		t.Fatal(err)
+	}
+	queued := func(destination uuid.UUID) bool {
+		t.Helper()
+		var queued bool
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM river_job WHERE kind='platform_backup_remint_v1' AND args->>'destination' = $1::text)`, destination).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		return queued
+	}
+	k.run(t, keySweep{})
+	if !queued(od.Id) || queued(d.Id) {
+		t.Fatalf("the other workspace's re-mint queued %v and the held one's %v, want only the other's", queued(od.Id), queued(d.Id))
+	}
+	var moved bool
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT ready_at > clock_timestamp() - interval '1 minute' FROM backup_remint_turns WHERE workspace_id=$1`, k.ws).Scan(&moved); err != nil || !moved {
+		t.Fatalf("the held workspace's turn is still at the head of the queue: %v", err)
+	}
+	if err = holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	k.run(t, keySweep{})
+	if !queued(d.Id) {
+		t.Fatal("the held destination's re-mint wasn't queued once its write ended")
+	}
 }

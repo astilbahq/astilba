@@ -7,7 +7,6 @@ import (
 
 	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
-	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/astilbahq/astilba/services/platform/internal/secretbroker"
 	"github.com/astilbahq/astilba/services/platform/internal/sweep"
 	"github.com/google/uuid"
@@ -171,44 +170,45 @@ func (s *Service) latchSupersededDestination(ctx context.Context, ws, destinatio
 
 // queueRemints starts a re-mint job for each destination whose renewed server has no key, or
 // whose key is due to be rotated, until no destination is woken or its part of the pass ends. Each
-// look takes the readiest workspace's turn, so each workspace with a destination woken has one
-// looked at before any has a second, and one whose looks have used keyRemintShare, or whose
-// destination woken is held by a write, sits out the rest of the pass. A look that fails costs
-// only its workspace's turn.
+// look takes the readiest workspace's turn and moves it behind every workspace waiting before
+// looking, under what is left of the workspace's keyRemintShare, so each workspace with a
+// destination woken has one looked at before any has a second, and a look that fails or runs out
+// of time costs only its workspace's turn. One whose looks have used its share, or whose
+// destination woken is held by a write, sits out the rest of the pass. A look's failure is logged
+// against its workspace and doesn't fail the pass.
 func (s *Service) queueRemints(ctx context.Context) error {
 	spent := map[uuid.UUID]time.Duration{}
 	stalled := []uuid.UUID{}
-	var failed error
 	for ctx.Err() == nil {
-		began := time.Now()
-		ws, looked, err := s.claimRemint(ctx, stalled)
+		ws, err := s.Store.Queries.TakeRemintTurn(ctx, stalled)
 		if errors.Is(err, pgx.ErrNoRows) {
-			break
+			return nil
+		} else if err != nil {
+			return err
 		}
-		if err != nil && ws == uuid.Nil {
-			return errors.Join(failed, err)
-		}
-		failed = errors.Join(failed, err)
+		began := time.Now()
+		looked := false
+		err = sweep.Item(ctx, "backup_remint", ws, keyRemintShare-spent[ws], func(item context.Context) (err error) {
+			looked, err = s.claimRemint(item, ws)
+			return err
+		})
 		spent[ws] += time.Since(began)
 		if err != nil || !looked || spent[ws] >= keyRemintShare {
 			stalled = append(stalled, ws)
 		}
 	}
-	return failed
+	return nil
 }
 
-// claimRemint takes the readiest workspace's turn and looks at its destination woken longest ago,
-// in two statements of one transaction (TakeRemintTurn), and queues the destination's re-mint if
-// the look claimed it: claiming moves its next attempt on, so the claim and its job commit
-// together. It returns pgx.ErrNoRows when no turn is ready.
-func (s *Service) claimRemint(ctx context.Context, stalled []uuid.UUID) (ws uuid.UUID, looked bool, err error) {
+// claimRemint holds a workspace's turn and looks at its destination woken longest ago, in two
+// statements of one transaction, and queues the destination's re-mint if the look claimed it:
+// claiming moves its next attempt on, so the claim and its job commit together.
+func (s *Service) claimRemint(ctx context.Context, ws uuid.UUID) (looked bool, err error) {
 	err = s.Store.TransactionTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		taken, err := q.TakeRemintTurn(ctx, stalled)
-		if err != nil {
+		if _, err := q.LockRemintTurn(ctx, ws); err != nil {
 			return err
 		}
-		ws = taken
-		look, err := q.ClaimTurnRemint(ctx, taken)
+		look, err := q.ClaimTurnRemint(ctx, ws)
 		if err != nil {
 			return err
 		}
@@ -216,12 +216,9 @@ func (s *Service) claimRemint(ctx context.Context, stalled []uuid.UUID) (ws uuid
 		if look.ID == nil {
 			return nil
 		}
-		return s.requestJob(ctx, tx, remintArgs{Workspace: taken, Destination: *look.ID}, &remintOpts)
+		return s.requestJob(ctx, tx, remintArgs{Workspace: ws, Destination: *look.ID}, &remintOpts)
 	})
-	if errors.Is(err, domain.NotFound) {
-		err = pgx.ErrNoRows
-	}
-	return ws, looked, err
+	return looked, err
 }
 
 // revokeDueKeys revokes latched keys until none is due or the pass ends. A workspace whose keys

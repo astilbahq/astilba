@@ -267,18 +267,25 @@ FROM superseded s
 WHERE k.workspace_id = @workspace_id AND k.id = s.id AND k.purpose = 'server' AND k.state = 'active';
 
 -- name: TakeRemintTurn :one
--- unscoped: the key sweep re-mints every workspace's managed destinations. It takes, and holds for
--- the rest of its transaction, the turn of the workspace that is readiest (ready_at: when one of
--- its destinations next wakes, never before its last turn), reading one turn however many
--- destinations or keys any workspace has. ClaimTurnRemint then looks in a statement of its own,
--- whose snapshot has every write that committed before the turn was taken; a later one wakes the
--- destination again and waits for the turn, so it brings the turn forward after the look.
-SELECT t.workspace_id FROM backup_remint_turns t
-WHERE t.ready_at <= now() AND t.workspace_id <> ALL(@stalled_workspaces::uuid[])
-ORDER BY t.ready_at,t.workspace_id LIMIT 1 FOR UPDATE SKIP LOCKED;
+-- unscoped: the key sweep re-mints every workspace's managed destinations. It takes the turn of the
+-- workspace that is readiest (ready_at: when one of its destinations next wakes, never before its
+-- last turn), reading one turn however many destinations or keys any workspace has, and moves the
+-- turn to now, behind every workspace already waiting, before the look: a look that fails or runs
+-- out of time leaves the workspace's wakes for its next turn, not at the head of the queue.
+UPDATE backup_remint_turns t SET ready_at = clock_timestamp()
+WHERE t.workspace_id = (SELECT r.workspace_id FROM backup_remint_turns r
+    WHERE r.ready_at <= now() AND r.workspace_id <> ALL(@stalled_workspaces::uuid[])
+    ORDER BY r.ready_at,r.workspace_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING t.workspace_id;
+
+-- name: LockRemintTurn :one
+-- Holds a workspace's re-mint turn for the rest of the transaction, so ClaimTurnRemint, in a
+-- statement of its own, looks with a snapshot that has every write that committed before; a later
+-- one settles its wakes in the turn after the look, bringing the turn forward.
+SELECT workspace_id FROM backup_remint_turns WHERE workspace_id = @workspace_id FOR UPDATE;
 
 -- name: ClaimTurnRemint :one
--- In the transaction that took the workspace's turn (TakeRemintTurn): looks at the workspace's
+-- In the transaction that holds the workspace's turn (LockRemintTurn): looks at the workspace's
 -- destination woken longest ago, and claims it if it is managed, its server isn't revoked, it once
 -- had a key and has none minting, and either has no active one, or has one the owner asked to
 -- replace or that is older than its account's key_rotation_days, as BackupDestinationKeyState
@@ -319,14 +326,15 @@ WITH wake AS (
             WHERE e.workspace_id = @workspace_id AND e.destination_id = k.id AND e.purpose = 'server' AND e.activated_at IS NOT NULL) END AS activated
     FROM k
 ), verdict AS (
+    -- One reading of the clock, so a destination is either due or parked.
     SELECT v.id,
-        (v.live AND v.activated AND NOT v.minting AND (v.remint_next_at IS NULL OR v.remint_next_at <= clock_timestamp())
-            AND (v.active = 0 OR v.active = 1 AND (v.rekey_requested_at > v.newest OR v.newest <= clock_timestamp() - make_interval(hours => 24 * v.days))
+        (v.live AND v.activated AND NOT v.minting AND (v.remint_next_at IS NULL OR v.remint_next_at <= c.at)
+            AND (v.active = 0 OR v.active = 1 AND (v.rekey_requested_at > v.newest OR v.newest <= c.at - make_interval(hours => 24 * v.days))
                 OR v.remint_error IS NOT NULL)) IS TRUE AS due,
-        CASE WHEN v.remint_next_at > clock_timestamp() THEN v.remint_next_at
+        CASE WHEN v.remint_next_at > c.at THEN v.remint_next_at
             WHEN v.live AND v.activated AND NOT v.minting AND v.active = 1 AND v.days IS NOT NULL THEN v.newest + make_interval(hours => 24 * v.days)
         END AS next
-    FROM v
+    FROM v,(SELECT clock_timestamp() AS at) c
 ), claimed AS (
     UPDATE backup_destinations t SET remint_next_at = clock_timestamp() + interval '10 minutes'
     FROM verdict

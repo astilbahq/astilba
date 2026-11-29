@@ -214,6 +214,7 @@ type BackupRemintTurn struct {
 }
 
 type BackupRemintWake struct {
+	ID            int64     `json:"id"`
 	WorkspaceID   uuid.UUID `json:"workspace_id"`
 	DestinationID uuid.UUID `json:"destination_id"`
 	WakeAt        time.Time `json:"wake_at"`
