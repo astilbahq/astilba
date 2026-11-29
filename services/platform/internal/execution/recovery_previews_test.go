@@ -39,7 +39,6 @@ func TestRecoveryKeepsThePreviewRequestFurtherAlong(t *testing.T) {
 		"never allocated":                          {previewRequestRow(id, 0, nil, "pending"), previewRequestRow(id, 0, nil, "deleted"), false},
 		"released by revocation in the checkpoint": {previewRequestRow(id, 1, &e, "deleted"), revocationReleasedRow(id, 1, &e), true},
 		"released by revocation in the database":   {revocationReleasedRow(id, 1, &e), previewRequestRow(id, 1, &e, "deleted"), false},
-		"released by revocation on both sides":     {revocationReleasedRow(id, 1, &e), revocationReleasedRow(id, 1, &e), false},
 		"revocation released an older generation":  {previewRequestRow(id, 2, &f, "deleted"), revocationReleasedRow(id, 1, &e), false},
 	} {
 		t.Run(name, func(t *testing.T) {

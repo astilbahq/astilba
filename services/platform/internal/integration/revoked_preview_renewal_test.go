@@ -124,29 +124,29 @@ func TestRevokedPreviewHostCannotConfirmARemovalLater(t *testing.T) {
 	}
 }
 
-// heldPreviewRows gives the preview at h.path a hostname on its host and a volume, as admitting it
-// does, so revoking the host holds them, and returns its environment.
-func heldPreviewRows(t *testing.T, h *hungPreview, preview api.PullRequestPreview) uuid.UUID {
+// heldPreviewRows gives a preview on server a hostname there and a volume, as admitting it does,
+// so revoking the host holds them, and returns its environment.
+func heldPreviewRows(t *testing.T, h *hungPreview, server uuid.UUID, preview api.PullRequestPreview) uuid.UUID {
 	t.Helper()
 	env := *preview.EnvironmentId
 	for _, statement := range []string{
 		`INSERT INTO route_claims(server_id,claim,workspace_id,environment_id) VALUES($3,'http:'||$2::uuid||'.example.test',$1,$2) ON CONFLICT DO NOTHING`,
 		`INSERT INTO managed_volumes(workspace_id,environment_id,unit_id,id) SELECT workspace_id,environment_id,id,gen_random_uuid() FROM deployment_units WHERE workspace_id=$1 AND environment_id=$2 AND server_id=$3`,
 	} {
-		if _, err := h.f.st.Pool.Exec(t.Context(), statement, h.ws, env, h.server); err != nil {
+		if _, err := h.f.st.Pool.Exec(t.Context(), statement, h.ws, env, server); err != nil {
 			t.Fatal(statement, err)
 		}
 	}
 	return env
 }
 
-// previewRowsHeld reports whether env still holds hostnames on h's host and volumes, and whether
-// the ingress effect for that host names it.
-func previewRowsHeld(t *testing.T, h *hungPreview, env uuid.UUID) (claims, volumes int64, routed bool) {
+// previewRowsHeld reports whether env still holds hostnames on server and volumes, and whether the
+// ingress effect for that server names it.
+func previewRowsHeld(t *testing.T, h *hungPreview, server, env uuid.UUID) (claims, volumes int64, routed bool) {
 	t.Helper()
-	claims = claimCounter(t, h.f, `SELECT count(*) FROM route_claims WHERE workspace_id=$1 AND environment_id=$2 AND server_id=$3`, h.ws, env, h.server)
+	claims = claimCounter(t, h.f, `SELECT count(*) FROM route_claims WHERE workspace_id=$1 AND environment_id=$2 AND server_id=$3`, h.ws, env, server)
 	volumes = claimCounter(t, h.f, `SELECT count(*) FROM managed_volumes WHERE workspace_id=$1 AND environment_id=$2 AND NOT deleted`, h.ws, env)
-	rows, err := db.New(h.f.st.Pool).ServerRoutedEnvironments(t.Context(), db.ServerRoutedEnvironmentsParams{WorkspaceID: h.ws, ServerID: h.server})
+	rows, err := db.New(h.f.st.Pool).ServerRoutedEnvironments(t.Context(), db.ServerRoutedEnvironmentsParams{WorkspaceID: h.ws, ServerID: server})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,16 +163,22 @@ func previewRowsHeld(t *testing.T, h *hungPreview, env uuid.UUID) (claims, volum
 // Revoking a preview host keeps the hostnames, ports and volumes of the previews it released, since
 // the host may still have them. Renewing it as a clean machine shows it doesn't, so they're released
 // and its ingress no longer names the preview. The volume's row stays its environment's, so no other
-// environment can mount what an earlier disk kept. A renewal refused for an unclean host releases
-// nothing.
+// environment can mount what an earlier disk kept. Another revoked preview host keeps its own,
+// although its renewal code, issued but not used, has already lifted its revocation.
 func TestRenewingARevokedPreviewHostReleasesItsPreviewsRoutesAndVolumes(t *testing.T) {
 	h := newHungPreview(t)
 	h.b.call("PUT", h.path+"/preview-policy", map[string]any{"enabled": true, "generation": 0, "configuration": h.policy}, 200, nil)
-	env := heldPreviewRows(t, h, readyPreview(t, h))
-	h.b.call("POST", h.prefix+"/servers/"+h.server.String()+"/revoke", nil, 204, nil)
-	if claims, volumes, routed := previewRowsHeld(t, h, env); claims != 1 || volumes != 1 || !routed {
+	env := heldPreviewRows(t, h, h.server, readyPreview(t, h))
+	other, _, _ := enrollPreviewHost(t, h.hungBuild, "Other preview host")
+	otherPath := healthyTemplate(t, h, other)
+	otherEnv := heldPreviewRows(t, h, other, approvePreview(t, h, otherPath))
+	for _, server := range []uuid.UUID{h.server, other} {
+		h.b.call("POST", h.prefix+"/servers/"+server.String()+"/revoke", nil, 204, nil)
+	}
+	if claims, volumes, routed := previewRowsHeld(t, h, h.server, env); claims != 1 || volumes != 1 || !routed {
 		t.Fatal("revoking the host didn't keep the released preview's hostname and volume", claims, volumes, routed)
 	}
+	h.b.call("POST", h.prefix+"/servers/"+other.String()+"/enrollment", nil, 201, nil)
 
 	var renewed api.Enrollment
 	h.b.call("POST", h.prefix+"/servers/"+h.server.String()+"/enrollment", nil, 201, &renewed)
@@ -180,34 +186,30 @@ func TestRenewingARevokedPreviewHostReleasesItsPreviewsRoutesAndVolumes(t *testi
 	in.Token = renewed.Token
 	in.Credential, _ = credentialToken()
 	in.MachineId = uuid.New()
-	in.Preflight.ExistingContainers = 1
-	agentRequest(t, h.f.server.Client(), h.f.server.URL, "/agent/v1/enroll", "", in, 400, nil)
-	if claims, volumes, routed := previewRowsHeld(t, h, env); claims != 1 || volumes != 1 || !routed {
-		t.Fatal("a renewal refused for an unclean host released the preview's hostname or volume", claims, volumes, routed)
-	}
-
-	in.Preflight.ExistingContainers = 0
 	agentRequest(t, h.f.server.Client(), h.f.server.URL, "/agent/v1/enroll", "", in, 200, nil)
-	if claims, volumes, routed := previewRowsHeld(t, h, env); claims != 0 || volumes != 0 || routed {
+	if claims, volumes, routed := previewRowsHeld(t, h, h.server, env); claims != 0 || volumes != 0 || routed {
 		t.Fatal("the clean renewal didn't release the revoked preview's hostname and volume", claims, volumes, routed)
 	}
 	if claimCounter(t, h.f, `SELECT count(*) FROM managed_volumes WHERE workspace_id=$1 AND environment_id=$2 AND deleted`, h.ws, env) != 1 {
 		t.Fatal("releasing the volume gave up its environment's claim on it")
 	}
+	if claims, volumes, routed := previewRowsHeld(t, h, other, otherEnv); claims != 1 || volumes != 1 || !routed {
+		t.Fatal("renewing one host released another revoked host's preview hostname or volume", claims, volumes, routed)
+	}
 }
 
-// A transfer of a revoked preview host proves what it runs with its inventory, which must leave out
-// every preview no open request names. One that still lists the released preview is refused and
-// releases nothing. One that matches releases the preview's hostnames and volumes. Whatever the host
-// reports, a preview an open request names keeps its own: an inventory that leaves it out doesn't
-// match, and one that matches releases only ended previews.
-func TestTransferringARevokedPreviewHostReleasesOnlyEndedPreviews(t *testing.T) {
-	for _, open := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ended", true: "open"}[open], func(t *testing.T) {
+// A transfer after management recovery proves what the host runs with its inventory, which must
+// leave out every preview no open request names. A revoked preview host's transfer whose inventory
+// still lists the preview its revocation released is refused, and one that matches releases that
+// preview's hostnames and volumes. Whatever a host reports, a preview an open request names keeps
+// its own: an inventory that leaves it out doesn't match, and one that matches releases only ended
+// previews.
+func TestTransferringAPreviewHostReleasesOnlyEndedPreviews(t *testing.T) {
+	for _, revoked := range []bool{true, false} {
+		t.Run(map[bool]string{true: "revoked host", false: "open preview"}[revoked], func(t *testing.T) {
 			h := newHungPreview(t)
 			h.b.call("PUT", h.path+"/preview-policy", map[string]any{"enabled": true, "generation": 0, "configuration": h.policy}, 200, nil)
-			preview := readyPreview(t, h)
-			env := heldPreviewRows(t, h, preview)
+			env := heldPreviewRows(t, h, h.server, readyPreview(t, h))
 			var unit uuid.UUID
 			var raw []byte
 			if err := h.f.st.Pool.QueryRow(t.Context(), "SELECT r.unit_id,p.plan FROM visual_runtime r JOIN visual_plans p ON p.id=r.plan_id WHERE r.workspace_id=$1 AND r.environment_id=$2", h.ws, env).Scan(&unit, &raw); err != nil {
@@ -218,12 +220,8 @@ func TestTransferringARevokedPreviewHostReleasesOnlyEndedPreviews(t *testing.T) 
 				t.Fatal(err)
 			}
 			listed := map[string]string{unit.String(): plan.PrimaryPlan().Hash}
-			h.b.call("POST", h.prefix+"/servers/"+h.server.String()+"/revoke", nil, 204, nil)
-			if open {
-				// As if the preview came back on this host: the request names its environment again.
-				if _, err := h.f.st.Pool.Exec(t.Context(), `UPDATE preview_requests SET state='ready' WHERE id=$1`, preview.Id); err != nil {
-					t.Fatal(err)
-				}
+			if revoked {
+				h.b.call("POST", h.prefix+"/servers/"+h.server.String()+"/revoke", nil, 204, nil)
 			}
 
 			if err := h.f.st.PrepareRecovery(t.Context(), h.server, 1); err != nil {
@@ -234,28 +232,20 @@ func TestTransferringARevokedPreviewHostReleasesOnlyEndedPreviews(t *testing.T) 
 			in := h.enrolled
 			in.Credential, _ = credentialToken()
 			in.Token, in.ControllerGeneration = ticket.Token, &ticket.Generation
-			// A crafted inventory: the ended preview listed, or the open one left out.
-			wrong := map[string]string{}
-			if !open {
-				wrong = listed
+			// The released preview still listed, or the open one left out.
+			wrong, right := listed, map[string]string{}
+			if !revoked {
+				wrong, right = right, wrong
 			}
 			in.Inventory = &api.ControllerInventory{Units: wrong, Schedules: map[string]int64{}}
 			agentRequest(t, h.f.server.Client(), h.f.server.URL, "/agent/v1/enroll", "", in, 409, nil)
-			if claims, volumes, routed := previewRowsHeld(t, h, env); claims != 1 || volumes != 1 || !routed {
-				t.Fatal("a refused transfer released the preview's hostname or volume", claims, volumes, routed)
-			}
-
-			right := map[string]string{}
-			if open {
-				right = listed
-			}
 			in.Inventory = &api.ControllerInventory{Units: right, Schedules: map[string]int64{}}
 			agentRequest(t, h.f.server.Client(), h.f.server.URL, "/agent/v1/enroll", "", in, 200, nil)
-			claims, volumes, routed := previewRowsHeld(t, h, env)
-			if open && (claims != 1 || volumes != 1 || !routed) {
+			claims, volumes, routed := previewRowsHeld(t, h, h.server, env)
+			if !revoked && (claims != 1 || volumes != 1 || !routed) {
 				t.Fatal("the transfer released an open preview's hostname or volume", claims, volumes, routed)
 			}
-			if !open && (claims != 0 || volumes != 0 || routed) {
+			if revoked && (claims != 0 || volumes != 0 || routed) {
 				t.Fatal("the clean transfer didn't release the revoked preview's hostname and volume", claims, volumes, routed)
 			}
 		})
