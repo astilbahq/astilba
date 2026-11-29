@@ -15,6 +15,10 @@ type upgradeState struct {
 	Command upgrade.Command
 	Status  upgrade.Status
 	Writers []string
+	// Unsettled are the Writers whose stop prepare sent without seeing it finish, so that Docker
+	// may still be stopping them; see settleUpgradeStops. Agents that don't know it start the
+	// writers without waiting for those stops, as they always have.
+	Unsettled []string `json:",omitzero"`
 }
 
 func (j *Journal) upgrade(id uuid.UUID) (s upgradeState, err error) {

@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -416,4 +418,69 @@ func upgradePoints(t *testing.T) (faults, passed map[string]bool) {
 		}
 	}
 	return faults, passed
+}
+
+// PLAT-654. Before an upgrade starts its writers again, it waits out each stop its prepare sent
+// without seeing it finish, by stopping the writer again; one Docker no longer has can't be
+// stopping. Until every such stop has returned they stay recorded.
+func TestUpgradeWaitsOutTheStopsItsPrepareAbandoned(t *testing.T) {
+	j, _ := testVisualJournal(t)
+	var mu sync.Mutex
+	stops := map[string]int{}
+	stopped := func(id string) int { mu.Lock(); defer mu.Unlock(); return stops[id] }
+	var failing atomic.Bool
+	failing.Store(true)
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, rest, _ := strings.Cut(r.URL.Path, "/containers/")
+		id, stop := strings.CutSuffix(rest, "/stop")
+		switch {
+		case r.Method != http.MethodPost || !stop:
+			w.WriteHeader(http.StatusNotImplemented)
+		case id == "gone":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such container: gone"}`))
+		case id == "stalled" && failing.Load():
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"stalled"}`))
+		default:
+			mu.Lock()
+			stops[id]++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer daemon.Close()
+	docker, err := client.New(client.WithHost(daemon.URL), client.WithAPIVersion("1.54"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer docker.Close()
+	e := &Engine{Journal: j, Docker: docker}
+	s := upgradeState{Command: upgrade.Command{Plan: upgrade.Plan{ID: uuid.New()}}, Writers: []string{"stopping", "gone", "stalled", "stopped"}, Unsettled: []string{"stopping", "gone", "stalled"}}
+	if err = j.saveUpgrade(s); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.settleUpgradeStops(context.Background(), &s); err == nil {
+		t.Fatal("a stop Docker failed was settled")
+	}
+	if stored, err := j.upgrade(s.Command.Plan.ID); err != nil || len(stored.Unsettled) != 3 {
+		t.Fatalf("a failed settle left %v unsettled: %v", stored.Unsettled, err)
+	}
+	failing.Store(false)
+	if err = e.settleUpgradeStops(context.Background(), &s); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := j.upgrade(s.Command.Plan.ID)
+	if err != nil || len(stored.Unsettled) != 0 || len(stored.Writers) != 4 {
+		t.Fatalf("the settled upgrade kept %v unsettled and %v writers: %v", stored.Unsettled, stored.Writers, err)
+	}
+	// A writer whose stop finished was never stopped again.
+	if stopped("stopping") != 2 || stopped("stalled") != 1 || stopped("stopped") != 0 {
+		t.Fatalf("the writers were stopped %d, %d and %d times", stopped("stopping"), stopped("stalled"), stopped("stopped"))
+	}
+	// Once settled, nothing is stopped again.
+	if err = e.settleUpgradeStops(context.Background(), &stored); err != nil || stopped("stopping") != 2 {
+		t.Fatal("a settled upgrade stopped its writers again", stopped("stopping"), err)
+	}
 }

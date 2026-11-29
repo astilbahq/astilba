@@ -31,32 +31,34 @@ func hasUncertainRun(s scheduleState) bool {
 // interruptedRunOutcome settles an interrupted backup or restore command by what its run did:
 // failed when it was never recorded, recorded as failed, or stopped before its first effect
 // (which it now records as failed); succeeded when its run succeeded before the command could
-// finish; and needs_attention otherwise.
-func (e *Engine) interruptedRunOutcome(b backup.Command) (api.ExecutionState, error) {
+// finish; and needs_attention otherwise. warning is the run's warning that the database its
+// restore refused may have been compromised, if it gives one.
+func (e *Engine) interruptedRunOutcome(b backup.Command) (state api.ExecutionState, warning string, err error) {
 	if b.RunID == uuid.Nil {
-		return "needs_attention", nil
+		return "needs_attention", "", nil
 	}
 	s, err := e.Journal.schedule(b.Installation.Policy.ID)
 	if errors.Is(err, os.ErrNotExist) {
-		return "failed", nil
+		return "failed", "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, run := range s.Runs {
 		if run.ID != b.RunID {
 			continue
 		}
+		warning = keptCompromise(run.Note)
 		if run.State == "failed" || run.State == "succeeded" {
-			return api.ExecutionState(run.State), nil
+			return api.ExecutionState(run.State), warning, nil
 		}
 		if run.State != "running" || s.BeforeEffects != b.RunID {
-			return "needs_attention", nil
+			return "needs_attention", warning, nil
 		}
 		settleUnstarted(&s, time.Now().UTC())
-		return "failed", e.Journal.saveSchedule(s)
+		return "failed", "", e.Journal.saveSchedule(s)
 	}
-	return "failed", nil
+	return "failed", "", nil
 }
 
 // settleUnstarted fails the run the agent stopped before its first effect. Only a caller that
@@ -130,7 +132,7 @@ func (e *Engine) settleUnremoved(s *scheduleState) bool {
 		s.Runs[i].State, s.Runs[i].Note, s.Runs[i].FinishedAt = u.State, u.Note, &now
 		if left != "" {
 			s.Runs[i].State = "needs_attention"
-			s.Runs[i].Note = unconfirmedCleanupNote(left)
+			s.Runs[i].Note = keepCompromise(u.Note, unconfirmedCleanupNote(left))
 		}
 	}
 	s.Unremoved = nil
@@ -235,13 +237,17 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 	}
 	for i := range s.Runs {
 		if s.Runs[i].ID == run && (s.Runs[i].State == "running" || s.Runs[i].State == "needs_attention") {
+			// A refused restore keeps its warning that its database may have been compromised,
+			// which a run the agent stopped while removing its containers holds in Unremoved.
+			reached := s.Runs[i].Note
+			if s.Unremoved != nil && s.Unremoved.Run == run {
+				reached = s.Unremoved.Note
+				s.Unremoved = nil
+			}
 			s.Runs[i].State = "failed"
-			s.Runs[i].Note = "Local operator resolved the interrupted run after inspection; no successful recovery was inferred."
+			s.Runs[i].Note = keepCompromise(reached, "Local operator resolved the interrupted run after inspection; no successful recovery was inferred.")
 			if s.BeforeEffects == run {
 				s.BeforeEffects = uuid.Nil
-			}
-			if s.Unremoved != nil && s.Unremoved.Run == run {
-				s.Unremoved = nil
 			}
 			return e.Journal.db.Update(func(tx *bolt.Tx) error {
 				if err := e.Journal.putSchedule(tx, s); err != nil {
@@ -321,7 +327,8 @@ func (j *Journal) failRunCommands(tx *bolt.Tx, policy, run uuid.UUID, note strin
 		return 0, err
 	}
 	for _, r := range settle {
-		settleReport(&r, "failed", note)
+		// A refused restore keeps its warning that its database may have been compromised.
+		settleReport(&r, "failed", keepCompromise(r.Report.Note, note))
 		r.Report.Sequence++
 		if err := j.put(tx, "operations", r.Command.Id.String(), r); err != nil {
 			return 0, err

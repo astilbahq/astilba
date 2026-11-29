@@ -61,29 +61,8 @@ func (e *Engine) executeRecovery(ctx context.Context, c api.ExecutionCommand, r 
 		effects = true
 		return nil
 	})
-	if parent.Err() != nil {
-		// The agent is stopping. It settles the restore by its checkpoint when it starts again.
-		return parent.Err()
-	}
-	if err != nil {
-		var refused restoreRefusal
-		switch {
-		case effects && runCtx.Err() != nil:
-			return e.settleRecovery(c.Id, p, v.RunID, "The restore was cancelled or reached its time limit.")
-		case effects && errors.As(err, new(clusterRefusal)):
-			return e.settleRecovery(c.Id, p, v.RunID, "The restored database was refused: it holds what a backup can't ("+clusterReason(err)+"), so the server it was backed up from may have been compromised. Nothing uses the restored volume. Discard it and restore an earlier snapshot.")
-		case effects:
-			return e.settleRecovery(c.Id, p, v.RunID, "The restore failed while restoring or verifying its data.")
-		case ctx.Err() != nil:
-			return e.finish(c.Id, "cancelled", "The restore was cancelled or expired before it changed anything.")
-		case runCtx.Err() != nil:
-			return e.finish(c.Id, "failed", "The restore reached its time limit before it changed anything.")
-		case errors.As(err, &refused):
-			return e.finish(c.Id, "failed", "Restore refused before anything was created: "+refused.Error()+".")
-		case errors.Is(err, errResticVersion):
-			return e.finish(c.Id, "failed", "Restore refused before anything was created: this server needs restic "+backup.ResticVersion+".")
-		}
-		return e.finish(c.Id, "failed", "Restore failed before anything was created. Check the destination's access, that the snapshot still exists, and that this server runs the current deployment.")
+	if err != nil || parent.Err() != nil {
+		return e.endRecovery(parent, ctx, runCtx, c.Id, v, effects, err)
 	}
 	stored.DumpSettings = nil
 	raw, err := stablejson.Marshal(backup.RecoveryResult{Snapshot: v.Snapshot, TargetID: v.TargetID, Manifest: stored, RestoreImage: release.Image, RestoreRoles: restoredRoles(release)})
@@ -95,6 +74,38 @@ func (e *Engine) executeRecovery(ctx context.Context, c api.ExecutionCommand, r 
 		record.Report.Restore = &result
 		settleReport(record, "succeeded", "Snapshot restored into a new volume and matched against its manifest. A restored database's dump ran only as its own database user, never as PostgreSQL's superuser, and its cluster was checked and its settings files reset to this server's. Nothing uses the volume until a reviewed cutover."+clearedNote(cleared))
 	})
+}
+
+// endRecovery settles restore id, of v, whose work ended with err or whose parent context, the
+// agent's, ended. Its command's context was ctx and its own runCtx, either of which may have ended
+// since. A refused database fails the restore with the warning that its server may have been
+// compromised, whatever else ended it: the refusal is its outcome even when a cancel, its time
+// limit or the agent stopping lands just after it.
+func (e *Engine) endRecovery(parent, ctx, runCtx context.Context, id uuid.UUID, v backup.Recovery, effects bool, err error) error {
+	p := v.Installation.Policy
+	if effects && errors.As(err, new(clusterRefusal)) {
+		return e.settleRecovery(id, p, v.RunID, recoveryCompromise(err))
+	}
+	if parent.Err() != nil {
+		// The agent is stopping. It settles the restore by its checkpoint when it starts again.
+		return parent.Err()
+	}
+	var refused restoreRefusal
+	switch {
+	case effects && runCtx.Err() != nil:
+		return e.settleRecovery(id, p, v.RunID, "The restore was cancelled or reached its time limit.")
+	case effects:
+		return e.settleRecovery(id, p, v.RunID, "The restore failed while restoring or verifying its data.")
+	case ctx.Err() != nil:
+		return e.finish(id, "cancelled", "The restore was cancelled or expired before it changed anything.")
+	case runCtx.Err() != nil:
+		return e.finish(id, "failed", "The restore reached its time limit before it changed anything.")
+	case errors.As(err, &refused):
+		return e.finish(id, "failed", "Restore refused before anything was created: "+refused.Error()+".")
+	case errors.Is(err, errResticVersion):
+		return e.finish(id, "failed", "Restore refused before anything was created: this server needs restic "+backup.ResticVersion+".")
+	}
+	return e.finish(id, "failed", "Restore failed before anything was created. Check the destination's access, that the snapshot still exists, and that this server runs the current deployment.")
 }
 
 // recoverSnapshot checks the restore against this server and the snapshot, then restores it, with
