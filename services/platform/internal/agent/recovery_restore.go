@@ -51,7 +51,7 @@ func (e *Engine) executeRecovery(ctx context.Context, c api.ExecutionCommand, r 
 	runCtx, cancel := context.WithTimeout(ctx, backup.RestoreTimeout)
 	defer cancel()
 	effects := false
-	stored, release, cleared, err := e.recoverSnapshot(runCtx, v, func() error {
+	stored, release, note, err := e.recoverSnapshot(runCtx, v, func() error {
 		if err := runCtx.Err(); err != nil {
 			return err
 		}
@@ -85,7 +85,7 @@ func (e *Engine) executeRecovery(ctx context.Context, c api.ExecutionCommand, r 
 		}
 		return e.finish(c.Id, "failed", "Restore failed before anything was created. Check the destination's access, that the snapshot still exists, and that this server runs the current deployment.")
 	}
-	stored.DumpSettings = nil
+	stored.DumpSettings, stored.ServerSettings = nil, nil
 	raw, err := stablejson.Marshal(backup.RecoveryResult{Snapshot: v.Snapshot, TargetID: v.TargetID, Manifest: stored, RestoreImage: release.Image, RestoreRoles: restoredRoles(release)})
 	if err != nil {
 		return err
@@ -93,16 +93,17 @@ func (e *Engine) executeRecovery(ctx context.Context, c api.ExecutionCommand, r 
 	return e.Journal.Mutate(c.Id, func(record *Record) {
 		result := jsontext.Value(raw)
 		record.Report.Restore = &result
-		settleReport(record, "succeeded", "Snapshot restored into a new volume and matched against its manifest. A restored database's dump ran only as its own database user, never as PostgreSQL's superuser, and its cluster was checked and its settings files reset to this server's. Nothing uses the volume until a reviewed cutover."+clearedNote(cleared))
+		settleReport(record, "succeeded", recoveredNote+note)
 	})
 }
 
 // recoverSnapshot checks the restore against this server and the snapshot, then restores it, with
-// a logical snapshot in this server's database's own release, which it returns.
-func (e *Engine) recoverSnapshot(ctx context.Context, v backup.Recovery, begin func() error) (backup.Manifest, domain.PostgresRelease, []clusterSetting, error) {
+// a logical snapshot in this server's database's own release, which it returns with what the
+// restore's note says about it.
+func (e *Engine) recoverSnapshot(ctx context.Context, v backup.Recovery, begin func() error) (backup.Manifest, domain.PostgresRelease, string, error) {
 	in := v.Installation
 	if err := e.checkRestoreOwnership(ctx, in.Policy); err != nil {
-		return backup.Manifest{}, domain.PostgresRelease{}, nil, err
+		return backup.Manifest{}, domain.PostgresRelease{}, "", err
 	}
 	// The database user's credential is the one this server's own database has, never one
 	// released with the command: the restored cluster replaces that database's volume at cutover.
@@ -110,21 +111,21 @@ func (e *Engine) recoverSnapshot(ctx context.Context, v backup.Recovery, begin f
 	if in.Policy.Method == "postgres-logical" {
 		var err error
 		if credential, err = e.databaseCredential(ctx, in.Policy); err != nil {
-			return backup.Manifest{}, domain.PostgresRelease{}, nil, restoreRefusal("this server's database is not running as the deployment describes")
+			return backup.Manifest{}, domain.PostgresRelease{}, "", restoreRefusal("this server's database is not running as the deployment describes")
 		}
 	}
 	if err := e.prepareRepository(ctx, &in, false); err != nil {
-		return backup.Manifest{}, domain.PostgresRelease{}, nil, err
+		return backup.Manifest{}, domain.PostgresRelease{}, "", err
 	}
 	m, archive, err := e.snapshotManifest(ctx, in, v.Snapshot)
 	if err != nil {
-		return backup.Manifest{}, domain.PostgresRelease{}, nil, err
+		return backup.Manifest{}, domain.PostgresRelease{}, "", err
 	}
 	if err = v.Admits(m); err != nil {
-		return backup.Manifest{}, domain.PostgresRelease{}, nil, restoreRefusal(err.Error())
+		return backup.Manifest{}, domain.PostgresRelease{}, "", restoreRefusal(err.Error())
 	}
-	cleared, release, err := e.restoreArchive(ctx, in, v.RunID, v.TargetID, v.Snapshot, archive, m, credential, begin)
-	return m, release, cleared, err
+	note, release, err := e.restoreArchive(ctx, in, v.RunID, v.TargetID, v.Snapshot, archive, m, credential, begin)
+	return m, release, note, err
 }
 
 // settleRecovery ends a restore that may have created its volume or containers. Once nothing it
@@ -148,3 +149,7 @@ func (e *Engine) settleRecovery(id uuid.UUID, p backup.Policy, run uuid.UUID, ca
 	}
 	return e.finish(id, "failed", cause+" Nothing it started is still running. Its target volume may hold partial data; nothing uses it.")
 }
+
+// recoveredNote is a successful recovery's note, before what the restore says the database lacks.
+// It is the longest note a restore's ends.
+const recoveredNote = "Snapshot restored into a new volume and matched against its manifest. A restored database's dump ran only as its own database user, never as PostgreSQL's superuser, and its cluster was checked and its settings files reset to this server's. Nothing uses the volume until a reviewed cutover."

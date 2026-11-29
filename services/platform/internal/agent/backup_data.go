@@ -383,11 +383,29 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 		return errors.New("unsupported extension version")
 	}
 
+	raw, err = e.pgQuery(ctx, db, a, serverSettingsSQL)
+	if err != nil || json.Unmarshal(raw, &m.ServerSettings) != nil || !backup.ValidServerSettings(m.ServerSettings) {
+		return errors.New("the database's server has settings a backup can't record")
+	}
 	m.Image = image
 	m.Database = a.Postgres.Database
 	m.Username = a.Postgres.Username
 	return nil
 }
+
+// serverSettingsSQL reads the server's own value of each setting of PostgresInitdb.Settings, which
+// a restore's new cluster takes from its own initdb, as a session of the database sees it. A value
+// the database's or a role's setting hides from the session is left out: the dump carries the
+// database's, and the restore names any it leaves out. No option the agent's sessions set touches
+// these settings.
+var serverSettingsSQL = func() string {
+	names := make([]string, 0, 7)
+	for _, setting := range (domain.PostgresInitdb{}).Settings() {
+		names = append(names, quoteLiteral(setting[0]))
+	}
+	// inline-sql: reads a managed database's settings, not the platform database.
+	return "SELECT COALESCE(pg_catalog.json_object_agg(name, setting), '{}') FROM pg_catalog.pg_settings WHERE name IN (" + strings.Join(names, ", ") + ") AND source NOT IN ('database', 'user', 'database user')"
+}()
 
 // superuserObjectsSQL counts the objects in a database, other than an extension's, that only a
 // superuser can create: event triggers, aggregates whose state is internal, operator classes and families, casts without a function or

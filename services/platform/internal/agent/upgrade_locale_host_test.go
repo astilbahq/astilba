@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +209,53 @@ func nativeUpgradeLocaleRefusals(t *testing.T, e *Engine, helper pgClient, sourc
 		}
 		if err != nil {
 			t.Fatal("a cluster whose ALTER SYSTEM was reset and reloaded was refused:", err)
+		}
+		// A superuser's change to pg_hba.conf or pg_ident.conf, which the new cluster wouldn't
+		// keep, is refused at preflight before the server reloads it, whichever file it's in; a
+		// comment isn't a rule. Put back, the files are accepted again (PLAT-648).
+		authentication := "client authentication rules other than what PostgreSQL " + target.Name() + "'s image gives the new cluster require a separate recipe: "
+		reapply := ". The new cluster keeps only the image's rules, which ask every network client for a password, and its database user can't change them: put back the rules the image wrote and reload the server with SELECT pg_reload_conf() before upgrading"
+		// Each file's path and what initdb wrote there.
+		type authenticationFile struct {
+			path    string
+			written []byte
+		}
+		var hbaFile, identFile authenticationFile
+		for _, file := range []struct {
+			setting string
+			read    *authenticationFile
+		}{{"hba_file", &hbaFile}, {"ident_file", &identFile}} {
+			raw, err := e.pgQuery(ctx, cluster, legacy, "SHOW "+file.setting)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.read.path = strings.TrimSpace(string(raw))
+			if file.read.written, err = e.dataOutput(ctx, cluster, "cat", file.read.path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Writing in place keeps the file's inode, so its owner and mode stay as initdb made them.
+		write := func(path string, content []byte) {
+			t.Helper()
+			if err := e.containerExec(ctx, cluster, io.Discard, "sh", "-c", `printf '%s' "$2" > "$1"`, "sh", path, string(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(hbaFile.path, append([]byte("host all all 192.0.2.0/24 reject\n"), hbaFile.written...))
+		if err := preflight(cluster); err == nil || err.Error() != authentication+"pg_hba.conf"+reapply {
+			t.Fatalf("a cluster whose pg_hba.conf rejects a network wasn't refused at preflight by name: %v", err)
+		}
+		write(identFile.path, append(slices.Clone(identFile.written), "fixture alice app\n"...))
+		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err == nil || err.Error() != authentication+"pg_hba.conf and pg_ident.conf"+reapply {
+			t.Fatalf("a cluster whose pg_hba.conf and pg_ident.conf changed wasn't refused by name: %v", err)
+		}
+		write(hbaFile.path, append(slices.Clone(hbaFile.written), "# a comment\n"...))
+		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err == nil || err.Error() != authentication+"pg_ident.conf"+reapply {
+			t.Fatalf("a cluster whose pg_ident.conf maps a user wasn't refused by name: %v", err)
+		}
+		write(identFile.path, identFile.written)
+		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err != nil {
+			t.Fatal("a cluster whose authentication files were put back, but for a comment, was refused:", err)
 		}
 		for _, statement := range []string{"DROP DATABASE app WITH (FORCE)", "CREATE DATABASE app TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'"} {
 			if _, err = e.pgQuery(ctx, cluster, maintenance, statement); err != nil {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
@@ -56,6 +57,9 @@ func (e *Engine) upgradeDatabaseChecks(ctx context.Context, db pgClient, a domai
 		}
 	}
 	if err := e.upgradeLocaleCheck(ctx, db, a, target); err != nil {
+		return err
+	}
+	if err := e.upgradeAuthenticationCheck(ctx, db, a, target); err != nil {
 		return err
 	}
 	for _, other := range []struct{ database, called string }{{"postgres", "the postgres maintenance database"}, {"template1", "template1"}} {
@@ -224,6 +228,82 @@ func (e *Engine) upgradeLocaleCheck(ctx context.Context, db pgClient, a domain.A
 	}
 	if len(differ) > 0 {
 		return errors.New("an encoding, locale or setting other than what PostgreSQL " + target.Name() + "'s initdb gives the new cluster requires a separate recipe: " + strings.Join(differ, "; "))
+	}
+	return nil
+}
+
+// clientAuthenticationSQL reads, as one JSON object, the rules of the pg_hba.conf and pg_ident.conf
+// the server would read now, which only a superuser can see. The views parse the files afresh, so
+// an edit counts before the server reloads it, as it would for the isolated source, a fresh start;
+// a file one of them includes is read with it, and a line PostgreSQL can't parse comes with its
+// error. The keys are the fields' names, which the decoder matches exactly.
+// inline-sql: reads a managed database's catalog, not the platform database.
+const clientAuthenticationSQL = `SELECT pg_catalog.json_build_object(
+	'hba', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Type', COALESCE(type, ''), 'Database', COALESCE(database::text, ''), 'User', COALESCE(user_name::text, ''), 'Address', COALESCE(address, ''), 'Netmask', COALESCE(netmask, ''), 'Method', COALESCE(auth_method, ''), 'Options', COALESCE(options::text, ''), 'Error', COALESCE(error, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules),
+	'ident', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Map', COALESCE(map_name, ''), 'System', COALESCE(sys_name, ''), 'User', COALESCE(pg_username, ''), 'Error', COALESCE(error, '')) ORDER BY map_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_ident_file_mappings))`
+
+// clientAuthentication is what clientAuthenticationSQL reads.
+type clientAuthentication struct {
+	HBA []struct {
+		domain.PostgresHBARule `json:",inline"`
+		Error                  string
+	} `json:"hba"`
+	Ident []struct {
+		domain.PostgresIdentMap `json:",inline"`
+		Error                   string
+	} `json:"ident"`
+}
+
+// readClientAuthentication reads the server's client authentication rules, as the superuser a
+// maintains the database as, and names each file whose rules aren't want's, or that has a line
+// PostgreSQL can't parse.
+func (e *Engine) readClientAuthentication(ctx context.Context, db pgClient, a domain.Application, want domain.PostgresInitdb) ([]string, error) {
+	raw, err := e.pgQuery(ctx, db, a, clientAuthenticationSQL)
+	var read clientAuthentication
+	if err != nil || json.Unmarshal(raw, &read) != nil {
+		return nil, errors.New("cannot read the client authentication rules")
+	}
+	var differ []string
+	hba := make([]domain.PostgresHBARule, len(read.HBA))
+	for i, rule := range read.HBA {
+		if rule.Error != "" {
+			hba = nil
+			break
+		}
+		hba[i] = rule.PostgresHBARule
+	}
+	if hba == nil || !slices.Equal(hba, want.HBA) {
+		differ = append(differ, "pg_hba.conf")
+	}
+	ident := make([]domain.PostgresIdentMap, len(read.Ident))
+	for i, m := range read.Ident {
+		if m.Error != "" {
+			ident = nil
+			break
+		}
+		ident[i] = m.PostgresIdentMap
+	}
+	if ident == nil || !slices.Equal(ident, want.Ident) {
+		differ = append(differ, "pg_ident.conf")
+	}
+	return differ, nil
+}
+
+// upgradeAuthenticationCheck refuses an upgrade whose new cluster would silently replace the
+// source's client authentication rules with the ones target's image writes. Before the owner model
+// the database user is a superuser and can change pg_hba.conf and pg_ident.conf, such as to reject
+// a network or require a stronger method for a user. The new cluster is in the owner model, where
+// the restore holds these files to the image's and the database user can't change them, so the
+// rules can't be made again afterwards. Nor can they come along: a rule the superuser of old wrote
+// that trusts a network would let it in as the new cluster's superuser, which has no password. The
+// refusal names each file.
+func (e *Engine) upgradeAuthenticationCheck(ctx context.Context, db pgClient, a domain.Application, target domain.PostgresRelease) error {
+	differ, err := e.readClientAuthentication(ctx, db, a, target.Initdb)
+	if err != nil {
+		return err
+	}
+	if len(differ) > 0 {
+		return errors.New("client authentication rules other than what PostgreSQL " + target.Name() + "'s image gives the new cluster require a separate recipe: " + strings.Join(differ, " and ") + ". The new cluster keeps only the image's rules, which ask every network client for a password, and its database user can't change them: put back the rules the image wrote and reload the server with SELECT pg_reload_conf() before upgrading")
 	}
 	return nil
 }

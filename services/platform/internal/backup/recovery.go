@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/google/uuid"
 )
 
@@ -84,9 +85,31 @@ func ValidDumpSettings(s map[string]string) bool {
 	valid := len(s) == len(DumpSettings)
 	for _, name := range DumpSettings {
 		v, ok := s[name]
-		valid = valid && ok && len(v) <= 256 && !strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || r > 0x7e })
+		valid = valid && ok && recordable(v)
 	}
 	return valid
+}
+
+// ValidServerSettings reports whether s holds values only for settings of
+// domain.PostgresInitdb.Settings, each one ValidDumpSettings would accept. A backup refuses a
+// database whose server has any other.
+func ValidServerSettings(s map[string]string) bool {
+	names := map[string]bool{}
+	for _, setting := range (domain.PostgresInitdb{}).Settings() {
+		names[setting[0]] = true
+	}
+	for name, v := range s {
+		if !names[name] || !recordable(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// recordable is whether a manifest can record a setting's value: at most 256 characters of
+// printable ASCII.
+func recordable(v string) bool {
+	return len(v) <= 256 && !strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || r > 0x7e })
 }
 
 // recipeBounded checks what a manifest holds against what the recipe writes.
@@ -108,6 +131,7 @@ func (m Manifest) recipeBounded() error {
 	if m.DumpSettings != nil {
 		bounded = bounded && ValidDumpSettings(m.DumpSettings)
 	}
+	bounded = bounded && ValidServerSettings(m.ServerSettings)
 	if !bounded {
 		return errors.New("snapshot manifest is outside its recipe's bounds")
 	}

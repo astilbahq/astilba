@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/astilbahq/astilba/services/platform/internal/backup"
 	"github.com/astilbahq/astilba/services/platform/internal/domain"
 )
 
@@ -97,6 +98,41 @@ func TestSettingNameMatchesAsTheServerDoes(t *testing.T) {
 		if got := settingName(name); got != want {
 			t.Errorf("%q: %q", name, got)
 		}
+	}
+}
+
+// A restore names the backed-up server's settings the restored database's server gives other values,
+// never the values, and says how the database can have them again (PLAT-634).
+func TestServerSettingsNoteNamesWhatTheRestoreChanged(t *testing.T) {
+	release, _ := domain.PostgresReleaseOf(domain.PostgresImage)
+	all := map[string]string{}
+	for _, setting := range release.Initdb.Settings() {
+		all[setting[0]] = setting[1]
+	}
+	if changed := changedServerSettings(backup.Manifest{ServerSettings: all}, release); changed != nil {
+		t.Fatalf("a server with this server's settings changed %v", changed)
+	}
+	// A manifest from before backups recorded them names none, nor does a setting the database's
+	// own setting hid from the dump, which the manifest leaves out.
+	if changed := changedServerSettings(backup.Manifest{}, release); changed != nil {
+		t.Fatalf("a manifest without the server's settings changed %v", changed)
+	}
+	monetary := map[string]string{"lc_monetary": "C", "lc_time": release.Initdb.Time}
+	if note := serverSettingsNote(changedServerSettings(backup.Manifest{ServerSettings: monetary}, release)); note != " The backed-up server's lc_monetary differs from this server's, which the restored database now has: set it for the database with ALTER DATABASE ... SET where the application needs the old value." {
+		t.Fatalf("the note is %q", note)
+	}
+	for name := range all {
+		all[name] = "other"
+	}
+	note := serverSettingsNote(changedServerSettings(backup.Manifest{ServerSettings: all}, release))
+	if note != " The backed-up server's lc_messages, lc_monetary, lc_numeric, lc_time, DateStyle, default_text_search_config and TimeZone differ from this server's, which the restored database now has: set them for the database with ALTER DATABASE ... SET where the application needs the old values; lc_messages needs the superuser." {
+		t.Fatalf("the note is %q", note)
+	}
+	if strings.Contains(note, "other") || len(note) > serverSettingsNoteLimit || len(recoveredNote)+clearedNoteLimit+serverSettingsNoteLimit > 1024 {
+		t.Fatalf("the notes take %d, %d and %d bytes", len(recoveredNote), clearedNoteLimit, len(note))
+	}
+	if serverSettingsNote(nil) != "" {
+		t.Fatal("a restore that changed no server setting has a note")
 	}
 }
 
