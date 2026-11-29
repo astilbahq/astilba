@@ -126,8 +126,12 @@ func TestAMalformedPolicyDoesntStopOtherKeyInstalls(t *testing.T) {
 	if b := k.installed(t); b.Installation.Policy.ID != policy.ID {
 		t.Fatalf("installed %s, want %s", b.Installation.Policy.ID, policy.ID)
 	}
-	k.run(t, keySweep{})
-	if state, _ := k.keyState(t, old.Id); state != "revoked" {
-		t.Fatalf("after the server installed the new key, the old one is %s", state)
-	}
+	// The pass that supersedes the old key may leave its revocation to a later one, when a sweep an
+	// owner action asked for holds the key's claim.
+	waitFor(t, "after the server installed the new key, the old one wasn't revoked", 30*time.Second, func() bool {
+		k.exec(t, `UPDATE backup_storage_keys SET next_attempt_at=now() WHERE id=$1 AND state='revoking'`, old.Id)
+		k.run(t, keySweep{})
+		state, _ := k.keyState(t, old.Id)
+		return state == "revoked"
+	})
 }
