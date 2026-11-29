@@ -47,14 +47,17 @@ UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id = @workspa
 
 -- name: HoldBackupStorageAccountClaim :one
 -- Whether a check claimed at claimed may record, locking the account while it does: only a later
--- claim, whose check read IAM after this one, replaces it. A request since leaves checked_at NULL,
--- and the check still records; the check that answers the request reports after it.
+-- claim, whose check read IAM after this one, replaces it, whether that claim is still running or
+-- has reported or given its claim back since. A request since leaves checked_at NULL, and the check
+-- still records; the check that answers the request reports after it.
 SELECT true FROM backup_storage_accounts
-WHERE workspace_id = @workspace_id AND id = @id AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz) FOR UPDATE;
+WHERE workspace_id = @workspace_id AND id = @id AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz)
+    AND (reported_at IS NULL OR reported_at < @claimed::timestamptz) FOR UPDATE;
 
 -- name: RecordBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp()
-WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz);
+WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz)
+    AND (reported_at IS NULL OR reported_at < @claimed::timestamptz);
 
 -- name: ReleaseBackupStorageAccountCheck :exec
 -- A check that failed in management, or was stopped, gives its claim back unless a later claim
@@ -65,7 +68,8 @@ UPDATE backup_storage_accounts SET
     checked_at = CASE WHEN sqlc.narg(check_error)::text IS NULL OR checked_at IS NULL THEN NULL ELSE clock_timestamp() - interval '1 day' END,
     check_error = coalesce(sqlc.narg(check_error)::text, check_error),
     reported_at = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_at ELSE clock_timestamp() END
-WHERE workspace_id = @workspace_id AND id = @id AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz);
+WHERE workspace_id = @workspace_id AND id = @id AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz)
+    AND (reported_at IS NULL OR reported_at < @claimed::timestamptz);
 
 -- name: RevokingFoundBackupStorageKeys :many
 -- The found users management is revoking, for the accounts' views.

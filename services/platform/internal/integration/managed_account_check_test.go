@@ -312,8 +312,9 @@ func storageAccountNow(t *testing.T, b *browser, base string) api.BackupStorageA
 }
 
 // A check that read IAM before a peer's user was made again under its name, and reports after a
-// check asked for since, records nothing. Its listing would show the old user, with the owner's
-// acknowledgement of it, in place of the new one, which would then raise no alert.
+// check asked for since, records nothing, even once the owner has asked for another. Its listing
+// would show the old user, with the owner's acknowledgement of it, in place of the new one, which
+// would then raise no alert.
 func TestACheckOvertakenByANewerOneRecordsNothing(t *testing.T) {
 	p := newPeerUsers(t)
 	ctx := context.Background()
@@ -353,6 +354,7 @@ func TestACheckOvertakenByANewerOneRecordsNothing(t *testing.T) {
 	p.aws.CreateUser(name, p.path, p.boundary, tags, "")
 	p.exec(t, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE id=$1`, id)
 	runJob(t, p.f, accountCheck{})
+	p.exec(t, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE id=$1`, id)
 	resume()
 	waitFor(t, "the first check didn't finish", 30*time.Second, func() bool {
 		var state string
@@ -510,10 +512,16 @@ func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	if s := read(); !s.asked || s.code == nil {
 		t.Fatalf("a check failed after the owner asked again left %+v", s)
 	}
-	claimed = set(`checked_at=clock_timestamp()-interval '1 second',check_error=NULL`)
+	claimed = set(`checked_at=clock_timestamp(),check_error=NULL`)
 	set(`checked_at=clock_timestamp()`)
 	release(claimed, "management_failed")
 	if s := read(); s.asked || s.due || s.code != nil {
 		t.Fatalf("a claim a later one replaced was given back: %+v", s)
+	}
+	claimed = set(`checked_at=clock_timestamp()`)
+	set(`checked_at=NULL,reported_at=clock_timestamp()`)
+	release(claimed, "management_failed")
+	if s := read(); !s.asked || s.code != nil {
+		t.Fatalf("a claim a later one reported over was given back: %+v", s)
 	}
 }

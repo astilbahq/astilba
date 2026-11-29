@@ -662,7 +662,8 @@ func (q *Queries) HandOverServerBackupStorageKeys(ctx context.Context, arg HandO
 
 const holdBackupStorageAccountClaim = `-- name: HoldBackupStorageAccountClaim :one
 SELECT true FROM backup_storage_accounts
-WHERE workspace_id = $1 AND id = $2 AND (checked_at IS NULL OR checked_at <= $3::timestamptz) FOR UPDATE
+WHERE workspace_id = $1 AND id = $2 AND (checked_at IS NULL OR checked_at <= $3::timestamptz)
+    AND (reported_at IS NULL OR reported_at < $3::timestamptz) FOR UPDATE
 `
 
 type HoldBackupStorageAccountClaimParams struct {
@@ -672,8 +673,9 @@ type HoldBackupStorageAccountClaimParams struct {
 }
 
 // Whether a check claimed at claimed may record, locking the account while it does: only a later
-// claim, whose check read IAM after this one, replaces it. A request since leaves checked_at NULL,
-// and the check still records; the check that answers the request reports after it.
+// claim, whose check read IAM after this one, replaces it, whether that claim is still running or
+// has reported or given its claim back since. A request since leaves checked_at NULL, and the check
+// still records; the check that answers the request reports after it.
 func (q *Queries) HoldBackupStorageAccountClaim(ctx context.Context, arg HoldBackupStorageAccountClaimParams) (bool, error) {
 	row := q.db.QueryRow(ctx, holdBackupStorageAccountClaim, arg.WorkspaceID, arg.ID, arg.Claimed)
 	var column_1 bool
@@ -1125,6 +1127,7 @@ func (q *Queries) RecordBackupRemintFailure(ctx context.Context, arg RecordBacku
 const recordBackupStorageAccountCheck = `-- name: RecordBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET check_error = $1,report = $2,reported_at = clock_timestamp()
 WHERE workspace_id = $3 AND id = $4 AND generation = $5 AND (checked_at IS NULL OR checked_at <= $6::timestamptz)
+    AND (reported_at IS NULL OR reported_at < $6::timestamptz)
 `
 
 type RecordBackupStorageAccountCheckParams struct {
@@ -1295,6 +1298,7 @@ UPDATE backup_storage_accounts SET
     check_error = coalesce($1::text, check_error),
     reported_at = CASE WHEN $1::text IS NULL THEN reported_at ELSE clock_timestamp() END
 WHERE workspace_id = $2 AND id = $3 AND (checked_at IS NULL OR checked_at <= $4::timestamptz)
+    AND (reported_at IS NULL OR reported_at < $4::timestamptz)
 `
 
 type ReleaseBackupStorageAccountCheckParams struct {
