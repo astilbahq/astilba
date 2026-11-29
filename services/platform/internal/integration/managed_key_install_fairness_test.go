@@ -65,26 +65,19 @@ func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
 		t.Fatalf("the crafted keys' policy has installed its generation: %v", err)
 	}
 
-	// A workspace whose key has been looked at this pass goes after one whose key hasn't.
+	// The claim takes the workspace whose turn came longest ago, whatever keys an import gave
+	// another: once the other workspace has had a turn, this one's key goes next, ahead of the
+	// other's three still due, though they sort first and haven't been looked at. A pass that had
+	// room for only the other workspace's turn leaves this one first for the next, rather than
+	// giving the other its turn again.
 	tx, err := k.f.st.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	for served, want := range map[bool]uuid.UUID{false: o.ws, true: k.ws} {
-		sp, err := tx.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		params := db.ClaimDueKeyInstallParams{StalledWorkspaces: []uuid.UUID{}, ServedWorkspaces: []uuid.UUID{}}
-		if served {
-			params.ServedWorkspaces = []uuid.UUID{o.ws}
-		}
-		if claimed, err := db.New(sp).ClaimDueKeyInstall(ctx, params); err != nil || claimed.WorkspaceID != want {
-			t.Fatalf("with the other workspace served %v, the claim took %+v: %v", served, claimed, err)
-		}
-		if err = sp.Rollback(ctx); err != nil {
-			t.Fatal(err)
+	for turn, want := range []uuid.UUID{o.ws, k.ws, o.ws} {
+		if claimed, err := db.New(tx).ClaimDueKeyInstall(ctx, []uuid.UUID{}); err != nil || claimed.WorkspaceID != want {
+			t.Fatalf("turn %d took %+v, want workspace %s: %v", turn, claimed, want, err)
 		}
 	}
 	if err = tx.Rollback(ctx); err != nil {

@@ -167,6 +167,11 @@ type BackupDestination struct {
 	RekeyRequestedAt *time.Time  `json:"rekey_requested_at"`
 }
 
+type BackupKeyInstallTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ServedAt    time.Time `json:"served_at"`
+}
+
 type BackupPolicy struct {
 	ID                   uuid.UUID `json:"id"`
 	WorkspaceID          uuid.UUID `json:"workspace_id"`

@@ -230,8 +230,8 @@ func installRequestKey(key, policy uuid.UUID, generation int64, attempt int32) u
 
 // Installs are database work that takes milliseconds apiece. They come before revocation, which
 // waits on AWS, and may use keyInstallBudget of the key sweep's pass, and each workspace
-// keyInstallShare of that, so revocation keeps the rest of the pass and a workspace's install
-// isn't put back past the pass by fewer than keyInstallBudget/keyInstallShare others.
+// keyInstallShare of that, so revocation keeps the rest of the pass and each pass gives at least
+// keyInstallBudget/keyInstallShare workspaces a turn.
 const (
 	keyInstallBudget = 3 * time.Second
 	keyInstallShare  = time.Second
@@ -241,24 +241,22 @@ const (
 // are due or its part of the pass ends. An environment runs one operation at a time, so an
 // install that can't start now is tried again a minute on. One that ended without its server
 // reporting the generation, for example because the agent was offline until the command expired,
-// is tried again under the key's next attempt, backing off. Each workspace with a key due has one
-// looked at before any has a second, and one whose keys have used its share sits out the rest of
-// the pass.
+// is tried again under the key's next attempt, backing off. The claim takes the workspace whose
+// turn came longest ago, so each workspace with a key due has one looked at before any has a
+// second, and a workspace waits for at most the passes the workspaces ahead of it take a turn
+// each in. One whose keys have used its share sits out the rest of the pass.
 func (s *Service) queueKeyInstalls(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, keyInstallBudget)
 	defer cancel()
 	spent := map[uuid.UUID]time.Duration{}
-	served, stalled := []uuid.UUID{}, []uuid.UUID{}
+	stalled := []uuid.UUID{}
 	for {
-		k, err := s.Store.Queries.ClaimDueKeyInstall(ctx, db.ClaimDueKeyInstallParams{StalledWorkspaces: stalled, ServedWorkspaces: served})
+		k, err := s.Store.Queries.ClaimDueKeyInstall(ctx, stalled)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
 			return err
-		}
-		if _, ok := spent[k.WorkspaceID]; !ok {
-			served = append(served, k.WorkspaceID)
 		}
 		began := time.Now()
 		_ = sweep.Item(ctx, "backup_key_install", k.WorkspaceID, keyInstallShare-spent[k.WorkspaceID], func(item context.Context) error {

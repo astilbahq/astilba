@@ -309,16 +309,27 @@ UPDATE backup_policies SET configuration = @configuration WHERE workspace_id = @
 -- out of time on it keeps its place without trying it again at once. It reads whether a key lists
 -- installs from lists_installs, through its index, and never the installs: which are waiting is
 -- read in the key's own workspace (KeyPendingInstalls), under that workspace's share of the pass,
--- so a workspace's installs, however many an import gave it, cost only its share. A pass's
--- workspaces each have a key claimed before any has a second.
-UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
-WHERE id = (SELECT k.id FROM backup_storage_keys k
-    WHERE k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
-        AND (k.install_next_at IS NULL OR k.install_next_at <= now())
-        AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
-    ORDER BY k.workspace_id = ANY(@served_workspaces::uuid[]),k.install_next_at NULLS FIRST,k.id
-    LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id;
+-- so a workspace's installs, however many an import gave it, cost only its share. It takes a key
+-- of the workspace whose turn came longest ago, or that has had none, and records the turn, so
+-- each workspace with installs due has a key claimed before any has a second, in a pass and
+-- across passes: however many keys an import gave a workspace, another workspace waits only for
+-- the workspaces ahead of it to have a turn each. Within a workspace, the key looked at longest
+-- ago goes first.
+WITH claimed AS (
+    UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
+    WHERE id = (SELECT k.id FROM backup_storage_keys k
+        LEFT JOIN backup_key_install_turns t ON t.workspace_id = k.workspace_id
+        WHERE k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+            AND (k.install_next_at IS NULL OR k.install_next_at <= now())
+            AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
+        ORDER BY t.served_at NULLS FIRST,k.install_next_at NULLS FIRST,k.id
+        LIMIT 1 FOR UPDATE OF k SKIP LOCKED)
+    RETURNING workspace_id,id
+), turn AS (
+    INSERT INTO backup_key_install_turns(workspace_id,served_at) SELECT workspace_id,clock_timestamp() FROM claimed
+    ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at
+)
+SELECT workspace_id,id FROM claimed;
 
 -- name: KeyPendingInstalls :many
 -- The policies in active environments whose install would carry the key and that their server
