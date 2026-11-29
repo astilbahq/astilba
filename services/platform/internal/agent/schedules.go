@@ -6,13 +6,11 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
 	"github.com/astilbahq/astilba/services/platform/internal/deadline"
-	"github.com/astilbahq/astilba/services/platform/internal/execution"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
@@ -23,6 +21,9 @@ type scheduleState struct {
 	Runs         []backup.Run
 	Sequence     int64
 	Writers      []string
+	// WritersDocker is the Docker daemon that stopped Writers. Records made before agents kept
+	// it have none; see settleRemovedWriters.
+	WritersDocker dockerIdentity `json:",omitzero"`
 	// Unsettled are the Writers whose stop the agent sent without seeing it finish, so that
 	// Docker may still be stopping them; see resumeBackupWriters. Agents that don't know it
 	// start only a writer they find stopped, as they always have.
@@ -197,17 +198,21 @@ func (e *Engine) executeBackup(ctx context.Context, c api.ExecutionCommand, r Re
 	// An interrupted backup or restore is settled by what its run did, whether or not it was
 	// cancelled since: the agent can stop after a run succeeds and before its command finishes.
 	if r.Checkpoint != "accepted" && (b.Action == "backup" || b.Action == "restore") {
-		outcome, err := e.interruptedRunOutcome(b)
+		outcome, warning, err := e.interruptedRunOutcome(b)
 		switch {
 		case err != nil:
 			return err
 		case outcome == "succeeded":
 			return e.finish(c.Id, "succeeded", backupSucceededNote)
+		case outcome == "failed" && warning != "":
+			// Refused, whether or not it was cancelled since.
+			return e.finish(c.Id, "failed", warning)
 		case outcome == "failed" && e.cancelled(c.Id):
 			return e.finish(c.Id, "cancelled", "Cancelled. The interrupted run failed or changed nothing; run history records which.")
 		case outcome == "failed":
 			return e.finish(c.Id, "failed", "The interrupted run failed or changed nothing; run history records which. It will not be repeated automatically.")
 		}
+		// A run still uncertain holds the host, so Execute has settled its command already.
 		return e.finish(c.Id, "needs_attention", interruptedBackupNote)
 	}
 	// Any other command runs again from the start, whether or not it was stopped part way: an
@@ -328,143 +333,41 @@ func (e *Engine) executeBackup(ctx context.Context, c api.ExecutionCommand, r Re
 	default:
 		err = errors.New("unsupported backup action")
 	}
+	return e.endBackup(parent, ctx, c.Id, b.Action, err)
+}
+
+// endBackup finishes the command id of a backup action, which returned err. parent is the
+// agent's context and ctx the command's, either of which may have ended since.
+func (e *Engine) endBackup(parent, ctx context.Context, id uuid.UUID, action string, err error) error {
 	if parent.Err() != nil {
 		return parent.Err()
+	}
+	// A restore that refused its database gives its run's warning that the database may have
+	// been compromised, whatever else ended its command.
+	warning := ""
+	if errors.As(err, new(clusterRefusal)) {
+		warning = runCompromise(err)
 	}
 	// A run left uncertain holds the host, so its command is not settled either: a coordinated
 	// leaf that needs attention can be rejected, and resolve-run settles a standalone one.
 	if errors.Is(err, errRunUncertain) {
-		return e.finish(c.Id, "needs_attention", interruptedBackupNote)
+		return e.finish(id, "needs_attention", keepCompromise(warning, interruptedBackupNote))
 	}
-	if err != nil && ctx.Err() != nil && (b.Action == "backup" || b.Action == "restore") {
-		return e.finish(c.Id, "cancelled", "Backup command cancelled or expired. Its run failed or changed nothing; run history records which.")
+	if warning != "" {
+		return e.finish(id, "failed", warning)
+	}
+	if err != nil && ctx.Err() != nil && (action == "backup" || action == "restore") {
+		return e.finish(id, "cancelled", "Backup command cancelled or expired. Its run failed or changed nothing; run history records which.")
 	}
 	if err != nil && ctx.Err() != nil {
-		return e.finish(c.Id, "cancelled", "Backup command cancelled or expired before it completed. No schedule was changed.")
+		return e.finish(id, "cancelled", "Backup command cancelled or expired before it completed. No schedule was changed.")
 	}
 	if err != nil {
-		return e.finish(c.Id, "failed", "Backup action failed. Check policy compatibility, storage access, available capacity and the run history. No existing data was replaced.")
+		return e.finish(id, "failed", "Backup action failed. Check policy compatibility, storage access, available capacity and the run history. No existing data was replaced.")
 	}
-	return e.finish(c.Id, "succeeded", backupSucceededNote)
+	return e.finish(id, "succeeded", backupSucceededNote)
 }
 
-// TickSchedules is independent of management connectivity. It shares the host
-// execution lock with deployments and persists each run before external effects.
-func (e *Engine) TickSchedules(ctx context.Context) error { return e.tickSchedules(ctx, time.Now) }
-func (e *Engine) tickSchedules(ctx context.Context, clock func() time.Time) error {
-	// A schedule due while a command pulls its images runs on a later tick.
-	if !e.lockUnlessLent() {
-		return nil
-	}
-	defer e.mu.Unlock()
-	if held, err := e.Journal.recoveryHeld(); err != nil {
-		return err
-	} else if held {
-		return nil
-	}
-	if blocked, err := e.Journal.hasCrossHostBarrier(); err != nil {
-		return err
-	} else if blocked {
-		return nil
-	}
-	upgrades, err := e.Journal.upgrades()
-	if err != nil {
-		return err
-	}
-	for _, u := range upgrades {
-		if u.Status.Active() {
-			return nil
-		}
-	}
-
-	states, err := e.Journal.scheduleStates()
-	if err != nil {
-		return err
-	}
-	pending, err := e.Journal.Pending()
-	if err != nil {
-		return err
-	}
-	for _, r := range pending {
-		if !execution.Terminal(r.Report.State) {
-			return nil
-		}
-	}
-	blocked := false
-	for i := range states {
-		s := &states[i]
-		if e.settleUnremoved(s) {
-			if err = e.Journal.saveSchedule(*s); err != nil {
-				return err
-			}
-		}
-		if len(s.Writers) > 0 {
-			if err = e.resumeBackupWriters(ctx, s); err != nil {
-				return err
-			}
-		}
-		changed := settleUnstarted(s, clock().UTC())
-		for i := range s.Runs {
-			if s.Runs[i].State == "running" && (s.Unremoved == nil || s.Runs[i].ID != s.Unremoved.Run) {
-				s.Runs[i].State = "needs_attention"
-				s.Runs[i].Note = "The agent restarted during this run. Inspect its resources before authorizing another policy generation."
-				changed = true
-			}
-		}
-		if changed {
-			if err = e.Journal.saveSchedule(*s); err != nil {
-				return err
-			}
-		}
-		blocked = blocked || hasUncertainRun(*s)
-	}
-	if blocked {
-		return nil
-	}
-	sort.Slice(states, func(i, j int) bool { return states[i].Installation.Next.Before(states[j].Installation.Next) })
-	for _, s := range states {
-		now := clock().UTC()
-		p := s.Installation.Policy
-		if p.Coordinated {
-			continue
-		}
-		if p.RequiresQuiescence() {
-			active, err := e.Journal.unit(p.Plan.UnitID)
-			if err != nil {
-				return err
-			}
-			if active.Plan.Specification.HasRemotePlacement() {
-				continue
-			}
-		}
-		if !p.Enabled || hasUncertainRun(s) || s.Installation.Next.IsZero() || now.Before(s.Installation.Next) {
-			continue
-		}
-		at, future, dueErr := p.Schedule.Due(s.Installation.Next, now)
-		if dueErr != nil {
-			return dueErr
-		}
-		s.Installation.Next = future
-		if p.Method == "container-job" && now.Sub(at) > time.Minute {
-			end := now
-			if err = trimRunHistory(&s, 127); err != nil {
-				return err
-			}
-			s.Runs = append(s.Runs, backup.Run{ID: backup.RunID(p, at), PolicyID: p.ID, Generation: p.Generation, ScheduledAt: at, StartedAt: now, FinishedAt: &end, State: "skipped", Note: "Missed container job skipped; no external effects were replayed."})
-			if err = e.Journal.saveSchedule(s); err != nil {
-				return err
-			}
-			continue
-		}
-		if err = e.runScheduled(ctx, &s, at, backup.RunID(p, at), "", uuid.Nil); err != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if hasUncertainRun(s) {
-			return nil
-		}
-	}
-	return nil
-}
 func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Time, id uuid.UUID, snapshot string, target uuid.UUID) error {
 	// A run the agent stopped before its first effect is failed before another can take its mark.
 	settleUnstarted(s, time.Now().UTC())
@@ -507,6 +410,16 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 	} else {
 		err = e.backupSnapshot(runCtx, s, &r)
 	}
+	return e.endRun(ctx, runCtx, s, index, r, snapshot, cleared, err)
+}
+
+// endRun settles run r, s.Runs[index], whose work ended with err, and whose command's context was
+// ctx and its own runCtx, either of which may have ended since. A restore's run restored
+// snapshot. A restore that refused its database warns that the database may have been
+// compromised, whatever else ended its run: the refusal is the run's outcome even when a cancel,
+// the run's time limit or the agent stopping lands just after it.
+func (e *Engine) endRun(ctx, runCtx context.Context, s *scheduleState, index int, r backup.Run, snapshot string, cleared []clusterSetting, err error) error {
+	compromised := errors.As(err, new(clusterRefusal))
 	if err != nil && ctx.Err() != nil && settleUnstarted(s, time.Now().UTC()) {
 		// A run stopped before its first effect changed nothing.
 		return errors.Join(ctx.Err(), e.Journal.saveSchedule(*s))
@@ -529,6 +442,8 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 		job := s.Installation.Policy.Method == "container-job" && r.ExitCode != nil
 		var refused restoreRefusal
 		switch timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded); {
+		case compromised:
+			r.Note = runCompromise(err)
 		case ctx.Err() != nil && job:
 			r.Note = "Container job stopped because its command was cancelled or reached its time limit; its owned container was stopped and the exit result recorded."
 		case ctx.Err() != nil:
@@ -537,8 +452,6 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 			r.Note = "Container job exceeded its timeout; its owned container was stopped and the exit result recorded."
 		case timedOut:
 			r.Note = "Run exceeded its configured timeout. Inspect the outcome before retrying."
-		case errors.As(err, new(clusterRefusal)):
-			r.Note = "Fresh restore refused: the restored database holds what a backup can't (" + clusterReason(err) + "), so the database may have been compromised. Nothing uses its target volume. Inspect the database before relying on its backups."
 		case errors.As(err, &refused):
 			r.Note = "Restore refused: " + refused.Error() + "."
 		case errors.Is(err, errUnsupportedPostgresImage):
@@ -561,7 +474,7 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 				r.State, r.Note, r.FinishedAt = "running", unremovedNote, nil
 			case left != "":
 				r.State = "needs_attention"
-				r.Note = unconfirmedCleanupNote(left)
+				r.Note = keepCompromise(r.Note, unconfirmedCleanupNote(left))
 			case errors.Is(err, errJobCleanup):
 				// The job exited 0 and only its own cleanup failed, which removing its container
 				// has now finished.

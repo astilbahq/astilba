@@ -1151,6 +1151,8 @@ replaces what each host holds, including peers the backup does not know about. S
    workspace invitation. The importer becomes the owner and author of imported
    history. Accounts, login credentials, billing state and runnable queue jobs
    are not transferred. Automatic Git/build policies require renewed approval.
+   A workspace has at most 100 servers, revoked ones included, as adding a
+   server enforces, so an archive holding more is refused.
 4. On the destination's Servers page, prepare each local transfer. Independently
    verify the destination's agent release public key with its operator. Save the
    transfer code in an owner-only file on the host, then stop the agent service.

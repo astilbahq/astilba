@@ -82,12 +82,13 @@ const endedBeforeWindowNote = "Ended by recovery: the newest recovery checkpoint
 // base leaves out although it was created before the base's selection cut. Such a preview had ended
 // by the capture (RecoveryHistory.SelectionCut), and its request with it. The base doesn't carry an
 // ended request whose last change is older than the cut, so a restored database from before the
-// end keeps the request open, holding its preview slot, its environment's key and its secret
-// copies. Ending it here lets recovery delete the copies and destroy the key as it does for any
-// preview the merge ends (dropReleasedPreviewSecrets, DeleteEndedPreviewSecretVersions,
-// DestroyEndedEnvironmentKeys), matching the merge's erasure of those values
-// (EraseRecoveredEndedSecretVersions). A request the base carries can't name such a preview: a
-// copy further along than the base's names an environment created after the capture.
+// end keeps the request open, holding its preview slot, its environment's key, its secret copies,
+// and its route claims and volumes. Ending it here lets recovery delete the copies, destroy the key
+// and release the claims and volumes as it does for any preview the merge ends
+// (dropReleasedPreviewSecrets, DeleteEndedPreviewSecretVersions, DestroyEndedEnvironmentKeys,
+// ReleaseEndedPreviewRouteClaims, ReleaseEndedPreviewVolumes), matching the merge's erasure of
+// those values (EraseRecoveredEndedSecretVersions). A request the base carries can't name such a
+// preview: a copy further along than the base's names an environment created after the capture.
 func endPreviewsEndedBeforeWindow(a portability.Archive, history *portability.RecoveryHistory) error {
 	if history == nil {
 		return nil

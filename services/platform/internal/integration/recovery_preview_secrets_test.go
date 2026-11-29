@@ -1,9 +1,11 @@
 package integration
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 
+	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/pipeline"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
@@ -195,6 +197,84 @@ func TestRecoveryEndsAPreviewThatEndedBeforeTheWindow(t *testing.T) {
 	for env, version := range map[uuid.UUID]uuid.UUID{open: previews.secrets[1].Id, newer: newerSecret.Id} {
 		if claimCounter(t, r.f, keys, r.ws, env) != 1 || claimCounter(t, r.f, values+` AND v.id=$3`, r.ws, env, version) != 1 {
 			t.Fatal("recovery ended an open preview's key or secret copy", env)
+		}
+	}
+}
+
+// A preview recovery ends releases its hostnames, ports and volumes as its cleanup did, so a
+// primary's ingress plan on its host no longer names it, and so does one the database already had
+// ended whose host is no longer revoked. On a revoked host they stay listed, as revoking the host
+// left them, since the host may still have them. An open preview keeps its own.
+func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
+	var previews seededPreviews
+	var host, onRevoked, onRevokedRequest, earlier uuid.UUID
+	revoked := uuid.New()
+	r := newParticipantRecovery(t, func(f *fixture, b *browser, ws, _ uuid.UUID) {
+		host = claimUUID(t, f, `SELECT id FROM servers WHERE workspace_id=$1 ORDER BY id LIMIT 1`, ws)
+		previews = seedPreviews(t, f, b, ws, host)
+		if _, err := f.st.Pool.Exec(t.Context(), `INSERT INTO servers(id,workspace_id,name,role,preview_only,revoked,revoked_at) VALUES($1,$2,'Revoked previews','combined',true,true,now())`, revoked, ws); err != nil {
+			t.Fatal(err)
+		}
+		onRevokedRequest, onRevoked, _ = openPreview(t, f, b, ws, previews, 10)
+		var earlierRequest uuid.UUID
+		earlierRequest, earlier, _ = openPreview(t, f, b, ws, previews, 11)
+		if _, err := f.st.Pool.Exec(t.Context(), `UPDATE preview_requests SET state='deleted' WHERE id=$1`, earlierRequest); err != nil {
+			t.Fatal(err)
+		}
+		replicaExec(t, f,
+			restoreStatement{`UPDATE deployment_units SET server_id=$2 WHERE environment_id=$1`, []any{onRevoked, revoked}},
+			restoreStatement{`UPDATE environments SET created_at=now()-interval '200 days' WHERE id=ANY($1)`, []any{[]uuid.UUID{previews.envs[0], previews.envs[1], onRevoked}}},
+			restoreStatement{`UPDATE preview_requests SET state='deleted',updated_at=now()-interval '200 days' WHERE id=ANY($1)`, []any{[]uuid.UUID{previews.requests[0], onRevokedRequest}}},
+		)
+	})
+	ended, open := previews.envs[0], previews.envs[1]
+	// The restored backup is from before both requests ended, when each preview had been admitted
+	// with a hostname and a volume. It also holds those of a preview that had already ended there,
+	// on a host renewed since its revocation.
+	servers := map[uuid.UUID]uuid.UUID{ended: host, open: host, onRevoked: revoked, earlier: host}
+	statements := []restoreStatement{{`UPDATE preview_requests SET state='ready',updated_at=now()-interval '250 days' WHERE id=ANY($1)`, []any{[]uuid.UUID{previews.requests[0], onRevokedRequest}}}}
+	for env, server := range servers {
+		statements = append(statements,
+			restoreStatement{`INSERT INTO route_claims(server_id,claim,workspace_id,environment_id) VALUES($1,'http:'||$2::uuid||'.example.test',$3,$2::uuid)`, []any{server, env, r.ws}},
+			restoreStatement{`INSERT INTO managed_volumes(workspace_id,environment_id,unit_id,id) SELECT workspace_id,environment_id,id,gen_random_uuid() FROM deployment_units WHERE workspace_id=$1 AND environment_id=$2`, []any{r.ws, env}},
+		)
+	}
+	replicaExec(t, r.f, statements...)
+	routed := func() []string {
+		t.Helper()
+		rows, err := db.New(r.f.st.Pool).ServerRoutedEnvironments(r.ctx, db.ServerRoutedEnvironmentsParams{WorkspaceID: r.ws, ServerID: host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := []string{}
+		for _, row := range rows {
+			if row.Purpose == "preview" {
+				names = append(names, row.Environment)
+			}
+		}
+		return names
+	}
+	if names := routed(); !slices.Equal(names, []string{"Preview 11", "Preview 7", "Preview 8"}) {
+		t.Fatal("the restored backup routes", names, "through the preview host")
+	}
+
+	r.recoverAll(t, r.exports(t, claimExport{}))
+	if n := claimCounter(t, r.f, `SELECT count(*) FROM preview_requests WHERE workspace_id=$1 AND id=ANY($2) AND state='deleted'`, r.ws, []uuid.UUID{previews.requests[0], onRevokedRequest}); n != 2 {
+		t.Fatal("recovery ended", n, "of the two previews that ended before the window, not both")
+	}
+	claims := `SELECT count(*) FROM route_claims WHERE workspace_id=$1 AND environment_id=$2`
+	volumes := `SELECT count(*) FROM managed_volumes WHERE workspace_id=$1 AND environment_id=$2 AND NOT deleted`
+	for env, gone := range map[uuid.UUID]string{ended: "a preview it ended", earlier: "a preview that had already ended"} {
+		if claimCounter(t, r.f, claims, r.ws, env) != 0 || claimCounter(t, r.f, volumes, r.ws, env) != 0 {
+			t.Fatal("recovery kept the hostname or volume of", gone)
+		}
+	}
+	if names := routed(); !slices.Equal(names, []string{"Preview 8"}) {
+		t.Fatal("after recovery the preview host routes", names)
+	}
+	for env, held := range map[uuid.UUID]string{open: "an open preview", onRevoked: "a preview on a revoked host"} {
+		if claimCounter(t, r.f, claims, r.ws, env) != 1 || claimCounter(t, r.f, volumes, r.ws, env) != 1 {
+			t.Fatal("recovery released the hostname or volume of", held)
 		}
 	}
 }

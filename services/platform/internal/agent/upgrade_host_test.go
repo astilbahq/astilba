@@ -50,9 +50,12 @@ func TestNativeSupportedMajorUpgrades(t *testing.T) {
 	h.undisturbed(t)
 }
 
+// With them, PLAT-654: a prepare that stops waiting for a writer's stop, which Docker carries on
+// with, returns to a running writer.
 func TestNativeInterruptedUpgradePreparationReturns(t *testing.T) {
 	h := newNativeUpgradeHost(t)
-	nativeUpgradeJourney(t, h.engine, interruptedUpgrades(upgradePreparationFaults), h.source(false), h.next)
+	journeys := append(interruptedUpgrades(upgradePreparationFaults), upgradeJourney{"abandoned_stop", abandonedStop, domain.Postgres17Image, domain.PostgresImage})
+	nativeUpgradeJourney(t, h.engine, journeys, h.source(false), h.next)
 	h.undisturbed(t)
 }
 
@@ -498,6 +501,8 @@ func nativeUpgradeJourney(t *testing.T, e *Engine, journeys []upgradeJourney, ne
 			if _, err = e.pgQuery(ctx, pgClient{container: source.ID}, a, "CREATE ROLE upgrade_reader NOLOGIN; GRANT upgrade_reader TO "+quoteIdentifier(a.Postgres.Username)+"; "+asDatabaseUserSQL(a, `CREATE EXTENSION hstore; CREATE SCHEMA reports; CREATE TABLE reports.events(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, value hstore NOT NULL UNIQUE); INSERT INTO reports.events(value) VALUES ('a=>b'); GRANT USAGE, CREATE ON SCHEMA reports TO upgrade_reader; ALTER TABLE reports.events OWNER TO upgrade_reader; REVOKE CREATE ON SCHEMA reports FROM upgrade_reader`)); err != nil {
 				t.Fatal(err)
 			}
+			// The context commands are sent with, which the abandoned stop's prepare is cancelled by.
+			sendCtx := ctx
 			send := func(action string, interrupt bool) Record {
 				t.Helper()
 				cmd := next(upgrade.Command{Action: action, Plan: plan, Installation: in, Secrets: secrets})
@@ -516,7 +521,7 @@ func nativeUpgradeJourney(t *testing.T, e *Engine, journeys []upgradeJourney, ne
 							panic(r)
 						}
 					}()
-					if err = e.Execute(ctx, cmd); err != nil {
+					if err = e.Execute(sendCtx, cmd); err != nil {
 						t.Fatal(err)
 					}
 				}()
@@ -603,10 +608,17 @@ func nativeUpgradeJourney(t *testing.T, e *Engine, journeys []upgradeJourney, ne
 				}
 			}
 			cutoverCrash := slices.Contains(upgradeCutoverFaults, crash)
-			r := send("prepare", crash != "" && !cutoverCrash)
+			var abandoned abandonedWriterStop
+			if crash == abandonedStop {
+				abandoned = abandonWriterStop(t, e, p, &sendCtx)
+			}
+			r := send("prepare", crash != "" && crash != abandonedStop && !cutoverCrash)
 			state, err := e.Journal.upgrade(plan.ID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if crash == abandonedStop {
+				abandoned.inFlight(t, state)
 			}
 			if crash != "" && !cutoverCrash {
 				if r.Report.State != "failed" || state.Status.Phase != "attention" || state.Status.WritesPossible {
@@ -619,6 +631,9 @@ func nativeUpgradeJourney(t *testing.T, e *Engine, journeys []upgradeJourney, ne
 				state, _ = e.Journal.upgrade(plan.ID)
 				if state.Status.Serving != "old" {
 					t.Fatal("old database was not restored")
+				}
+				if crash == abandonedStop {
+					abandoned.running(t, state)
 				}
 			} else {
 				if r.Report.State != "succeeded" || state.Status.Phase != "ready" || state.Status.WritesPossible || !backup.SnapshotID(state.Status.Snapshot) {

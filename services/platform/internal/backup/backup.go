@@ -180,6 +180,9 @@ var Extensions = []string{"hstore", "plpgsql"}
 // prints quote every identifier, the dump's encoding, and how its literals are quoted.
 var DumpSettings = []string{"TimeZone", "bytea_output", "lc_monetary", "quote_all_identifiers", "client_encoding", "standard_conforming_strings"}
 
+// NoteLimit is the most bytes of a run's note that management accepts in a report.
+const NoteLimit = 1024
+
 type Run struct {
 	ManifestHash string     `json:"manifestHash"`
 	ID           uuid.UUID  `json:"id"`

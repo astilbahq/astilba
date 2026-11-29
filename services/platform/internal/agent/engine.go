@@ -73,6 +73,9 @@ type Engine struct {
 	// pullLimit stands in for every limit on how long pulls take in tests, which can't wait as
 	// long as dockerPullTime and the commands' own, the limits when zero.
 	pullLimit time.Duration
+	// resumeLimit stands in for writerResumeTimeout in tests, which can't wait as long. It is
+	// the bound when zero.
+	resumeLimit time.Duration
 	// networkMu orders choosing a network's subnet with joining a managed network, so a
 	// subnet is never chosen inside a prefix this host is about to hold.
 	networkMu sync.Mutex
@@ -284,13 +287,9 @@ func (e *Engine) Execute(ctx context.Context, c api.ExecutionCommand) error {
 				return err
 			}
 		}
-		// Writers it can't start, or whose start it can't record, hold the host.
-		unsettled := false
-		if len(s.Writers) > 0 {
-			resume, cancel := e.cleanupContext(ctx, writerResumeTimeout)
-			unsettled = e.resumeBackupWriters(resume, s) != nil
-			cancel()
-		}
+		// Writers it can't start, or whose settling it can't record, hold the host. A writer
+		// removed or started by hand since holds nothing.
+		unsettled := len(s.Writers) > 0 && e.settleWriters(ctx, s) != nil
 		held = held || unsettled || len(s.Writers) > 0 || hasUncertainRun(*s)
 	}
 	if held && e.stopping() {
@@ -301,7 +300,9 @@ func (e *Engine) Execute(ctx context.Context, c api.ExecutionCommand) error {
 		return e.executeUpgrade(ctx, c, r)
 	}
 	if held {
-		return e.finish(c.Id, "needs_attention", "An interrupted local schedule requires inspection and resolve-run before another host operation.")
+		// A restore whose own refused run holds the host keeps that run's warning that its
+		// database may have been compromised.
+		return e.finish(c.Id, "needs_attention", keepCompromise(ownRunWarning(schedules, c), "An interrupted local schedule requires inspection and resolve-run before another host operation."))
 	}
 	if c.Kind == "update" {
 		if c.Release == nil || execution.Hash(c.Release) != c.PlanHash {

@@ -146,6 +146,9 @@ func (s *Service) RecoverCrossHost(ctx context.Context, in RecoveryImport) (_ Re
 		Roots    map[uuid.UUID]deployment.RecoveryDescriptor
 		Accepted []uuid.UUID `json:",omitempty"`
 	}{source.Hosts, recovered, accepted})
+	if err = recoveryServerLimit(before, source.Archive); err != nil {
+		return out, err
+	}
 	if in.ExpectedState != "" && in.ExpectedState != out.StateHash {
 		if repeated, err := s.repeatedRecovery(ctx, tx, in, inputHash, roots, &out); err != nil {
 			return out, err
@@ -242,7 +245,7 @@ func (s *Service) RecoverCrossHost(ctx context.Context, in RecoveryImport) (_ Re
 		return out, err
 	}
 	// Merging never deletes, so where it ends a preview the restored database lists open, that
-	// preview's secret copies are removed here.
+	// preview's secret copies are removed here, and its key destroyed.
 	if err = q.DeleteEndedPreviewSecretVersions(ctx, in.WorkspaceID); err != nil {
 		return out, err
 	}
@@ -250,6 +253,14 @@ func (s *Service) RecoverCrossHost(ctx context.Context, in RecoveryImport) (_ Re
 		return out, err
 	}
 	if err = s.Store.Broker.DestroyEndedEnvironmentKeys(ctx, q, in.WorkspaceID); err != nil {
+		return out, err
+	}
+	// Its routes and volumes are released too, as its cleanup releases them, except on a revoked
+	// host, which keeps them as revoking it does.
+	if err = q.ReleaseEndedPreviewRouteClaims(ctx, in.WorkspaceID); err != nil {
+		return out, err
+	}
+	if err = q.ReleaseEndedPreviewVolumes(ctx, in.WorkspaceID); err != nil {
 		return out, err
 	}
 	if err = portability.StoreRecoveredHistory(ctx, tx, in.WorkspaceID, source.History); err != nil {
@@ -449,6 +460,29 @@ func validateRecoveryCompatibility(before portability.Archive, source recoverySo
 		if _, required := roots[id]; required && Terminal(state) {
 			return errors.New("current management already completed this root; use ordinary transfer or a compatible newer recovery point")
 		}
+	}
+	return nil
+}
+
+// recoveryServerLimit refuses a recovery that would leave the workspace more servers than it can
+// have. Merging never deletes, so it leaves every server the restored database has and every one
+// the checkpoint carries. Each holds at most domain.MaxServers, but servers added to the restored
+// database before recovery, with the ones created after its backup that the checkpoint carries, can
+// together hold more, and those past the cap would be missing from the servers list and the alert
+// sweep.
+func recoveryServerLimit(before, checkpoint portability.Archive) error {
+	servers := map[uuid.UUID]bool{}
+	for _, archive := range []portability.Archive{before, checkpoint} {
+		for _, row := range archive.Tables["servers"] {
+			id, err := recoveryValue[uuid.UUID](row, "id")
+			if err != nil {
+				return err
+			}
+			servers[id] = true
+		}
+	}
+	if len(servers) > domain.MaxServers {
+		return fmt.Errorf("recovery would leave this workspace with %d servers, more than the %d a workspace can have, revoked ones included: servers were added to the restored management database that the newest checkpoint lacks. Restore the backup again and recover before adding servers", len(servers), domain.MaxServers)
 	}
 	return nil
 }
