@@ -303,25 +303,43 @@ ORDER BY destination_id,n LIMIT 2000;
 -- A re-mint's generation bump. The policy keeps its sealed access.
 UPDATE backup_policies SET configuration = @configuration WHERE workspace_id = @workspace_id AND id = @id;
 
--- name: PendingKeyInstalls :many
--- unscoped: the policies in active environments whose install would carry a re-minted key and
--- that their server hasn't installed yet, still at the generation the re-mint wrote, for keys whose
--- installs are due. A later owner's save installs the key too, so it ends the wait. Each pass moves
--- the keys it looks at on, so keys whose installs keep failing can't hold the head of the scan.
--- The generations are read from the key's installs, which import checks, and a policy's own are
--- compared with them as JSON rather than cast, a reported one that isn't a number counting as none,
--- so a malformed policy in one workspace leaves only itself out or pending instead of failing the
--- statement for every workspace.
-SELECT k.workspace_id,k.id AS key_id,k.install_attempts,p.id AS policy_id,p.environment_id,(i->>'generation')::bigint AS generation
+-- name: ClaimDueKeyInstall :one
+-- unscoped: the key sweep installs re-minted keys for every workspace. It claims one key whose
+-- installs are due and which has a policy waiting for one, moving the key's next look on first,
+-- so a pass that fails or runs out of time on it keeps its place without trying it again at once;
+-- the installs are read and queued in the key's own workspace (KeyPendingInstalls). A pass gives
+-- each workspace one key before any has a second, and a workspace that has used its share sits
+-- out the rest, so another workspace's keys, however many an import gave it, can't push a key
+-- back past the pass. The policy test is KeyPendingInstalls', and compares generations as JSON
+-- rather than casting them, so a malformed policy leaves out only itself.
+UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
+WHERE id = (SELECT k.id FROM backup_storage_keys k
+    WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
+        AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
+        AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
+        AND EXISTS(SELECT 1 FROM jsonb_array_elements(k.installs) i
+            JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid AND p.configuration->'generation' = i->'generation'
+            JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state = 'active'
+            WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
+    ORDER BY k.workspace_id = ANY(@served_workspaces::uuid[]),k.install_next_at NULLS FIRST,k.id
+    LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING workspace_id,id;
+
+-- name: KeyPendingInstalls :many
+-- The policies in active environments whose install would carry the key and that their server
+-- hasn't installed yet, still at the generation the re-mint wrote. A later owner's save installs
+-- the key too, so it ends the wait. The generations are read from the key's installs, which
+-- import checks, and a policy's own are compared with them as JSON rather than cast, a reported
+-- one that isn't a number counting as none, so a malformed policy leaves only itself out or
+-- pending. ClaimDueKeyInstall tests for the same policies.
+SELECT k.install_attempts,p.id AS policy_id,p.environment_id,(i->>'generation')::bigint AS generation
 FROM backup_storage_keys k
 CROSS JOIN LATERAL jsonb_array_elements(k.installs) i
 JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid AND p.configuration->'generation' = i->'generation'
 JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state = 'active'
-WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
-    AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
+WHERE k.workspace_id = @workspace_id AND k.id = @id AND k.purpose = 'server' AND k.state = 'active'
     AND COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'
-ORDER BY k.install_next_at NULLS FIRST,k.id,p.id
-LIMIT 20;
+ORDER BY p.id;
 
 -- name: InstallOperationState :one
 SELECT state FROM execution_operations WHERE workspace_id = @workspace_id AND request_key = @request_key;

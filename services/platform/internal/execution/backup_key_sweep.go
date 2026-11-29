@@ -37,8 +37,9 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, sweepPassBudget)
 	defer cancel()
 	// Each step runs whatever an earlier one hit, so nothing stops revocation. Latching runs
-	// first, so the keys it latches are revoked in the same pass.
-	return errors.Join(s.latchDerivedKeys(ctx), s.queueRemints(ctx), s.queueKeyInstalls(ctx), s.revokeDueKeys(ctx))
+	// first, so the keys it latches are revoked in the same pass, and revocation comes before
+	// installs, which take what is left of the pass, so no number of installs can hold it up.
+	return errors.Join(s.latchDerivedKeys(ctx), s.queueRemints(ctx), s.revokeDueKeys(ctx), s.queueKeyInstalls(ctx))
 }
 
 // latchDerivedKeys latches the keys whose rows say they are done with: keys still minting past

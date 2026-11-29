@@ -395,6 +395,46 @@ func (q *Queries) ClaimDueBackupStorageKey(ctx context.Context, stalledWorkspace
 	return i, err
 }
 
+const claimDueKeyInstall = `-- name: ClaimDueKeyInstall :one
+UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
+WHERE id = (SELECT k.id FROM backup_storage_keys k
+    WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
+        AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
+        AND k.workspace_id <> ALL($1::uuid[])
+        AND EXISTS(SELECT 1 FROM jsonb_array_elements(k.installs) i
+            JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid AND p.configuration->'generation' = i->'generation'
+            JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state = 'active'
+            WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
+    ORDER BY k.workspace_id = ANY($2::uuid[]),k.install_next_at NULLS FIRST,k.id
+    LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING workspace_id,id
+`
+
+type ClaimDueKeyInstallParams struct {
+	StalledWorkspaces []uuid.UUID `json:"stalled_workspaces"`
+	ServedWorkspaces  []uuid.UUID `json:"served_workspaces"`
+}
+
+type ClaimDueKeyInstallRow struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// unscoped: the key sweep installs re-minted keys for every workspace. It claims one key whose
+// installs are due and which has a policy waiting for one, moving the key's next look on first,
+// so a pass that fails or runs out of time on it keeps its place without trying it again at once;
+// the installs are read and queued in the key's own workspace (KeyPendingInstalls). A pass gives
+// each workspace one key before any has a second, and a workspace that has used its share sits
+// out the rest, so another workspace's keys, however many an import gave it, can't push a key
+// back past the pass. The policy test is KeyPendingInstalls', and compares generations as JSON
+// rather than casting them, so a malformed policy leaves out only itself.
+func (q *Queries) ClaimDueKeyInstall(ctx context.Context, arg ClaimDueKeyInstallParams) (ClaimDueKeyInstallRow, error) {
+	row := q.db.QueryRow(ctx, claimDueKeyInstall, arg.StalledWorkspaces, arg.ServedWorkspaces)
+	var i ClaimDueKeyInstallRow
+	err := row.Scan(&i.WorkspaceID, &i.ID)
+	return i, err
+}
+
 const clearServerBackupRemints = `-- name: ClearServerBackupRemints :exec
 UPDATE backup_destinations SET remint_attempts=0,remint_error=NULL,remint_next_at=NULL
 WHERE workspace_id = $1 AND server_id = $2 AND account_id IS NOT NULL
@@ -761,6 +801,60 @@ func (q *Queries) InstallOperationState(ctx context.Context, arg InstallOperatio
 	return state, err
 }
 
+const keyPendingInstalls = `-- name: KeyPendingInstalls :many
+SELECT k.install_attempts,p.id AS policy_id,p.environment_id,(i->>'generation')::bigint AS generation
+FROM backup_storage_keys k
+CROSS JOIN LATERAL jsonb_array_elements(k.installs) i
+JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid AND p.configuration->'generation' = i->'generation'
+JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state = 'active'
+WHERE k.workspace_id = $1 AND k.id = $2 AND k.purpose = 'server' AND k.state = 'active'
+    AND COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'
+ORDER BY p.id
+`
+
+type KeyPendingInstallsParams struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+type KeyPendingInstallsRow struct {
+	InstallAttempts int32     `json:"install_attempts"`
+	PolicyID        uuid.UUID `json:"policy_id"`
+	EnvironmentID   uuid.UUID `json:"environment_id"`
+	Generation      int64     `json:"generation"`
+}
+
+// The policies in active environments whose install would carry the key and that their server
+// hasn't installed yet, still at the generation the re-mint wrote. A later owner's save installs
+// the key too, so it ends the wait. The generations are read from the key's installs, which
+// import checks, and a policy's own are compared with them as JSON rather than cast, a reported
+// one that isn't a number counting as none, so a malformed policy leaves only itself out or
+// pending. ClaimDueKeyInstall tests for the same policies.
+func (q *Queries) KeyPendingInstalls(ctx context.Context, arg KeyPendingInstallsParams) ([]KeyPendingInstallsRow, error) {
+	rows, err := q.db.Query(ctx, keyPendingInstalls, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []KeyPendingInstallsRow{}
+	for rows.Next() {
+		var i KeyPendingInstallsRow
+		if err := rows.Scan(
+			&i.InstallAttempts,
+			&i.PolicyID,
+			&i.EnvironmentID,
+			&i.Generation,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const latchBackupStorageKey = `-- name: LatchBackupStorageKey :execrows
 UPDATE backup_storage_keys SET state='revoking',last_error=COALESCE($1,last_error),
     next_attempt_at=clock_timestamp()
@@ -993,63 +1087,6 @@ func (q *Queries) ManagedBackupDestination(ctx context.Context, arg ManagedBacku
 	var i ManagedBackupDestinationRow
 	err := row.Scan(&i.Configuration, &i.ServerID, &i.AccountID)
 	return i, err
-}
-
-const pendingKeyInstalls = `-- name: PendingKeyInstalls :many
-SELECT k.workspace_id,k.id AS key_id,k.install_attempts,p.id AS policy_id,p.environment_id,(i->>'generation')::bigint AS generation
-FROM backup_storage_keys k
-CROSS JOIN LATERAL jsonb_array_elements(k.installs) i
-JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid AND p.configuration->'generation' = i->'generation'
-JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state = 'active'
-WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
-    AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
-    AND COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'
-ORDER BY k.install_next_at NULLS FIRST,k.id,p.id
-LIMIT 20
-`
-
-type PendingKeyInstallsRow struct {
-	WorkspaceID     uuid.UUID `json:"workspace_id"`
-	KeyID           uuid.UUID `json:"key_id"`
-	InstallAttempts int32     `json:"install_attempts"`
-	PolicyID        uuid.UUID `json:"policy_id"`
-	EnvironmentID   uuid.UUID `json:"environment_id"`
-	Generation      int64     `json:"generation"`
-}
-
-// unscoped: the policies in active environments whose install would carry a re-minted key and
-// that their server hasn't installed yet, still at the generation the re-mint wrote, for keys whose
-// installs are due. A later owner's save installs the key too, so it ends the wait. Each pass moves
-// the keys it looks at on, so keys whose installs keep failing can't hold the head of the scan.
-// The generations are read from the key's installs, which import checks, and a policy's own are
-// compared with them as JSON rather than cast, a reported one that isn't a number counting as none,
-// so a malformed policy in one workspace leaves only itself out or pending instead of failing the
-// statement for every workspace.
-func (q *Queries) PendingKeyInstalls(ctx context.Context) ([]PendingKeyInstallsRow, error) {
-	rows, err := q.db.Query(ctx, pendingKeyInstalls)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []PendingKeyInstallsRow{}
-	for rows.Next() {
-		var i PendingKeyInstallsRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.KeyID,
-			&i.InstallAttempts,
-			&i.PolicyID,
-			&i.EnvironmentID,
-			&i.Generation,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const recordBackupRemint = `-- name: RecordBackupRemint :exec

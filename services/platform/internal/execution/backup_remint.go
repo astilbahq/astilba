@@ -13,6 +13,7 @@ import (
 	"github.com/astilbahq/astilba/services/platform/internal/secretbroker"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
 	"github.com/astilbahq/astilba/services/platform/internal/store"
+	"github.com/astilbahq/astilba/services/platform/internal/sweep"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
@@ -228,36 +229,47 @@ func installRequestKey(key, policy uuid.UUID, generation int64, attempt int32) u
 	return uuid.NewSHA1(key, raw)
 }
 
-// queueKeyInstalls queues the installs re-mints are waiting for. An environment runs one operation
-// at a time, so an install that can't start now is tried again a minute on. One that ended without
-// its server reporting the generation, for example because the agent was offline until the
-// command expired, is tried again under the key's next attempt, backing off.
+// queueKeyInstalls queues the installs re-mints are waiting for, a key at a time, until no key's
+// are due or the pass ends. An environment runs one operation at a time, so an install that can't
+// start now is tried again a minute on. One that ended without its server reporting the
+// generation, for example because the agent was offline until the command expired, is tried again
+// under the key's next attempt, backing off. Each workspace with a key due has one looked at
+// before any has a second, and one whose keys have used one item's share sits out the rest of the
+// pass, so however many keys and policies an import gives a workspace, another's install isn't
+// put back past the pass.
 func (s *Service) queueKeyInstalls(ctx context.Context) error {
-	rows, err := s.Store.Queries.PendingKeyInstalls(ctx)
-	if err != nil {
-		return err
-	}
-	for len(rows) > 0 {
-		if ctx.Err() != nil {
+	spent := map[uuid.UUID]time.Duration{}
+	served, stalled := []uuid.UUID{}, []uuid.UUID{}
+	for {
+		k, err := s.Store.Queries.ClaimDueKeyInstall(ctx, db.ClaimDueKeyInstallParams{StalledWorkspaces: stalled, ServedWorkspaces: served})
+		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return nil
 		}
-		n := 1
-		for n < len(rows) && rows[n].KeyID == rows[0].KeyID {
-			n++
-		}
-		if err = s.queueKeyInstall(ctx, rows[:n]); err != nil {
+		if err != nil {
 			return err
 		}
-		rows = rows[n:]
+		if _, ok := spent[k.WorkspaceID]; !ok {
+			served = append(served, k.WorkspaceID)
+		}
+		began := time.Now()
+		_ = sweep.Item(ctx, "backup_key_install", k.WorkspaceID, sweepItemLimit-spent[k.WorkspaceID], func(item context.Context) error {
+			return s.queueKeyInstall(item, k.WorkspaceID, k.ID)
+		})
+		spent[k.WorkspaceID] += time.Since(began)
+		if spent[k.WorkspaceID] >= sweepItemLimit {
+			stalled = append(stalled, k.WorkspaceID)
+		}
 	}
-	return nil
 }
 
 // queueKeyInstall queues one key's pending installs and records when to look at them again.
-func (s *Service) queueKeyInstall(ctx context.Context, rows []db.PendingKeyInstallsRow) error {
-	ws, key := rows[0].WorkspaceID, rows[0].KeyID
+func (s *Service) queueKeyInstall(ctx context.Context, ws, key uuid.UUID) error {
 	return s.Store.WorkspaceWriteTransaction(ctx, ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
+		rows, err := q.KeyPendingInstalls(ctx, db.KeyPendingInstallsParams{WorkspaceID: ws, ID: key})
+		if err != nil || len(rows) == 0 {
+			return err
+		}
 		retry := false
 		for _, row := range rows {
 			request := installRequestKey(key, row.PolicyID, row.Generation, row.InstallAttempts)
@@ -281,7 +293,7 @@ func (s *Service) queueKeyInstall(ctx context.Context, rows []db.PendingKeyInsta
 // such as one whose environment or server is busy, leaves the rest of the pass's work standing.
 // A busy environment or server is refused only by the active-operation indexes, which raise a
 // unique violation that store.Normalize reports as a conflict.
-func (s *Service) queueInstall(ctx context.Context, tx pgx.Tx, ws uuid.UUID, row db.PendingKeyInstallsRow, request uuid.UUID) error {
+func (s *Service) queueInstall(ctx context.Context, tx pgx.Tx, ws uuid.UUID, row db.KeyPendingInstallsRow, request uuid.UUID) error {
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return err
