@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 )
 
 // A renewed server's managed destination lost its key with the revocation, and a rotation replaces
@@ -38,7 +37,7 @@ func (a remintArgs) requestSubject() string { return a.Destination.String() }
 // remintOpts queues at most one re-mint of a destination that hasn't finished. A claim made while
 // one runs, such as after the owner's retry, is taken for that one, which runs again once it has
 // finished (see requestJob).
-var remintOpts = river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled, rivertype.JobStateRetryable}}}
+var remintOpts = river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: requestedStates}}
 
 type remintWorker struct {
 	river.WorkerDefaults[remintArgs]

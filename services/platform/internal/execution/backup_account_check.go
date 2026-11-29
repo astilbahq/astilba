@@ -29,6 +29,11 @@ func (accountCheckArgs) Kind() string { return "platform_backup_account_check_v1
 
 func (accountCheckArgs) requestSubject() string { return "" }
 
+// InsertOpts has a pass that keeps failing give up after ten tries, about five minutes of waiting
+// between them, rather than River's twenty-five: while it waits to retry, a later request runs a
+// pass of its own (see requestedStates), so more tries would only add passes.
+func (accountCheckArgs) InsertOpts() river.InsertOpts { return river.InsertOpts{MaxAttempts: 10} }
+
 type accountCheckWorker struct {
 	river.WorkerDefaults[accountCheckArgs]
 	service *Service
@@ -58,7 +63,8 @@ func (w *accountCheckWorker) Work(ctx context.Context, job *river.Job[accountChe
 }
 
 // NextRetry has a pass that failed in management retried within a minute of its end: the accounts
-// it released are due again, and an owner's request joins the job while it waits.
+// it released are due again, and an owner's request meanwhile runs a pass of its own (see
+// requestedStates).
 func (w *accountCheckWorker) NextRetry(job *river.Job[accountCheckArgs]) time.Time {
 	return time.Now().Add(min(time.Duration(1)<<min(job.Attempt, 6)*time.Second, time.Minute))
 }
