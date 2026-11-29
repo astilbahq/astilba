@@ -396,45 +396,43 @@ func (q *Queries) ClaimDueBackupStorageKey(ctx context.Context, stalledWorkspace
 	return i, err
 }
 
-const claimDueKeyInstall = `-- name: ClaimDueKeyInstall :one
+const claimTurnKeyInstall = `-- name: ClaimTurnKeyInstall :one
 WITH claimed AS (
     UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
     WHERE id = (SELECT k.id FROM backup_storage_keys k
-        LEFT JOIN backup_key_install_turns t ON t.workspace_id = k.workspace_id
-        WHERE k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+        WHERE k.workspace_id = $1 AND k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
             AND (k.install_next_at IS NULL OR k.install_next_at <= now())
-            AND k.workspace_id <> ALL($1::uuid[])
-        ORDER BY t.served_at NULLS FIRST,k.install_next_at NULLS FIRST,k.id
-        LIMIT 1 FOR UPDATE OF k SKIP LOCKED)
-    RETURNING workspace_id,id
-), turn AS (
-    INSERT INTO backup_key_install_turns(workspace_id,served_at) SELECT workspace_id,clock_timestamp() FROM claimed
-    ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at
+        ORDER BY k.install_next_at NULLS FIRST,k.id
+        LIMIT 1 FOR UPDATE SKIP LOCKED)
+    RETURNING id,install_next_at
+), served AS (
+    UPDATE backup_key_install_turns t SET ready_at = GREATEST(clock_timestamp(),LEAST(
+        COALESCE((SELECT COALESCE(k.install_next_at,'-infinity'::timestamptz) FROM backup_storage_keys k
+            WHERE k.workspace_id = $1 AND k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+                AND NOT EXISTS(SELECT 1 FROM claimed c WHERE c.id = k.id)
+            ORDER BY k.install_next_at NULLS FIRST,k.id LIMIT 1),'infinity'::timestamptz),
+        COALESCE((SELECT c.install_next_at FROM claimed c),'infinity'::timestamptz)))
+    WHERE t.workspace_id = $1
 )
-SELECT workspace_id,id FROM claimed
+SELECT claimed.id FROM (SELECT) one LEFT JOIN claimed ON true
 `
 
-type ClaimDueKeyInstallRow struct {
-	WorkspaceID uuid.UUID `json:"workspace_id"`
-	ID          uuid.UUID `json:"id"`
-}
-
-// unscoped: the key sweep installs re-minted keys for every workspace. It claims one active
-// server key whose installs are due, moving its next look on first, so a pass that fails or runs
-// out of time on it keeps its place without trying it again at once. It reads whether a key lists
-// installs from lists_installs, through its index, and never the installs: which are waiting is
-// read in the key's own workspace (KeyPendingInstalls), under that workspace's share of the pass,
-// so a workspace's installs, however many an import gave it, cost only its share. It takes a key
-// of the workspace whose turn came longest ago, or that has had none, and records the turn, so
-// each workspace with installs due has a key claimed before any has a second, in a pass and
-// across passes: however many keys an import gave a workspace, another workspace waits only for
-// the workspaces ahead of it to have a turn each. Within a workspace, the key looked at longest
-// ago goes first.
-func (q *Queries) ClaimDueKeyInstall(ctx context.Context, stalledWorkspaces []uuid.UUID) (ClaimDueKeyInstallRow, error) {
-	row := q.db.QueryRow(ctx, claimDueKeyInstall, stalledWorkspaces)
-	var i ClaimDueKeyInstallRow
-	err := row.Scan(&i.WorkspaceID, &i.ID)
-	return i, err
+// In the transaction that took the workspace's turn (TakeKeyInstallTurn): claims the workspace's
+// key whose installs have been due longest, moving its next look on first, so a pass that fails or
+// runs out of time on it keeps its place without trying it again at once, and moves the turn to
+// the workspace's next due key, but no earlier than now. A workspace served with more keys due so
+// goes behind every workspace already waiting, and each workspace with installs due has a key
+// claimed before any has a second, in a pass and across passes: however many keys an import gave
+// a workspace, another waits only for the workspaces ahead of it to have a turn each. It reads
+// whether a key lists installs from lists_installs, through its index, and never the installs:
+// which are waiting is read in the key's own workspace (KeyPendingInstalls), under that
+// workspace's share of the pass. A turn with no key it can take, because none is due yet or the
+// one due is held, has its readiness put right and claims nothing (id is NULL).
+func (q *Queries) ClaimTurnKeyInstall(ctx context.Context, workspaceID uuid.UUID) (*uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, claimTurnKeyInstall, workspaceID)
+	var id *uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const clearServerBackupRemints = `-- name: ClearServerBackupRemints :exec
@@ -999,29 +997,47 @@ func (q *Queries) LatchServerBackupStorageKeys(ctx context.Context, arg LatchSer
 	return items, nil
 }
 
-const latchSupersededServerKey = `-- name: LatchSupersededServerKey :execrows
+const latchSupersededDestinationKeys = `-- name: LatchSupersededDestinationKeys :execrows
+WITH newest AS MATERIALIZED (
+    SELECT n.id,n.installs FROM backup_storage_keys n
+    WHERE n.workspace_id = $1 AND n.destination_id = $2::uuid AND n.purpose = 'server' AND n.state = 'active'
+    ORDER BY n.activated_at DESC,n.id DESC LIMIT 1
+), installed AS MATERIALIZED (
+    SELECT n.id FROM newest n
+    WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
+        JOIN backup_policies p ON p.workspace_id = $1 AND p.id = (i->>'policy')::uuid
+        JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
+        WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
+), superseded AS MATERIALIZED (
+    SELECT k.id FROM backup_storage_keys k JOIN installed n ON k.id <> n.id
+    WHERE k.workspace_id = $1 AND k.destination_id = $2::uuid AND k.purpose = 'server' AND k.state = 'active'
+    LIMIT $3::int
+)
 UPDATE backup_storage_keys k SET state='revoking',last_error='superseded',next_attempt_at=clock_timestamp()
-WHERE k.workspace_id = $1 AND k.id = $2 AND k.purpose = 'server' AND k.state = 'active'
-    AND EXISTS(SELECT 1 FROM (SELECT n.id,n.installs FROM backup_storage_keys n
-            WHERE n.workspace_id = k.workspace_id AND n.destination_id = k.destination_id AND n.purpose = 'server' AND n.state = 'active'
-            ORDER BY n.activated_at DESC,n.id DESC LIMIT 1) n
-        WHERE n.id <> k.id
-            AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
-                JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid
-                JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
-                WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'))
+FROM superseded s
+WHERE k.workspace_id = $1 AND k.id = s.id AND k.purpose = 'server' AND k.state = 'active'
 `
 
-type LatchSupersededServerKeyParams struct {
-	WorkspaceID uuid.UUID `json:"workspace_id"`
-	ID          uuid.UUID `json:"id"`
+type LatchSupersededDestinationKeysParams struct {
+	WorkspaceID   uuid.UUID `json:"workspace_id"`
+	DestinationID uuid.UUID `json:"destination_id"`
+	Batch         int32     `json:"batch"`
 }
 
-// A key SupersededServerKeys listed, latched as superseded only if it still is by that rule, read
-// again in the key's workspace's turn. The listing is read outside it, so meanwhile the newest key
-// may have been latched, or a policy restored that hasn't installed it, and the key stays active.
-func (q *Queries) LatchSupersededServerKey(ctx context.Context, arg LatchSupersededServerKeyParams) (int64, error) {
-	result, err := q.db.Exec(ctx, latchSupersededServerKey, arg.WorkspaceID, arg.ID)
+// Latches up to @batch of a destination's active server keys other than its newest, once the
+// newest has replaced them on their holder: the holder reports every policy generation the newest
+// key's installs carry, or the policy is gone or in an environment whose retirement removed its
+// schedules from the host (retired, purging or purged), so it uses no key. A retired environment
+// restored later installs its policy at that generation, which carries the newest key. A policy's
+// reported generation is compared as JSON rather than cast, and one that isn't a number counts as
+// none reported, so a malformed one leaves only its own destination's keys active instead of
+// failing the statement. The newest key and the check of its installs are materialized, so a
+// statement costs one check however many keys it latches, and a batch commits on its own, so a
+// destination with more keys than one statement latches in its workspace's share goes on from
+// there next time. It runs in the workspace's turn, so a newest key latched meanwhile, or a policy
+// restored that hasn't installed it, keeps the older keys active.
+func (q *Queries) LatchSupersededDestinationKeys(ctx context.Context, arg LatchSupersededDestinationKeysParams) (int64, error) {
+	result, err := q.db.Exec(ctx, latchSupersededDestinationKeys, arg.WorkspaceID, arg.DestinationID, arg.Batch)
 	if err != nil {
 		return 0, err
 	}
@@ -1220,6 +1236,34 @@ type RecordKeyInstallPassParams struct {
 // minute.
 func (q *Queries) RecordKeyInstallPass(ctx context.Context, arg RecordKeyInstallPassParams) error {
 	_, err := q.db.Exec(ctx, recordKeyInstallPass, arg.Retry, arg.WorkspaceID, arg.ID)
+	return err
+}
+
+const recordKeyLatchProgress = `-- name: RecordKeyLatchProgress :exec
+UPDATE backup_key_latch_turns SET last_destination = $1::uuid WHERE workspace_id = $2
+`
+
+type RecordKeyLatchProgressParams struct {
+	DestinationID uuid.UUID `json:"destination_id"`
+	WorkspaceID   uuid.UUID `json:"workspace_id"`
+}
+
+// unscoped: the last destination a workspace's turn finished with, where its next turn's listing
+// goes on from.
+func (q *Queries) RecordKeyLatchProgress(ctx context.Context, arg RecordKeyLatchProgressParams) error {
+	_, err := q.db.Exec(ctx, recordKeyLatchProgress, arg.DestinationID, arg.WorkspaceID)
+	return err
+}
+
+const recordKeyLatchTurn = `-- name: RecordKeyLatchTurn :exec
+INSERT INTO backup_key_latch_turns(workspace_id,served_at) VALUES($1,clock_timestamp())
+ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at
+`
+
+// unscoped: the key sweep's bookkeeping, recorded before a workspace's turn is taken, so a turn
+// that fails or runs out of time still goes to the back.
+func (q *Queries) RecordKeyLatchTurn(ctx context.Context, workspaceID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, recordKeyLatchTurn, workspaceID)
 	return err
 }
 
@@ -1495,44 +1539,46 @@ func (q *Queries) SetBackupStorageKeyRotation(ctx context.Context, arg SetBackup
 	return result.RowsAffected(), nil
 }
 
-const supersededServerKeys = `-- name: SupersededServerKeys :many
-SELECT k.workspace_id,k.id
-FROM backup_storage_keys k
-CROSS JOIN LATERAL (SELECT n.id,n.installs FROM backup_storage_keys n
-    WHERE n.workspace_id = k.workspace_id AND n.destination_id = k.destination_id AND n.purpose = 'server' AND n.state = 'active'
-    ORDER BY n.activated_at DESC,n.id DESC LIMIT 1) n
-WHERE k.purpose = 'server' AND k.state = 'active' AND n.id <> k.id
-    AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
-        JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid
-        JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
-        WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
-ORDER BY k.workspace_id,k.id
+const supersessionCandidates = `-- name: SupersessionCandidates :many
+WITH candidates AS (
+    SELECT k.workspace_id,k.destination_id FROM backup_storage_keys k
+    WHERE k.purpose = 'server' AND k.state = 'active'
+    GROUP BY k.workspace_id,k.destination_id HAVING count(*) > 1
+), ranked AS (
+    SELECT c.workspace_id,c.destination_id,t.served_at,
+        row_number() OVER (PARTITION BY c.workspace_id
+            ORDER BY t.last_destination IS NOT NULL AND c.destination_id <= t.last_destination,c.destination_id) AS n
+    FROM candidates c LEFT JOIN backup_key_latch_turns t ON t.workspace_id = c.workspace_id
+)
+SELECT workspace_id,destination_id::uuid AS destination_id FROM ranked
+WHERE n <= 100
+ORDER BY served_at NULLS FIRST,workspace_id,n
 LIMIT 1000
 `
 
-type SupersededServerKeysRow struct {
-	WorkspaceID uuid.UUID `json:"workspace_id"`
-	ID          uuid.UUID `json:"id"`
+type SupersessionCandidatesRow struct {
+	WorkspaceID   uuid.UUID `json:"workspace_id"`
+	DestinationID uuid.UUID `json:"destination_id"`
 }
 
-// unscoped: the active server keys whose destination's newest active key has replaced them on
-// their holder. The holder reports every policy generation the newest key's installs carry, or the
-// policy is gone or in an environment whose retirement removed its schedules from the host
-// (retired, purging or purged), so it uses no key. A retired environment restored later installs
-// its policy at that generation, which carries the newest key. A policy's reported generation is
-// compared as JSON rather than cast, and one that isn't a number counts as none reported, so a
-// malformed one leaves only its own key active instead of failing the statement for every
-// workspace. LatchSupersededServerKey reads the same rule again.
-func (q *Queries) SupersededServerKeys(ctx context.Context) ([]SupersededServerKeysRow, error) {
-	rows, err := q.db.Query(ctx, supersededServerKeys)
+// unscoped: the destinations with more than one active server key, which supersession may latch
+// all but the newest of (LatchSupersededDestinationKeys). It reads only the index over active
+// server keys, never their installs, so however many keys an import gave a destination, listing it
+// costs a read of each key's entry. The workspaces whose latch turn came longest ago, or that have
+// had none, come first, a workspace's destinations together. Each workspace lists at most 100,
+// the ones after the last it latched first, so the listing holds at least ten workspaces however
+// many destinations an import gave one, and a workspace with more than its share can latch in a
+// turn goes on from where its last turn stopped.
+func (q *Queries) SupersessionCandidates(ctx context.Context) ([]SupersessionCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, supersessionCandidates)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SupersededServerKeysRow{}
+	items := []SupersessionCandidatesRow{}
 	for rows.Next() {
-		var i SupersededServerKeysRow
-		if err := rows.Scan(&i.WorkspaceID, &i.ID); err != nil {
+		var i SupersessionCandidatesRow
+		if err := rows.Scan(&i.WorkspaceID, &i.DestinationID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1541,6 +1587,25 @@ func (q *Queries) SupersededServerKeys(ctx context.Context) ([]SupersededServerK
 		return nil, err
 	}
 	return items, nil
+}
+
+const takeKeyInstallTurn = `-- name: TakeKeyInstallTurn :one
+SELECT t.workspace_id FROM backup_key_install_turns t
+WHERE t.ready_at <= now() AND t.workspace_id <> ALL($1::uuid[])
+ORDER BY t.ready_at,t.workspace_id LIMIT 1 FOR UPDATE SKIP LOCKED
+`
+
+// unscoped: the key sweep installs re-minted keys for every workspace. It takes, and holds for the
+// rest of its transaction, the turn of the workspace that is readiest (ready_at: when it next has
+// a key's installs due, never before its last turn), reading one turn however many keys any
+// workspace has due. ClaimTurnKeyInstall then claims in a statement of its own, whose snapshot has
+// every write to the workspace's keys that committed before the turn was taken, and any later one
+// waits for the turn, so its trigger brings the turn forward after the claim has moved it on.
+func (q *Queries) TakeKeyInstallTurn(ctx context.Context, stalledWorkspaces []uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, takeKeyInstallTurn, stalledWorkspaces)
+	var workspace_id uuid.UUID
+	err := row.Scan(&workspace_id)
+	return workspace_id, err
 }
 
 const unacknowledgedPeerBackupStorageUsers = `-- name: UnacknowledgedPeerBackupStorageUsers :many

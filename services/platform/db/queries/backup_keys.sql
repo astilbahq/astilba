@@ -174,42 +174,72 @@ WHERE k.purpose = 'recovery' AND k.state = 'active' AND r.workspace_id = k.works
     AND o.state IN ('succeeded','failed','cancelled')
 RETURNING k.workspace_id,k.id;
 
--- name: SupersededServerKeys :many
--- unscoped: the active server keys whose destination's newest active key has replaced them on
--- their holder. The holder reports every policy generation the newest key's installs carry, or the
--- policy is gone or in an environment whose retirement removed its schedules from the host
--- (retired, purging or purged), so it uses no key. A retired environment restored later installs
--- its policy at that generation, which carries the newest key. A policy's reported generation is
--- compared as JSON rather than cast, and one that isn't a number counts as none reported, so a
--- malformed one leaves only its own key active instead of failing the statement for every
--- workspace. LatchSupersededServerKey reads the same rule again.
-SELECT k.workspace_id,k.id
-FROM backup_storage_keys k
-CROSS JOIN LATERAL (SELECT n.id,n.installs FROM backup_storage_keys n
-    WHERE n.workspace_id = k.workspace_id AND n.destination_id = k.destination_id AND n.purpose = 'server' AND n.state = 'active'
-    ORDER BY n.activated_at DESC,n.id DESC LIMIT 1) n
-WHERE k.purpose = 'server' AND k.state = 'active' AND n.id <> k.id
-    AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
-        JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid
-        JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
-        WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
-ORDER BY k.workspace_id,k.id
+-- name: SupersessionCandidates :many
+-- unscoped: the destinations with more than one active server key, which supersession may latch
+-- all but the newest of (LatchSupersededDestinationKeys). It reads only the index over active
+-- server keys, never their installs, so however many keys an import gave a destination, listing it
+-- costs a read of each key's entry. The workspaces whose latch turn came longest ago, or that have
+-- had none, come first, a workspace's destinations together. Each workspace lists at most 100,
+-- the ones after the last it latched first, so the listing holds at least ten workspaces however
+-- many destinations an import gave one, and a workspace with more than its share can latch in a
+-- turn goes on from where its last turn stopped.
+WITH candidates AS (
+    SELECT k.workspace_id,k.destination_id FROM backup_storage_keys k
+    WHERE k.purpose = 'server' AND k.state = 'active'
+    GROUP BY k.workspace_id,k.destination_id HAVING count(*) > 1
+), ranked AS (
+    SELECT c.workspace_id,c.destination_id,t.served_at,
+        row_number() OVER (PARTITION BY c.workspace_id
+            ORDER BY t.last_destination IS NOT NULL AND c.destination_id <= t.last_destination,c.destination_id) AS n
+    FROM candidates c LEFT JOIN backup_key_latch_turns t ON t.workspace_id = c.workspace_id
+)
+SELECT workspace_id,destination_id::uuid AS destination_id FROM ranked
+WHERE n <= 100
+ORDER BY served_at NULLS FIRST,workspace_id,n
 LIMIT 1000;
 
--- name: LatchSupersededServerKey :execrows
--- A key SupersededServerKeys listed, latched as superseded only if it still is by that rule, read
--- again in the key's workspace's turn. The listing is read outside it, so meanwhile the newest key
--- may have been latched, or a policy restored that hasn't installed it, and the key stays active.
+-- name: RecordKeyLatchTurn :exec
+-- unscoped: the key sweep's bookkeeping, recorded before a workspace's turn is taken, so a turn
+-- that fails or runs out of time still goes to the back.
+INSERT INTO backup_key_latch_turns(workspace_id,served_at) VALUES(@workspace_id,clock_timestamp())
+ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at;
+
+-- name: RecordKeyLatchProgress :exec
+-- unscoped: the last destination a workspace's turn finished with, where its next turn's listing
+-- goes on from.
+UPDATE backup_key_latch_turns SET last_destination = @destination_id::uuid WHERE workspace_id = @workspace_id;
+
+-- name: LatchSupersededDestinationKeys :execrows
+-- Latches up to @batch of a destination's active server keys other than its newest, once the
+-- newest has replaced them on their holder: the holder reports every policy generation the newest
+-- key's installs carry, or the policy is gone or in an environment whose retirement removed its
+-- schedules from the host (retired, purging or purged), so it uses no key. A retired environment
+-- restored later installs its policy at that generation, which carries the newest key. A policy's
+-- reported generation is compared as JSON rather than cast, and one that isn't a number counts as
+-- none reported, so a malformed one leaves only its own destination's keys active instead of
+-- failing the statement. The newest key and the check of its installs are materialized, so a
+-- statement costs one check however many keys it latches, and a batch commits on its own, so a
+-- destination with more keys than one statement latches in its workspace's share goes on from
+-- there next time. It runs in the workspace's turn, so a newest key latched meanwhile, or a policy
+-- restored that hasn't installed it, keeps the older keys active.
+WITH newest AS MATERIALIZED (
+    SELECT n.id,n.installs FROM backup_storage_keys n
+    WHERE n.workspace_id = @workspace_id AND n.destination_id = @destination_id::uuid AND n.purpose = 'server' AND n.state = 'active'
+    ORDER BY n.activated_at DESC,n.id DESC LIMIT 1
+), installed AS MATERIALIZED (
+    SELECT n.id FROM newest n
+    WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
+        JOIN backup_policies p ON p.workspace_id = @workspace_id AND p.id = (i->>'policy')::uuid
+        JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
+        WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
+), superseded AS MATERIALIZED (
+    SELECT k.id FROM backup_storage_keys k JOIN installed n ON k.id <> n.id
+    WHERE k.workspace_id = @workspace_id AND k.destination_id = @destination_id::uuid AND k.purpose = 'server' AND k.state = 'active'
+    LIMIT @batch::int
+)
 UPDATE backup_storage_keys k SET state='revoking',last_error='superseded',next_attempt_at=clock_timestamp()
-WHERE k.workspace_id = @workspace_id AND k.id = @id AND k.purpose = 'server' AND k.state = 'active'
-    AND EXISTS(SELECT 1 FROM (SELECT n.id,n.installs FROM backup_storage_keys n
-            WHERE n.workspace_id = k.workspace_id AND n.destination_id = k.destination_id AND n.purpose = 'server' AND n.state = 'active'
-            ORDER BY n.activated_at DESC,n.id DESC LIMIT 1) n
-        WHERE n.id <> k.id
-            AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
-                JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid
-                JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
-                WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'));
+FROM superseded s
+WHERE k.workspace_id = @workspace_id AND k.id = s.id AND k.purpose = 'server' AND k.state = 'active';
 
 -- name: ClaimDueBackupRemint :one
 -- unscoped: a managed destination whose server isn't revoked, that once had a key and has none
@@ -303,33 +333,47 @@ ORDER BY destination_id,n LIMIT 2000;
 -- A re-mint's generation bump. The policy keeps its sealed access.
 UPDATE backup_policies SET configuration = @configuration WHERE workspace_id = @workspace_id AND id = @id;
 
--- name: ClaimDueKeyInstall :one
--- unscoped: the key sweep installs re-minted keys for every workspace. It claims one active
--- server key whose installs are due, moving its next look on first, so a pass that fails or runs
--- out of time on it keeps its place without trying it again at once. It reads whether a key lists
--- installs from lists_installs, through its index, and never the installs: which are waiting is
--- read in the key's own workspace (KeyPendingInstalls), under that workspace's share of the pass,
--- so a workspace's installs, however many an import gave it, cost only its share. It takes a key
--- of the workspace whose turn came longest ago, or that has had none, and records the turn, so
--- each workspace with installs due has a key claimed before any has a second, in a pass and
--- across passes: however many keys an import gave a workspace, another workspace waits only for
--- the workspaces ahead of it to have a turn each. Within a workspace, the key looked at longest
--- ago goes first.
+-- name: TakeKeyInstallTurn :one
+-- unscoped: the key sweep installs re-minted keys for every workspace. It takes, and holds for the
+-- rest of its transaction, the turn of the workspace that is readiest (ready_at: when it next has
+-- a key's installs due, never before its last turn), reading one turn however many keys any
+-- workspace has due. ClaimTurnKeyInstall then claims in a statement of its own, whose snapshot has
+-- every write to the workspace's keys that committed before the turn was taken, and any later one
+-- waits for the turn, so its trigger brings the turn forward after the claim has moved it on.
+SELECT t.workspace_id FROM backup_key_install_turns t
+WHERE t.ready_at <= now() AND t.workspace_id <> ALL(@stalled_workspaces::uuid[])
+ORDER BY t.ready_at,t.workspace_id LIMIT 1 FOR UPDATE SKIP LOCKED;
+
+-- name: ClaimTurnKeyInstall :one
+-- In the transaction that took the workspace's turn (TakeKeyInstallTurn): claims the workspace's
+-- key whose installs have been due longest, moving its next look on first, so a pass that fails or
+-- runs out of time on it keeps its place without trying it again at once, and moves the turn to
+-- the workspace's next due key, but no earlier than now. A workspace served with more keys due so
+-- goes behind every workspace already waiting, and each workspace with installs due has a key
+-- claimed before any has a second, in a pass and across passes: however many keys an import gave
+-- a workspace, another waits only for the workspaces ahead of it to have a turn each. It reads
+-- whether a key lists installs from lists_installs, through its index, and never the installs:
+-- which are waiting is read in the key's own workspace (KeyPendingInstalls), under that
+-- workspace's share of the pass. A turn with no key it can take, because none is due yet or the
+-- one due is held, has its readiness put right and claims nothing (id is NULL).
 WITH claimed AS (
     UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
     WHERE id = (SELECT k.id FROM backup_storage_keys k
-        LEFT JOIN backup_key_install_turns t ON t.workspace_id = k.workspace_id
-        WHERE k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+        WHERE k.workspace_id = @workspace_id AND k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
             AND (k.install_next_at IS NULL OR k.install_next_at <= now())
-            AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
-        ORDER BY t.served_at NULLS FIRST,k.install_next_at NULLS FIRST,k.id
-        LIMIT 1 FOR UPDATE OF k SKIP LOCKED)
-    RETURNING workspace_id,id
-), turn AS (
-    INSERT INTO backup_key_install_turns(workspace_id,served_at) SELECT workspace_id,clock_timestamp() FROM claimed
-    ON CONFLICT (workspace_id) DO UPDATE SET served_at = excluded.served_at
+        ORDER BY k.install_next_at NULLS FIRST,k.id
+        LIMIT 1 FOR UPDATE SKIP LOCKED)
+    RETURNING id,install_next_at
+), served AS (
+    UPDATE backup_key_install_turns t SET ready_at = GREATEST(clock_timestamp(),LEAST(
+        COALESCE((SELECT COALESCE(k.install_next_at,'-infinity'::timestamptz) FROM backup_storage_keys k
+            WHERE k.workspace_id = @workspace_id AND k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+                AND NOT EXISTS(SELECT 1 FROM claimed c WHERE c.id = k.id)
+            ORDER BY k.install_next_at NULLS FIRST,k.id LIMIT 1),'infinity'::timestamptz),
+        COALESCE((SELECT c.install_next_at FROM claimed c),'infinity'::timestamptz)))
+    WHERE t.workspace_id = @workspace_id
 )
-SELECT workspace_id,id FROM claimed;
+SELECT claimed.id FROM (SELECT) one LEFT JOIN claimed ON true;
 
 -- name: KeyPendingInstalls :many
 -- The policies in active environments whose install would carry the key and that their server

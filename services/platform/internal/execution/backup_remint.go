@@ -233,8 +233,8 @@ func installRequestKey(key, policy uuid.UUID, generation int64, attempt int32) u
 // keyInstallShare of that, so revocation keeps the rest of the pass and each pass gives at least
 // keyInstallBudget/keyInstallShare workspaces a turn.
 const (
-	keyInstallBudget = 3 * time.Second
-	keyInstallShare  = time.Second
+	keyInstallBudget = 1500 * time.Millisecond
+	keyInstallShare  = 500 * time.Millisecond
 )
 
 // queueKeyInstalls queues the installs re-mints are waiting for, a key at a time, until no key's
@@ -242,31 +242,65 @@ const (
 // install that can't start now is tried again a minute on. One that ended without its server
 // reporting the generation, for example because the agent was offline until the command expired,
 // is tried again under the key's next attempt, backing off. The claim takes the workspace whose
-// turn came longest ago, so each workspace with a key due has one looked at before any has a
-// second, and a workspace waits for at most the passes the workspaces ahead of it take a turn
-// each in. One whose keys have used its share sits out the rest of the pass.
+// turn is readiest, so each workspace with a key due has one looked at before any has a second,
+// and a workspace waits for at most the passes the workspaces ahead of it take a turn each in. One
+// whose keys have used its share, or whose turn found no key it could take, sits out the rest of
+// the pass.
 func (s *Service) queueKeyInstalls(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, keyInstallBudget)
 	defer cancel()
 	spent := map[uuid.UUID]time.Duration{}
 	stalled := []uuid.UUID{}
 	for {
-		k, err := s.Store.Queries.ClaimDueKeyInstall(ctx, stalled)
-		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
+		ws, key, err := s.claimKeyInstall(ctx, stalled)
+		if ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		if ws == uuid.Nil {
+			return nil
+		}
+		if key == nil {
+			stalled = append(stalled, ws)
+			continue
+		}
 		began := time.Now()
-		_ = sweep.Item(ctx, "backup_key_install", k.WorkspaceID, keyInstallShare-spent[k.WorkspaceID], func(item context.Context) error {
-			return s.queueKeyInstall(item, k.WorkspaceID, k.ID)
+		_ = sweep.Item(ctx, "backup_key_install", ws, keyInstallShare-spent[ws], func(item context.Context) error {
+			return s.queueKeyInstall(item, ws, *key)
 		})
-		spent[k.WorkspaceID] += time.Since(began)
-		if spent[k.WorkspaceID] >= keyInstallShare {
-			stalled = append(stalled, k.WorkspaceID)
+		spent[ws] += time.Since(began)
+		if spent[ws] >= keyInstallShare {
+			stalled = append(stalled, ws)
 		}
 	}
+}
+
+// claimKeyInstall takes the readiest workspace's turn and claims its key whose installs have been
+// due longest, in two statements of one transaction: the claim reads the workspace's keys after
+// its turn is held, so a write that brings a key due either committed before and is seen, or waits
+// for the turn and brings it forward after the claim has moved it on (TakeKeyInstallTurn). The
+// workspace is uuid.Nil when no turn is ready, and the key nil when the turn found none to take.
+func (s *Service) claimKeyInstall(ctx context.Context, stalled []uuid.UUID) (ws uuid.UUID, key *uuid.UUID, err error) {
+	err = s.Store.Transaction(ctx, func(q *db.Queries) error {
+		taken, err := q.TakeKeyInstallTurn(ctx, stalled)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if key, err = q.ClaimTurnKeyInstall(ctx, taken); err != nil {
+			return err
+		}
+		ws = taken
+		return nil
+	})
+	if err != nil {
+		return uuid.Nil, nil, err
+	}
+	return ws, key, nil
 }
 
 // queueKeyInstall queues one key's pending installs and records when to look at them again.
