@@ -266,27 +266,93 @@ UPDATE backup_storage_keys k SET state='revoking',last_error='superseded',next_a
 FROM superseded s
 WHERE k.workspace_id = @workspace_id AND k.id = s.id AND k.purpose = 'server' AND k.state = 'active';
 
--- name: ClaimDueBackupRemint :one
--- unscoped: a managed destination whose server isn't revoked, that once had a key and has none
--- minting, and either has no active one, a renewed server's, or has one the owner asked to replace
--- or that is older than its account's key_rotation_days, as BackupDestinationKeyState reads it.
--- One whose re-mint failed is claimed even once it no longer needs a key, for example after the
--- owner turned rotation off, so its job clears the failure. Claiming pushes its next attempt on
--- before the mint runs.
-UPDATE backup_destinations SET remint_next_at=clock_timestamp() + interval '10 minutes'
-WHERE id=(SELECT d.id FROM backup_destinations d
-    JOIN servers s ON s.workspace_id = d.workspace_id AND s.id = d.server_id AND NOT s.revoked
-    JOIN backup_storage_accounts a ON a.workspace_id = d.workspace_id AND a.id = d.account_id
-    CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE k.state = 'active') AS active,count(*) FILTER (WHERE k.state = 'minting') AS minting,
-            count(k.activated_at) AS activated,max(k.activated_at) FILTER (WHERE k.state = 'active') AS newest
-        FROM backup_storage_keys k WHERE k.workspace_id = d.workspace_id AND k.destination_id = d.id AND k.purpose = 'server') k
-    WHERE (d.remint_next_at IS NULL OR d.remint_next_at <= clock_timestamp()) AND k.activated > 0 AND k.minting = 0
-        AND (k.active = 0 OR k.active = 1 AND (d.rekey_requested_at > k.newest OR k.newest <= clock_timestamp() - make_interval(hours => 24 * a.key_rotation_days)) OR d.remint_error IS NOT NULL)
-    ORDER BY d.remint_next_at NULLS FIRST,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
-RETURNING workspace_id,id;
+-- name: TakeRemintTurn :one
+-- unscoped: the key sweep re-mints every workspace's managed destinations. It takes, and holds for
+-- the rest of its transaction, the turn of the workspace that is readiest (ready_at: when one of
+-- its destinations next wakes, never before its last turn), reading one turn however many
+-- destinations or keys any workspace has. ClaimTurnRemint then looks in a statement of its own,
+-- whose snapshot has every write that committed before the turn was taken; a later one wakes the
+-- destination again and waits for the turn, so it brings the turn forward after the look.
+SELECT t.workspace_id FROM backup_remint_turns t
+WHERE t.ready_at <= now() AND t.workspace_id <> ALL(@stalled_workspaces::uuid[])
+ORDER BY t.ready_at,t.workspace_id LIMIT 1 FOR UPDATE SKIP LOCKED;
+
+-- name: ClaimTurnRemint :one
+-- In the transaction that took the workspace's turn (TakeRemintTurn): looks at the workspace's
+-- destination woken longest ago, and claims it if it is managed, its server isn't revoked, it once
+-- had a key and has none minting, and either has no active one, or has one the owner asked to
+-- replace or that is older than its account's key_rotation_days, as BackupDestinationKeyState
+-- reads it. One whose re-mint failed is claimed even once it no longer needs a key, for example
+-- after the owner turned rotation off, so its job clears the failure. Claiming pushes its next
+-- attempt on before the mint runs. Each of these is an index probe, whatever keys the destination
+-- ever had. A look answers the destination's wakes and parks it until it could next need a key by
+-- time alone: the end of its back-off or claim, or its active key's rotation; whatever else can
+-- make it need one wakes it again. The turn moves to the workspace's next wake, but no earlier
+-- than now, so each workspace with a destination woken has one looked at before any has a second.
+-- looked is false when the destination woken is held by a write, which the next pass looks at.
+WITH wake AS (
+    SELECT w.destination_id FROM backup_remint_wakes w
+    WHERE w.workspace_id = @workspace_id AND w.wake_at <= now()
+    ORDER BY w.wake_at LIMIT 1
+), managed AS (
+    SELECT d.id FROM backup_destinations d
+    WHERE d.workspace_id = @workspace_id AND d.id = (SELECT destination_id FROM wake) AND d.account_id IS NOT NULL
+), d AS (
+    SELECT d.id,d.server_id,d.account_id,d.remint_next_at,d.rekey_requested_at,d.remint_error FROM backup_destinations d
+    WHERE d.workspace_id = @workspace_id AND d.id = (SELECT id FROM managed)
+    FOR NO KEY UPDATE OF d SKIP LOCKED
+), k AS (
+    SELECT d.*,
+        (SELECT count(*) FROM (SELECT FROM backup_storage_keys k
+            WHERE k.workspace_id = @workspace_id AND k.destination_id = d.id AND k.purpose = 'server' AND k.state = 'active' LIMIT 2) a) AS active,
+        (SELECT k.activated_at FROM backup_storage_keys k
+            WHERE k.workspace_id = @workspace_id AND k.destination_id = d.id AND k.purpose = 'server' AND k.state = 'active'
+            ORDER BY k.activated_at DESC,k.id DESC LIMIT 1) AS newest,
+        EXISTS(SELECT FROM backup_storage_keys k
+            WHERE k.workspace_id = @workspace_id AND k.destination_id = d.id AND k.state = 'minting' AND k.purpose = 'server') AS minting,
+        EXISTS(SELECT FROM servers s WHERE s.workspace_id = @workspace_id AND s.id = d.server_id AND NOT s.revoked) AS live,
+        (SELECT a.key_rotation_days FROM backup_storage_accounts a WHERE a.workspace_id = @workspace_id AND a.id = d.account_id) AS days
+    FROM d
+), v AS (
+    SELECT k.*,
+        CASE WHEN k.active > 0 THEN true ELSE EXISTS(SELECT FROM backup_storage_keys e
+            WHERE e.workspace_id = @workspace_id AND e.destination_id = k.id AND e.purpose = 'server' AND e.activated_at IS NOT NULL) END AS activated
+    FROM k
+), verdict AS (
+    SELECT v.id,
+        (v.live AND v.activated AND NOT v.minting AND (v.remint_next_at IS NULL OR v.remint_next_at <= clock_timestamp())
+            AND (v.active = 0 OR v.active = 1 AND (v.rekey_requested_at > v.newest OR v.newest <= clock_timestamp() - make_interval(hours => 24 * v.days))
+                OR v.remint_error IS NOT NULL)) IS TRUE AS due,
+        CASE WHEN v.remint_next_at > clock_timestamp() THEN v.remint_next_at
+            WHEN v.live AND v.activated AND NOT v.minting AND v.active = 1 AND v.days IS NOT NULL THEN v.newest + make_interval(hours => 24 * v.days)
+        END AS next
+    FROM v
+), claimed AS (
+    UPDATE backup_destinations t SET remint_next_at = clock_timestamp() + interval '10 minutes'
+    FROM verdict
+    WHERE t.workspace_id = @workspace_id AND t.id = verdict.id AND verdict.due
+    RETURNING t.id,t.remint_next_at
+), cleared AS (
+    DELETE FROM backup_remint_wakes w
+    WHERE w.workspace_id = @workspace_id AND w.destination_id = (SELECT destination_id FROM wake)
+        AND (EXISTS(SELECT FROM d) OR NOT EXISTS(SELECT FROM managed))
+    RETURNING w.destination_id
+), parked AS (
+    INSERT INTO backup_remint_wakes(workspace_id,destination_id,wake_at)
+    SELECT @workspace_id,verdict.id,verdict.next FROM verdict WHERE NOT verdict.due AND verdict.next IS NOT NULL
+), served AS (
+    UPDATE backup_remint_turns t SET ready_at = GREATEST(clock_timestamp(),LEAST(
+        COALESCE((SELECT w.wake_at FROM backup_remint_wakes w
+            WHERE w.workspace_id = @workspace_id AND w.destination_id <> ALL(SELECT destination_id FROM cleared)
+            ORDER BY w.wake_at LIMIT 1),'infinity'::timestamptz),
+        COALESCE((SELECT verdict.next FROM verdict WHERE NOT verdict.due),'infinity'::timestamptz),
+        COALESCE((SELECT claimed.remint_next_at FROM claimed),'infinity'::timestamptz)))
+    WHERE t.workspace_id = @workspace_id
+)
+SELECT EXISTS(SELECT FROM cleared)::bool AS looked,claimed.id FROM (SELECT) one LEFT JOIN claimed ON true;
 
 -- name: BackupDestinationKeyState :one
--- A managed destination's server keys, by ClaimDueBackupRemint's reading: how many are active,
+-- A managed destination's server keys, by ClaimTurnRemint's reading: how many are active,
 -- minting, or were ever active; whether the owner asked for the newest active one to be replaced;
 -- and whether it is older than its account's key_rotation_days.
 SELECT k.active::bigint AS active,k.minting::bigint AS minting,k.activated::bigint AS activated,

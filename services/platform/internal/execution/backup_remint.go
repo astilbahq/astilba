@@ -91,7 +91,7 @@ func (s *Service) remint(ctx context.Context, ws, destination uuid.UUID) error {
 
 var errNoRemint = errors.New("the destination doesn't need a new key")
 
-// keyNeed is why a managed destination needs a new key, by ClaimDueBackupRemint's rule: none once
+// keyNeed is why a managed destination needs a new key, by ClaimTurnRemint's rule: none once
 // a mint is under way or while two keys are active, a re-mint once a key it had is gone, and a
 // rotation of its one active key when the owner asked or it is due.
 func keyNeed(k db.BackupDestinationKeyStateRow) error {

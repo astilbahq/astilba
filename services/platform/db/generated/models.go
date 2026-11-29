@@ -208,6 +208,17 @@ type BackupRecovery struct {
 	DiscardOperationID *uuid.UUID `json:"discard_operation_id"`
 }
 
+type BackupRemintTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ReadyAt     time.Time `json:"ready_at"`
+}
+
+type BackupRemintWake struct {
+	WorkspaceID   uuid.UUID `json:"workspace_id"`
+	DestinationID uuid.UUID `json:"destination_id"`
+	WakeAt        time.Time `json:"wake_at"`
+}
+
 type BackupStorageAccount struct {
 	ID                  uuid.UUID   `json:"id"`
 	WorkspaceID         uuid.UUID   `json:"workspace_id"`

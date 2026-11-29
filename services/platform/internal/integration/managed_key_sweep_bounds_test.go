@@ -188,7 +188,8 @@ func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
 	}
 	t.Logf("latching %d imported keys, trying to revoke %d of them and revoking the other workspace's key, the pass took %s", imported-left, tried, took)
 	passes := 1
-	for ; left > 1 && passes < 6; passes++ {
+	// A batch a pass, as the first pass showed, latches them all in ten.
+	for ; left > 1 && passes < (imported+999)/1000; passes++ {
 		k.run(t, keySweep{})
 		left = k.activeKeys(t, o.ws, crafted.policy.DestinationID)
 	}
@@ -479,4 +480,101 @@ func rowsRead(t *testing.T, raw []byte) float64 {
 		return total
 	}
 	return sum(plans[0].Plan)
+}
+
+// A re-mint claim reads the readiest workspace's turn and that workspace's destination woken
+// longest ago, with an index probe for each of its keys' states, however many destinations and
+// keys other workspaces have: its plan reads a bounded number of rows with 2,000 destinations
+// woken in another workspace, one of which has 9,990 keys it no longer uses, and so does a claim
+// in that workspace.
+func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
+	k := newKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+
+	// The other workspace's managed destination, with 9,990 keys it no longer uses, is copied
+	// 2,000 times, as an import could give it.
+	o := k.secondAccount(t)
+	crafted := newReportingPolicy(t, k.f, k.b, o.ws, "Crafted")
+	var account uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	var od api.BackupDestination
+	k.b.call("POST", o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": crafted.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": account}, 201, &od)
+	const destinations, keys = 2000, 9990
+	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,revoked_at,encrypted_secret)
+		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-unused-'||g,'AKIAUNUSED'||lpad(g::text,9,'0'),'revoked',clock_timestamp(),clock_timestamp(),'\x00'::bytea
+		FROM backup_storage_keys k,generate_series(1,$2::int) g WHERE k.id=$1`, od.Keys[0].Id, keys); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_destinations
+		SELECT (jsonb_populate_record(d,jsonb_build_object('id',gen_random_uuid()))).* FROM backup_destinations d,generate_series(1,$2::int) WHERE d.id=$1`,
+		od.Id, destinations); err != nil {
+		t.Fatal(err)
+	}
+	var woken int
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(DISTINCT destination_id) FROM backup_remint_wakes WHERE workspace_id=$1 AND wake_at <= clock_timestamp()`, o.ws).Scan(&woken); err != nil || woken <= destinations {
+		t.Fatalf("the other workspace has %d destinations woken, want more than %d: %v", woken, destinations, err)
+	}
+	// The managed destination is woken, and its workspace is readiest.
+	k.exec(t, `UPDATE backup_destinations SET remint_next_at=NULL WHERE id=$1`, d.Id)
+	k.exec(t, `UPDATE backup_remint_turns SET ready_at=clock_timestamp() - interval '1 minute' WHERE workspace_id=$1`, k.ws)
+	if _, err := k.f.st.Pool.Exec(ctx, `ANALYZE backup_destinations; ANALYZE backup_storage_keys; ANALYZE backup_remint_wakes; ANALYZE backup_remint_turns`); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for _, want := range []uuid.UUID{k.ws, o.ws} {
+		var take []byte
+		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "TakeRemintTurn"), []uuid.UUID{}).Scan(&take); err != nil {
+			t.Fatal(err)
+		}
+		taken, err := db.New(tx).TakeRemintTurn(ctx, []uuid.UUID{})
+		if err != nil || taken != want {
+			t.Fatalf("took %s, want workspace %s: %v", taken, want, err)
+		}
+		var claim []byte
+		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "ClaimTurnRemint"), taken).Scan(&claim); err != nil {
+			t.Fatal(err)
+		}
+		read := rowsRead(t, take) + rowsRead(t, claim)
+		if read > 40 {
+			t.Fatalf("the claim in workspace %s read %.0f rows:\n%s\n%s", taken, read, take, claim)
+		}
+		t.Logf("the claim in workspace %s read %.0f rows", taken, read)
+	}
+}
+
+// A destination that needs no key is looked at once and parked until its key's rotation, rather
+// than at every pass, and a change that could make it need one sooner, such as its account's
+// rotation period, wakes it.
+func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
+	k := newKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	parked := func(days int) {
+		t.Helper()
+		var wakes int
+		var exact bool
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*),bool_and(w.wake_at = k.activated_at + make_interval(hours => 24 * $3::int))
+			FROM backup_remint_wakes w JOIN backup_storage_keys k ON k.id=$2 WHERE w.destination_id=$1`, d.Id, d.Keys[0].Id, days).Scan(&wakes, &exact); err != nil || wakes != 1 || !exact {
+			t.Fatalf("the destination has %d wakes, at its rotation in %d days %v: %v", wakes, days, exact, err)
+		}
+		var ready bool
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT ready_at > clock_timestamp() + interval '1 day' FROM backup_remint_turns WHERE workspace_id=$1`, k.ws).Scan(&ready); err != nil || !ready {
+			t.Fatalf("the workspace's re-mint turn is still ready: %v", err)
+		}
+	}
+	k.run(t, keySweep{})
+	parked(90)
+	k.b.call("PUT", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/key-rotation", map[string]int{"keyRotationDays": 30}, 200, nil)
+	k.run(t, keySweep{})
+	parked(30)
 }
