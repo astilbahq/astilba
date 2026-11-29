@@ -6,7 +6,7 @@ VALUES(@id,@workspace_id,@name,@aws_account,@admin_arn,@boundary,@encrypted_cred
 -- checking is a check asked for and not yet claimed, or one claimed within the lease, longer than
 -- a check runs, that hasn't reported.
 SELECT id,name,aws_account,admin_arn,boundary,generation,peers,key_rotation_days,reported_at,check_error,report,created_at,
-    (checked_at IS NULL OR ((reported_at IS NULL OR reported_at < checked_at) AND checked_at > clock_timestamp() - make_interval(secs => @lease_seconds::float8)))::bool AS checking
+    (checked_at IS NULL OR (reported_claim < check_claim AND checked_at > clock_timestamp() - make_interval(secs => @lease_seconds::float8)))::bool AS checking
 FROM backup_storage_accounts WHERE workspace_id = @workspace_id ORDER BY name,id LIMIT 100;
 
 -- name: BackupStorageAccount :one
@@ -29,35 +29,33 @@ WHERE workspace_id = @workspace_id AND id = @id AND NOT (@peer::uuid = ANY(peers
 
 -- name: ClaimDueBackupStorageAccountCheck :one
 -- unscoped: the account check sweeps every workspace. Claiming moves the account's check a day
--- on before it runs, so a check that fails can't hold the head of the scan; its result is recorded
--- in the account's own workspace, unless a later claim has replaced this one. A check that fails in
--- management gives its claim back. One that can't, because it died or the database was away,
--- lapses once the lease, longer than the job may run, passes without a report. A pass leaves out
--- the accounts it has tried.
-UPDATE backup_storage_accounts SET checked_at=clock_timestamp()
+-- on before it runs, so a check that fails can't hold the head of the scan, and takes the next
+-- check_claim; its result is recorded in the account's own workspace while that claim is still the
+-- account's latest. A check that fails in management gives its claim back. One that can't, because
+-- it died or the database was away, lapses once the lease, longer than the job may run, passes
+-- without a report from that claim. A pass leaves out the accounts it has tried.
+UPDATE backup_storage_accounts SET checked_at=clock_timestamp(),check_claim=check_claim+1
 WHERE id=(SELECT a.id FROM backup_storage_accounts a
     WHERE (a.checked_at IS NULL OR a.checked_at < clock_timestamp() - interval '1 day'
-        OR ((a.reported_at IS NULL OR a.reported_at < a.checked_at) AND a.checked_at < clock_timestamp() - make_interval(secs => @lease_seconds::float8)))
+        OR (a.reported_claim < a.check_claim AND a.checked_at < clock_timestamp() - make_interval(secs => @lease_seconds::float8)))
       AND NOT a.id = ANY(@tried::uuid[])
     ORDER BY a.checked_at NULLS FIRST,a.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id,checked_at::timestamptz AS claimed;
+RETURNING workspace_id,id,check_claim;
 
 -- name: RequestBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: HoldBackupStorageAccountClaim :one
--- Whether a check claimed at claimed may record, locking the account while it does: only a later
--- claim, whose check read IAM after this one, replaces it, whether that claim is still running or
--- has reported or given its claim back since. A request since leaves checked_at NULL, and the check
--- still records; the check that answers the request reports after it.
+-- Whether the check holding claim may record, locking the account while it does. Only a later
+-- claim, whose check read IAM after this one, replaces it, whether that check is still running,
+-- has reported or has given its claim back. A request since leaves the claim standing, and the
+-- check still records; the check that answers the request reports after it.
 SELECT true FROM backup_storage_accounts
-WHERE workspace_id = @workspace_id AND id = @id AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz)
-    AND (reported_at IS NULL OR reported_at < @claimed::timestamptz) FOR UPDATE;
+WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim FOR UPDATE;
 
 -- name: RecordBackupStorageAccountCheck :exec
-UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp()
-WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz)
-    AND (reported_at IS NULL OR reported_at < @claimed::timestamptz);
+UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp(),reported_claim = check_claim
+WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND check_claim = @check_claim;
 
 -- name: ReleaseBackupStorageAccountCheck :exec
 -- A check that failed in management, or was stopped, gives its claim back unless a later claim
@@ -67,9 +65,9 @@ WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND
 UPDATE backup_storage_accounts SET
     checked_at = CASE WHEN sqlc.narg(check_error)::text IS NULL OR checked_at IS NULL THEN NULL ELSE clock_timestamp() - interval '1 day' END,
     check_error = coalesce(sqlc.narg(check_error)::text, check_error),
-    reported_at = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_at ELSE clock_timestamp() END
-WHERE workspace_id = @workspace_id AND id = @id AND (checked_at IS NULL OR checked_at <= @claimed::timestamptz)
-    AND (reported_at IS NULL OR reported_at < @claimed::timestamptz);
+    reported_at = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_at ELSE clock_timestamp() END,
+    reported_claim = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_claim ELSE check_claim END
+WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim;
 
 -- name: RevokingFoundBackupStorageKeys :many
 -- The found users management is revoking, for the accounts' views.

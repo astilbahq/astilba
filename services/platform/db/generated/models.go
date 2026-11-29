@@ -213,6 +213,8 @@ type BackupStorageAccount struct {
 	Report              []byte      `json:"report"`
 	CreatedAt           time.Time   `json:"created_at"`
 	KeyRotationDays     pgtype.Int4 `json:"key_rotation_days"`
+	CheckClaim          int64       `json:"check_claim"`
+	ReportedClaim       int64       `json:"reported_claim"`
 }
 
 type BackupStorageAcknowledgement struct {

@@ -283,16 +283,17 @@ func TestAnUnreportedClaimLapsesAfterItsLease(t *testing.T) {
 		}
 		return at
 	}
-	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '5 minutes',reported_at=now()-interval '6 minutes' WHERE id=$1`, k.account.Id)
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '5 minutes',check_claim=check_claim+1 WHERE id=$1`, k.account.Id)
 	young := reported()
 	runJob(t, k.f, accountCheck{})
 	if !reported().Equal(young) || !storageAccountNow(t, k.b, k.base).Checking {
 		t.Fatal("a claim within its lease was taken from its check")
 	}
-	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '11 minutes',reported_at=now()-interval '12 minutes' WHERE id=$1`, k.account.Id)
+	// Its last report is stamped later than the claim, as it is once the clock has stepped back.
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '11 minutes',check_claim=check_claim+1,reported_at=now()+interval '1 hour' WHERE id=$1`, k.account.Id)
 	lapsed := reported()
 	runJob(t, k.f, accountCheck{})
-	if !reported().After(lapsed) {
+	if reported().Equal(lapsed) {
 		t.Fatal("a lapsed claim wasn't checked again")
 	}
 	if got := storageAccountNow(t, k.b, k.base); got.Checking || got.CheckError != nil {
@@ -458,24 +459,31 @@ func (g *callGate) reached(t *testing.T) {
 
 // A check gives its claim back only while no later claim has replaced it. A stopped check is asked
 // for again; a failure is recorded and leaves the account due behind those due for longer, or
-// asked for if the owner asked since.
+// asked for if the owner asked since. Claims are counted, so a report stamped later than a claim,
+// as one is once the clock has stepped back, doesn't replace it.
 func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	k := newKeysFixture(t)
 	k.idle(t)
 	ctx := context.Background()
 	q := k.f.st.Queries
 	id := k.account.Id
-	set := func(sql string) time.Time {
+	exec := func(sql string) {
 		t.Helper()
-		var at time.Time
-		if err := k.f.st.Pool.QueryRow(ctx, `UPDATE backup_storage_accounts SET `+sql+` WHERE id=$1 RETURNING coalesce(checked_at,'epoch')`, id).Scan(&at); err != nil {
+		if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_accounts SET `+sql+` WHERE id=$1`, id); err != nil {
 			t.Fatal(err)
 		}
-		return at
 	}
-	release := func(claimed time.Time, code string) {
+	claim := func() int64 {
 		t.Helper()
-		arg := db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: k.ws, ID: id, Claimed: claimed}
+		var claim int64
+		if err := k.f.st.Pool.QueryRow(ctx, `UPDATE backup_storage_accounts SET checked_at=clock_timestamp(),check_claim=check_claim+1,check_error=NULL WHERE id=$1 RETURNING check_claim`, id).Scan(&claim); err != nil {
+			t.Fatal(err)
+		}
+		return claim
+	}
+	release := func(claim int64, code string) {
+		t.Helper()
+		arg := db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: k.ws, ID: id, CheckClaim: claim}
 		if code != "" {
 			arg.CheckError = pgtype.Text{String: code, Valid: true}
 		}
@@ -484,44 +492,89 @@ func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 		}
 	}
 	type state struct {
-		asked, due bool
-		code       *string
+		asked, due, reported bool
+		code                 *string
 	}
 	read := func() state {
 		t.Helper()
 		var s state
-		if err := k.f.st.Pool.QueryRow(ctx, `SELECT checked_at IS NULL,coalesce(checked_at < now()-interval '1 day',false),check_error FROM backup_storage_accounts WHERE id=$1`, id).Scan(&s.asked, &s.due, &s.code); err != nil {
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT checked_at IS NULL,coalesce(checked_at < now()-interval '1 day',false),reported_claim=check_claim,check_error FROM backup_storage_accounts WHERE id=$1`, id).Scan(&s.asked, &s.due, &s.reported, &s.code); err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
 
-	claimed := set(`checked_at=clock_timestamp(),check_error=NULL`)
-	release(claimed, "")
-	if s := read(); !s.asked || s.code != nil {
+	release(claim(), "")
+	if s := read(); !s.asked || s.reported || s.code != nil {
 		t.Fatalf("a stopped check left %+v", s)
 	}
-	claimed = set(`checked_at=clock_timestamp()`)
-	release(claimed, "management_failed")
-	if s := read(); s.asked || !s.due || s.code == nil || *s.code != "management_failed" {
+	release(claim(), "management_failed")
+	if s := read(); s.asked || !s.due || !s.reported || s.code == nil || *s.code != "management_failed" {
 		t.Fatalf("a failed check left %+v", s)
 	}
-	claimed = set(`checked_at=clock_timestamp(),check_error=NULL`)
-	set(`checked_at=NULL`)
+	claimed := claim()
+	exec(`checked_at=NULL`)
 	release(claimed, "management_failed")
-	if s := read(); !s.asked || s.code == nil {
+	if s := read(); !s.asked || !s.reported || s.code == nil {
 		t.Fatalf("a check failed after the owner asked again left %+v", s)
 	}
-	claimed = set(`checked_at=clock_timestamp(),check_error=NULL`)
-	set(`checked_at=clock_timestamp()`)
+	claimed = claim()
+	claim()
 	release(claimed, "management_failed")
-	if s := read(); s.asked || s.due || s.code != nil {
+	if s := read(); s.asked || s.due || s.reported || s.code != nil {
 		t.Fatalf("a claim a later one replaced was given back: %+v", s)
 	}
-	claimed = set(`checked_at=clock_timestamp()`)
-	set(`checked_at=NULL,reported_at=clock_timestamp()`)
+	claimed = claim()
+	claim()
+	exec(`checked_at=NULL,reported_at=clock_timestamp(),reported_claim=check_claim`)
 	release(claimed, "management_failed")
 	if s := read(); !s.asked || s.code != nil {
 		t.Fatalf("a claim a later one reported over was given back: %+v", s)
+	}
+	claimed = claim()
+	exec(`reported_at=clock_timestamp()+interval '1 hour'`)
+	release(claimed, "management_failed")
+	if s := read(); s.asked || !s.reported || s.code == nil {
+		t.Fatalf("a claim made after a report stamped later wasn't given back: %+v", s)
+	}
+}
+
+// A check claimed after the database's clock stepped back, so that the last report reads as later
+// than the claim, still reports, and shows as checking until it has.
+func TestACheckRecordsAfterTheClockStepsBack(t *testing.T) {
+	p := newPeerUsers(t)
+	ctx := context.Background()
+	tags := map[string]string{"astilba:installation": p.peer.String()}
+	p.aws.CreateUser("astilba-a-"+uuid.NewString(), p.path, p.boundary, tags, "")
+	p.check(t)
+	p.idle(t)
+	fresh := "astilba-b-" + uuid.NewString()
+	p.aws.CreateUser(fresh, p.path, p.boundary, tags, "")
+	id := p.managedAccount.account.Id
+	p.exec(t, `UPDATE backup_storage_accounts SET reported_at=clock_timestamp()+interval '1 hour' WHERE id=$1`, id)
+
+	gate := newCallGate(t)
+	p.aws.Before(func(action string) {
+		if action == "ListAccessKeys" {
+			gate.stall()
+		}
+	})
+	t.Cleanup(func() { p.aws.Before(nil) })
+	p.b.call("POST", p.account+"/check", nil, 204, nil)
+	gate.reached(t)
+	if !p.view(t).Checking {
+		t.Fatal("a check claimed after the clock stepped back doesn't show as checking")
+	}
+	p.aws.Before(nil)
+	gate.open()
+	var stamped bool
+	waitFor(t, "the check claimed after the clock stepped back didn't report", 30*time.Second, func() bool {
+		if err := p.f.st.Pool.QueryRow(ctx, `SELECT reported_at < clock_timestamp()+interval '30 minutes' FROM backup_storage_accounts WHERE id=$1`, id).Scan(&stamped); err != nil {
+			t.Fatal(err)
+		}
+		return stamped
+	})
+	if got := p.view(t); got.Checking || got.CheckError != nil || found(t, got, fresh).UserName != fresh {
+		t.Fatalf("the check claimed after the clock stepped back shows %+v", got)
 	}
 }

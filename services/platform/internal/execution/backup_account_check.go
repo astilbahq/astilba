@@ -101,7 +101,7 @@ func (s *Service) queueAccountCheckAndKeySweep(ctx context.Context, tx pgx.Tx) e
 // back, recorded on the account too, and is returned; a check stopped with its job is asked for
 // again and records nothing.
 func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStorageAccountCheckRow) error {
-	err := s.checkClaimed(ctx, claim.WorkspaceID, claim.ID, claim.Claimed)
+	err := s.checkClaimed(ctx, claim.WorkspaceID, claim.ID, claim.CheckClaim)
 	if err == nil {
 		return nil
 	}
@@ -113,16 +113,17 @@ func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStora
 	release, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRelease)
 	defer cancel()
 	return errors.Join(err, s.Store.WorkspaceWriteTransaction(release, claim.WorkspaceID, func(tx pgx.Tx) error {
-		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, Claimed: claim.Claimed, CheckError: code})
+		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, CheckClaim: claim.CheckClaim, CheckError: code})
 	}))
 }
 
-// checkClaimed checks an account claimed at claimed. Its result is recorded unless a later claim
-// has replaced this one: that check read IAM after this one did, and this one's older listing,
+// checkClaimed checks an account under its claim. Its result is recorded unless a later claim has
+// replaced this one: that check read IAM after this one did, and this one's older listing,
 // recorded after it, could show a user made again under its name as the old one, with the owner's
 // acknowledgement of it. A request since doesn't stop it recording, so asking for checks can't
-// keep every check from reporting; the check that answers the request reports after it.
-func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claimed time.Time) error {
+// keep every check from reporting; the check that answers the request reports after it. Claims
+// are counted rather than timed, so a clock that steps back can't make one look replaced.
+func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claim int64) error {
 	account, err := s.Store.Queries.BackupStorageAccount(ctx, db.BackupStorageAccountParams{WorkspaceID: ws, ID: id})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -139,7 +140,7 @@ func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claimed ti
 		q := db.New(tx)
 		// The account is locked first, as the owner's changes to it lock it before asking for
 		// jobs, and nothing is settled for a claim a later one replaced.
-		if _, err := q.HoldBackupStorageAccountClaim(ctx, db.HoldBackupStorageAccountClaimParams{WorkspaceID: ws, ID: id, Claimed: claimed}); errors.Is(err, pgx.ErrNoRows) {
+		if _, err := q.HoldBackupStorageAccountClaim(ctx, db.HoldBackupStorageAccountClaimParams{WorkspaceID: ws, ID: id, CheckClaim: claim}); errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		} else if err != nil {
 			return err
@@ -161,7 +162,7 @@ func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claimed ti
 				return err
 			}
 		}
-		return q.RecordBackupStorageAccountCheck(ctx, db.RecordBackupStorageAccountCheckParams{WorkspaceID: ws, ID: id, Generation: account.Generation, Claimed: claimed, CheckError: code, Report: raw})
+		return q.RecordBackupStorageAccountCheck(ctx, db.RecordBackupStorageAccountCheckParams{WorkspaceID: ws, ID: id, Generation: account.Generation, CheckClaim: claim, CheckError: code, Report: raw})
 	})
 }
 
