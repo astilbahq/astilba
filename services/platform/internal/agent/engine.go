@@ -300,7 +300,9 @@ func (e *Engine) Execute(ctx context.Context, c api.ExecutionCommand) error {
 		return e.executeUpgrade(ctx, c, r)
 	}
 	if held {
-		return e.finish(c.Id, "needs_attention", "An interrupted local schedule requires inspection and resolve-run before another host operation.")
+		// A restore whose own refused run holds the host keeps that run's warning that its
+		// database may have been compromised.
+		return e.finish(c.Id, "needs_attention", keepCompromise(ownRunWarning(schedules, c), "An interrupted local schedule requires inspection and resolve-run before another host operation."))
 	}
 	if c.Kind == "update" {
 		if c.Release == nil || execution.Hash(c.Release) != c.PlanHash {
