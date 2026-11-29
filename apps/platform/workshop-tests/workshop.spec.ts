@@ -302,104 +302,109 @@ for (const reducedMotion of ["no-preference", "reduce"] as const) {
   });
 }
 
-test("a new toast rises from below the stack without creating scrollbars", async ({
-  page,
-}) => {
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  await page.goto("/iframe.html?id=controls-toast--default&viewMode=story");
-  await expect(page.getByRole("dialog")).toHaveCount(1);
-  await expect(page.getByRole("dialog")).toHaveCSS("opacity", "1");
-  await page.getByRole("region").evaluate((region) => {
-    const previous = region.querySelector('[role="dialog"]');
-    type Point = {
-      top: number;
-      opacity: number;
-      blockOverflow: number;
-      inlineOverflow: number;
-    };
-    const state = window as typeof window & {
-      toastTrajectory: Promise<Point[]>;
-    };
-    // Capture the real transition before the click; sample its timeline rather
-    // than relying on WebKit painting a particular intermediate frame.
-    state.toastTrajectory = new Promise<Point[]>((resolve) => {
-      region.addEventListener("transitionrun", function capture(event) {
-        const arriving = event.target;
-        if (
-          !(event instanceof TransitionEvent) ||
-          !(arriving instanceof HTMLElement) ||
-          arriving === previous ||
-          arriving.getAttribute("role") !== "dialog" ||
-          event.propertyName !== "opacity"
-        ) {
-          return;
-        }
-        const toast = arriving;
-        region.removeEventListener("transitionrun", capture);
-        const animations = region.getAnimations({ subtree: true });
-        const times = animations.map((animation) => animation.currentTime);
-        for (const animation of animations) animation.pause();
-        const duration = Math.max(
-          ...animations.map((animation) => {
-            const value = animation.effect?.getComputedTiming().duration;
-            return typeof value === "number" ? value : 0;
-          }),
-        );
-        const points: Point[] = [];
-        function sample() {
-          points.push({
-            top: toast.getBoundingClientRect().top,
-            opacity: Number(getComputedStyle(toast).opacity),
-            blockOverflow: region.scrollHeight - region.clientHeight,
-            inlineOverflow: region.scrollWidth - region.clientWidth,
-          });
-        }
-        for (let step = 1; step <= 10; step++) {
-          for (const animation of animations) {
-            animation.currentTime = (duration * step) / 10;
+type ToastPoint = {
+  top: number;
+  opacity: number;
+  blockOverflow: number;
+  inlineOverflow: number;
+};
+type ToastArrival = {
+  // Every animation in the region, paused and stepped from insertion to its end.
+  timeline: ToastPoint[];
+  // Real frames from resuming the animations until none remain.
+  frames: ToastPoint[];
+};
+
+for (const reducedMotion of ["no-preference", "reduce"] as const) {
+  test(`a new toast ${reducedMotion === "reduce" ? "appears in place" : "rises from below the stack"} without creating scrollbars with motion ${reducedMotion}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    await page.goto("/iframe.html?id=controls-toast--default&viewMode=story");
+    await expect(page.getByRole("dialog")).toHaveCount(1);
+    await expect(page.getByRole("dialog")).toHaveCSS("opacity", "1");
+    await page.getByRole("region").evaluate((region) => {
+      const previous = region.querySelector('[role="dialog"]');
+      const state = window as typeof window & {
+        toastArrival: Promise<ToastArrival>;
+      };
+      // Read the arrival from its animations' own timelines rather than from the
+      // frames a busy machine happens to paint.
+      state.toastArrival = new Promise<ToastArrival>((resolve) => {
+        const observer = new MutationObserver(() => {
+          const arriving = [...region.querySelectorAll('[role="dialog"]')].find(
+            (node) => node !== previous,
+          );
+          if (!(arriving instanceof HTMLElement)) return;
+          const toast = arriving;
+          observer.disconnect();
+          function sample(): ToastPoint {
+            return {
+              top: toast.getBoundingClientRect().top,
+              opacity: Number(getComputedStyle(toast).opacity),
+              blockOverflow: region.scrollHeight - region.clientHeight,
+              inlineOverflow: region.scrollWidth - region.clientWidth,
+            };
           }
-          sample();
-        }
-        for (const [index, animation] of animations.entries()) {
-          animation.currentTime = times[index];
-          animation.play();
-        }
-        const end = performance.now() + 1000;
-        function observe() {
-          sample();
-          if (performance.now() < end) requestAnimationFrame(observe);
-          else resolve(points);
-        }
-        requestAnimationFrame(observe);
+          // getAnimations flushes style, so this creates the transitions from the
+          // toast's starting style now. Nothing has run yet, so none can be missed.
+          const animations = region.getAnimations({ subtree: true });
+          for (const animation of animations) animation.pause();
+          const end = Math.max(
+            0,
+            ...animations.map((animation) => {
+              const value = animation.effect?.getComputedTiming().endTime;
+              return typeof value === "number" ? value : 0;
+            }),
+          );
+          const timeline: ToastPoint[] = [];
+          for (let step = 0; step <= 10; step++) {
+            for (const animation of animations) {
+              animation.currentTime = (end * step) / 10;
+            }
+            timeline.push(sample());
+          }
+          for (const animation of animations) {
+            animation.currentTime = 0;
+            animation.play();
+          }
+          const frames: ToastPoint[] = [];
+          function observe() {
+            frames.push(sample());
+            if (region.getAnimations({ subtree: true }).length === 0) {
+              resolve({ timeline, frames });
+            } else {
+              requestAnimationFrame(observe);
+            }
+          }
+          requestAnimationFrame(observe);
+        });
+        observer.observe(region, { childList: true, subtree: true });
       });
     });
+    await page.getByRole("button", { name: "Show notification" }).click();
+    const { timeline, frames } = await page.evaluate(
+      () =>
+        (window as typeof window & { toastArrival: Promise<ToastArrival> })
+          .toastArrival,
+    );
+    const rest = frames.at(-1)!;
+    if (reducedMotion === "reduce") {
+      expect(timeline[0]).toEqual(rest);
+    } else {
+      const arrival = timeline.find(
+        (point) => point.opacity > 0.02 && point.opacity < 0.9,
+      );
+      expect(arrival).toBeDefined();
+      expect(arrival!.top).toBeGreaterThan(rest.top + 4);
+    }
+    const points = [...timeline, ...frames];
+    expect(Math.max(...points.map((point) => point.blockOverflow))).toBe(0);
+    expect(Math.max(...points.map((point) => point.inlineOverflow))).toBe(0);
+    await expect(page.getByRole("dialog")).toHaveCount(2);
+    await expect(page.getByRole("dialog").first()).toHaveCSS("opacity", "1");
   });
-  await page.getByRole("button", { name: "Show notification" }).click();
-  const points = await page.evaluate(
-    () =>
-      (
-        window as typeof window & {
-          toastTrajectory: Promise<
-            {
-              top: number;
-              opacity: number;
-              blockOverflow: number;
-              inlineOverflow: number;
-            }[]
-          >;
-        }
-      ).toastTrajectory,
-  );
-  const arrival = points.find(
-    (point) => point.opacity > 0.02 && point.opacity < 0.9,
-  );
-  expect(arrival).toBeDefined();
-  expect(arrival!.top).toBeGreaterThan(points.at(-1)!.top + 4);
-  expect(Math.max(...points.map((point) => point.blockOverflow))).toBe(0);
-  expect(Math.max(...points.map((point) => point.inlineOverflow))).toBe(0);
-  await expect(page.getByRole("dialog")).toHaveCount(2);
-  await expect(page.getByRole("dialog").first()).toHaveCSS("opacity", "1");
-});
+}
 
 test("hover keeps the stack expanded across gaps and excess toasts leave", async ({
   page,

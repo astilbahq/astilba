@@ -75,10 +75,11 @@ running; it is not an external uptime service.
   after AWS confirms its keys revoked, which management does itself.
 - **A backup storage account's check failed or found keys management didn't make:** the daily
   [account check](backups.md#managed-keys) couldn't list the account's users, for example
-  because its admin policy was detached, or found a user under the workspace's path that isn't
-  one of management's or a peer installation's, a user without the boundary, or another access
-  key on one of management's users, which it deleted. Its resource is the storage account. A
-  later check that finds none of these establishes recovery.
+  because its admin policy was detached, or `management_failed` when management itself couldn't
+  finish it, which is retried shortly and explained in management's logs, or found a user under
+  the workspace's path that isn't one of management's or a peer installation's, a user without
+  the boundary, or another access key on one of management's users, which it deleted. Its
+  resource is the storage account. A later check that finds none of these establishes recovery.
 - **A backup storage account has a peer installation's user to acknowledge:** the account check
   found a user with the boundary tagged with one of the account's [peer
   installations](backups.md#managed-keys), which someone holding a leaked admin key could also

@@ -131,7 +131,7 @@ func (s *Service) CreateBackupStorageAccount(ctx context.Context, p store.Princi
 	defer func() { done(sealed) }()
 	err = s.scope(ctx, p, ws, ownerSettings, "backup.account.create", account, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListBackupStorageAccounts(ctx, ws)
+		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
 		if err != nil {
 			return err
 		}
@@ -210,7 +210,7 @@ func (s *Service) ReplaceBackupStorageAccountCredential(ctx context.Context, p s
 			_, err = q.RetryAccountBackupStorageKeys(ctx, db.RetryAccountBackupStorageKeysParams{WorkspaceID: ws, AccountID: account})
 		}
 		if err == nil {
-			err = errors.Join(s.queueAccountCheck(ctx, tx), s.queueKeySweep(ctx, tx))
+			err = s.queueAccountCheckAndKeySweep(ctx, tx)
 		}
 		return err
 	})
@@ -230,7 +230,7 @@ func (s *Service) BackupStorageAccounts(ctx context.Context, p store.Principal, 
 		if err != nil {
 			return err
 		}
-		rows, err := q.ListBackupStorageAccounts(ctx, ws)
+		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
 		if err != nil {
 			return err
 		}
@@ -458,7 +458,7 @@ func (s *Service) RevokeFoundBackupStorageUser(ctx context.Context, p store.Prin
 	key := uuid.New()
 	return s.scope(ctx, p, ws, ownerSettings, "backup.key.revoke", key, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListBackupStorageAccounts(ctx, ws)
+		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
 		if err != nil {
 			return err
 		}
@@ -503,7 +503,10 @@ func (s *Service) RevokeFoundBackupStorageUser(ctx context.Context, p store.Prin
 		}
 		// The account shows the user as revoking from its row. A check now finds the user known,
 		// so the alert it raised clears without waiting a day.
-		return errors.Join(q.RequestBackupStorageAccountCheck(ctx, db.RequestBackupStorageAccountCheckParams{WorkspaceID: ws, ID: account}), s.queueKeySweep(ctx, tx), s.queueAccountCheck(ctx, tx))
+		if err := q.RequestBackupStorageAccountCheck(ctx, db.RequestBackupStorageAccountCheckParams{WorkspaceID: ws, ID: account}); err != nil {
+			return err
+		}
+		return s.queueAccountCheckAndKeySweep(ctx, tx)
 	})
 }
 
@@ -517,7 +520,7 @@ func (s *Service) AcknowledgeFoundBackupStorageUser(ctx context.Context, p store
 	ack := uuid.New()
 	return s.scope(ctx, p, ws, ownerSettings, "backup.key.acknowledge", ack, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListBackupStorageAccounts(ctx, ws)
+		rows, err := q.ListBackupStorageAccounts(ctx, db.ListBackupStorageAccountsParams{WorkspaceID: ws, LeaseSeconds: accountCheckLease.Seconds()})
 		if err != nil {
 			return err
 		}

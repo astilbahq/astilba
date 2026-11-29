@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -39,10 +40,16 @@ func (w *accountCheckWorker) Timeout(*river.Job[accountCheckArgs]) time.Duration
 }
 
 const (
-	accountCheckPass  = 5 * time.Minute // no account check starts after this
-	accountCheckLimit = 3 * time.Minute // one account's check
-	accountUserLimit  = 1000            // users listed per account
+	accountCheckPass    = 5 * time.Minute  // no account check starts after this
+	accountCheckLimit   = 3 * time.Minute  // one account's check
+	accountCheckLease   = 10 * time.Minute // an unreported claim lapses, longer than the job's timeout
+	accountCheckRelease = 30 * time.Second // giving a claim back
+	accountUserLimit    = 1000             // users listed per account
 )
+
+// accountCheckManagement is recorded on an account whose check failed in management rather than
+// at AWS. The job's log says why.
+const accountCheckManagement = "management_failed"
 
 var accountCheckPrincipal = secretbroker.System("backup-account-check")
 
@@ -50,22 +57,32 @@ func (w *accountCheckWorker) Work(ctx context.Context, job *river.Job[accountChe
 	return runRequested(ctx, w.service, job, &keySweepNow, w.service.runAccountChecks)
 }
 
+// NextRetry has a pass that failed in management retried within a minute of its end: the accounts
+// it released are due again, and an owner's request joins the job while it waits.
+func (w *accountCheckWorker) NextRetry(job *river.Job[accountCheckArgs]) time.Time {
+	return time.Now().Add(min(time.Duration(1)<<min(job.Attempt, 6)*time.Second, time.Minute))
+}
+
 // runAccountChecks checks the accounts whose checks are due, one at a time, until none is or the
-// pass's time is up.
+// pass's time is up. An account whose check fails in management is left for the job's retry, so
+// the others are still checked, and the pass fails once it has tried them.
 func (s *Service) runAccountChecks(ctx context.Context) error {
 	began := time.Now()
+	tried := []uuid.UUID{}
+	var failed error
 	for time.Since(began) < accountCheckPass && ctx.Err() == nil {
-		claimed, err := s.Store.Queries.ClaimDueBackupStorageAccountCheck(ctx)
+		claimed, err := s.Store.Queries.ClaimDueBackupStorageAccountCheck(ctx, db.ClaimDueBackupStorageAccountCheckParams{LeaseSeconds: accountCheckLease.Seconds(), Tried: tried})
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+			break
 		} else if err != nil {
-			return err
+			return errors.Join(failed, err)
 		}
-		if err = s.checkAccount(ctx, claimed.WorkspaceID, claimed.ID); err != nil {
-			return err
+		tried = append(tried, claimed.ID)
+		if err = s.checkAccount(ctx, claimed); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("account %s: %w", claimed.ID, err))
 		}
 	}
-	return nil
+	return failed
 }
 
 // queueAccountCheck has the account check run now rather than at its next ten minutes.
@@ -73,9 +90,40 @@ func (s *Service) queueAccountCheck(ctx context.Context, tx pgx.Tx) error {
 	return s.requestJob(ctx, tx, accountCheckArgs{}, &keySweepNow)
 }
 
-// checkAccount checks one account and records what it found. A provider failure is recorded on
-// the account, which raises backup_account; only a database failure is returned.
-func (s *Service) checkAccount(ctx context.Context, ws, id uuid.UUID) error {
+// queueAccountCheckAndKeySweep has both the account check and the key sweep run now, asked for
+// together so that their slots are taken in the one order (see uniqueOrder).
+func (s *Service) queueAccountCheckAndKeySweep(ctx context.Context, tx pgx.Tx) error {
+	return s.requestJobs(ctx, tx, jobRequest{accountCheckArgs{}, &keySweepNow}, jobRequest{keySweepArgs{}, &keySweepNow})
+}
+
+// checkAccount checks a claimed account and records what it found. A provider failure is
+// recorded on the account, which raises backup_account. A failure in management gives the claim
+// back, recorded on the account too, and is returned; a check stopped with its job is asked for
+// again and records nothing.
+func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStorageAccountCheckRow) error {
+	err := s.checkClaimed(ctx, claim.WorkspaceID, claim.ID, claim.CheckClaim)
+	if err == nil {
+		return nil
+	}
+	code := fixedText(accountCheckManagement)
+	if ctx.Err() != nil {
+		code = pgtype.Text{}
+	}
+	// A claim that can't be given back lapses (see accountCheckLease).
+	release, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRelease)
+	defer cancel()
+	return errors.Join(err, s.Store.WorkspaceWriteTransaction(release, claim.WorkspaceID, func(tx pgx.Tx) error {
+		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, CheckClaim: claim.CheckClaim, CheckError: code})
+	}))
+}
+
+// checkClaimed checks an account under its claim. Its result is recorded unless a later claim has
+// replaced this one: that check read IAM after this one did, and this one's older listing,
+// recorded after it, could show a user made again under its name as the old one, with the owner's
+// acknowledgement of it. A request since doesn't stop it recording, so asking for checks can't
+// keep every check from reporting; the check that answers the request reports after it. Claims
+// are counted rather than timed, so a clock that steps back can't make one look replaced.
+func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claim int64) error {
 	account, err := s.Store.Queries.BackupStorageAccount(ctx, db.BackupStorageAccountParams{WorkspaceID: ws, ID: id})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -90,6 +138,13 @@ func (s *Service) checkAccount(ctx context.Context, ws, id uuid.UUID) error {
 	}
 	return s.Store.WorkspaceWriteTransaction(context.WithoutCancel(ctx), ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
+		// The account is locked first, as the owner's changes to it lock it before asking for
+		// jobs, and nothing is settled for a claim a later one replaced.
+		if _, err := q.HoldBackupStorageAccountClaim(ctx, db.HoldBackupStorageAccountClaimParams{WorkspaceID: ws, ID: id, CheckClaim: claim}); errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
 		code := pgtype.Text{}
 		raw := account.Report
 		if checkErr != nil {
@@ -107,7 +162,7 @@ func (s *Service) checkAccount(ctx context.Context, ws, id uuid.UUID) error {
 				return err
 			}
 		}
-		return q.RecordBackupStorageAccountCheck(ctx, db.RecordBackupStorageAccountCheckParams{WorkspaceID: ws, ID: id, Generation: account.Generation, CheckError: code, Report: raw})
+		return q.RecordBackupStorageAccountCheck(ctx, db.RecordBackupStorageAccountCheckParams{WorkspaceID: ws, ID: id, Generation: account.Generation, CheckClaim: claim, CheckError: code, Report: raw})
 	})
 }
 
