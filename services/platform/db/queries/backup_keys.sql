@@ -3,10 +3,10 @@ INSERT INTO backup_storage_accounts(id,workspace_id,name,aws_account,admin_arn,b
 VALUES(@id,@workspace_id,@name,@aws_account,@admin_arn,@boundary,@encrypted_credential,sqlc.narg(key_rotation_days));
 
 -- name: ListBackupStorageAccounts :many
--- checking is a check asked for and not yet claimed, or one claimed in the last ten minutes, as long
--- as a check runs at most, that hasn't reported.
+-- checking is a check asked for and not yet claimed, or one claimed within the lease, longer than
+-- a check runs, that hasn't reported.
 SELECT id,name,aws_account,admin_arn,boundary,generation,peers,key_rotation_days,reported_at,check_error,report,created_at,
-    (checked_at IS NULL OR ((reported_at IS NULL OR reported_at < checked_at) AND checked_at > clock_timestamp() - interval '10 minutes'))::bool AS checking
+    (checked_at IS NULL OR ((reported_at IS NULL OR reported_at < checked_at) AND checked_at > clock_timestamp() - make_interval(secs => @lease_seconds::float8)))::bool AS checking
 FROM backup_storage_accounts WHERE workspace_id = @workspace_id ORDER BY name,id LIMIT 100;
 
 -- name: BackupStorageAccount :one
@@ -30,19 +30,39 @@ WHERE workspace_id = @workspace_id AND id = @id AND NOT (@peer::uuid = ANY(peers
 -- name: ClaimDueBackupStorageAccountCheck :one
 -- unscoped: the account check sweeps every workspace. Claiming moves the account's check a day
 -- on before it runs, so a check that fails can't hold the head of the scan; its result is recorded
--- in the account's own workspace.
+-- in the account's own workspace, and only while the claim stands. A check that fails in
+-- management gives its claim back. One that can't, because it died or the database was away,
+-- lapses once the lease, longer than the job may run, passes without a report. A pass leaves out
+-- the accounts it has tried.
 UPDATE backup_storage_accounts SET checked_at=clock_timestamp()
 WHERE id=(SELECT a.id FROM backup_storage_accounts a
-    WHERE a.checked_at IS NULL OR a.checked_at < clock_timestamp() - interval '1 day'
+    WHERE (a.checked_at IS NULL OR a.checked_at < clock_timestamp() - interval '1 day'
+        OR ((a.reported_at IS NULL OR a.reported_at < a.checked_at) AND a.checked_at < clock_timestamp() - make_interval(secs => @lease_seconds::float8)))
+      AND NOT a.id = ANY(@tried::uuid[])
     ORDER BY a.checked_at NULLS FIRST,a.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id;
+RETURNING workspace_id,id,checked_at;
 
 -- name: RequestBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id = @workspace_id AND id = @id;
 
+-- name: HoldBackupStorageAccountClaim :one
+-- Whether the claim a check was made under still stands, locking the account while its result is
+-- recorded. A request since, or a later claim, replaces it: the check that answers it reports.
+SELECT true FROM backup_storage_accounts
+WHERE workspace_id = @workspace_id AND id = @id AND checked_at = @claimed::timestamptz FOR UPDATE;
+
 -- name: RecordBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp()
-WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation;
+WHERE workspace_id = @workspace_id AND id = @id AND generation = @generation AND checked_at = @claimed::timestamptz;
+
+-- name: ReleaseBackupStorageAccountCheck :exec
+-- A check that failed in management, or was stopped, gives its claim back: the account is due
+-- again at once, behind those due for longer. A failure is recorded on the account, keeping what
+-- the last check found, and a stopped check records nothing.
+UPDATE backup_storage_accounts SET checked_at = clock_timestamp() - interval '1 day',
+    check_error = coalesce(sqlc.narg(check_error)::text, check_error),
+    reported_at = CASE WHEN sqlc.narg(check_error)::text IS NULL THEN reported_at ELSE clock_timestamp() END
+WHERE workspace_id = @workspace_id AND id = @id AND checked_at = @claimed::timestamptz;
 
 -- name: RevokingFoundBackupStorageKeys :many
 -- The found users management is revoking, for the accounts' views.

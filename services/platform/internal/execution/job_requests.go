@@ -36,13 +36,29 @@ type requestedJob interface {
 
 // requestJob asks for args' job to run now, in tx, inserting it with opts.
 func (s *Service) requestJob(ctx context.Context, tx pgx.Tx, args requestedJob, opts *river.InsertOpts) error {
+	return s.requestJobs(ctx, tx, jobRequest{args, opts})
+}
+
+// jobRequest is a job that work asks for, with the options it is inserted with.
+type jobRequest struct {
+	args requestedJob
+	opts *river.InsertOpts
+}
+
+// requestJobs asks for jobs to run now, in tx. A transaction asks for every job it needs in one
+// call, so that River inserts them in one batch, which uniqueOrder orders.
+func (s *Service) requestJobs(ctx context.Context, tx pgx.Tx, jobs ...jobRequest) error {
 	if s.Queue == nil {
 		return nil
 	}
-	if err := db.New(tx).InsertJobRequest(ctx, db.InsertJobRequestParams{Kind: args.Kind(), Subject: args.requestSubject()}); err != nil {
-		return err
+	q, batch := db.New(tx), make([]river.InsertManyParams, 0, len(jobs))
+	for _, j := range jobs {
+		if err := q.InsertJobRequest(ctx, db.InsertJobRequestParams{Kind: j.args.Kind(), Subject: j.args.requestSubject()}); err != nil {
+			return err
+		}
+		batch = append(batch, river.InsertManyParams{Args: j.args, InsertOpts: j.opts})
 	}
-	_, err := s.Queue.InsertTx(ctx, tx, args, opts)
+	_, err := s.Queue.InsertManyTx(ctx, tx, batch)
 	return err
 }
 
