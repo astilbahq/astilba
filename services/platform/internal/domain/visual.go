@@ -51,32 +51,57 @@ func (h HealthCheck) Valid() bool {
 // re-reads stored drafts and frozen plans, which recovery, restores, cleanup and backups
 // rely on. A path the applied specification holds stays allowed, because an application
 // outside a cross-host placement cannot differ from it.
+// It also refuses a database on a retired release, as RefuseRetiredPostgres says.
 func ValidateNewDraft(next, applied Specification) error {
 	if err := ValidateNewCompose(next); err != nil {
 		return err
 	}
-	held, running := map[uuid.UUID]string{}, map[uuid.UUID]string{}
+	held := map[uuid.UUID]string{}
 	for _, a := range applied.Applications {
 		if a.Health != nil {
 			held[a.ID] = a.Health.Path
-		}
-		if a.Postgres != nil && a.Source.Image != nil {
-			running[a.ID] = *a.Source.Image
 		}
 	}
 	for _, a := range next.Applications {
 		if a.Health != nil && strings.Contains(a.Health.Path, "{{") && held[a.ID] != a.Health.Path {
 			return Invalid("applications.health")
 		}
-		// A database may stay on a retired release until it moves, but none starts on one.
-		if a.Postgres != nil && a.Source.Image != nil && running[a.ID] != *a.Source.Image {
-			if r, ok := PostgresReleaseOf(*a.Source.Image); ok && r.Retired() {
-				current, _ := CurrentPostgres(r.Major())
-				return &Error{Code: "invalid_input", Message: "PostgreSQL " + r.Name() + " is retired, so " + a.Name + " cannot start on it. Choose PostgreSQL " + current.Name() + " for it.", Fields: []string{"applications.postgres.retired"}}
-			}
+	}
+	return RefuseRetiredPostgres(next, applied)
+}
+
+// RetiredPostgresField marks a refusal of a database on a retired release, which the owner clears
+// by choosing the current release.
+const RetiredPostgresField = "applications.postgres.retired"
+
+// RefuseRetiredPostgres refuses a database that next would start on a retired release. A database
+// may stay on the release the applied specification runs it on, and be redeployed on it, until it
+// moves; it may not move to another retired release. A pin bump retires releases a stored draft or
+// plan already names, so the check runs when a draft is saved and again when it is planned and
+// applied, against the release table then.
+func RefuseRetiredPostgres(next, applied Specification) error {
+	running := runningPostgres(applied)
+	for _, a := range next.Applications {
+		if a.Postgres == nil || a.Source.Image == nil || running[a.ID] == *a.Source.Image {
+			continue
+		}
+		if r, ok := PostgresReleaseOf(*a.Source.Image); ok && r.Retired() {
+			current, _ := CurrentPostgres(r.Major())
+			return &Error{Code: "invalid_input", Message: "PostgreSQL " + r.Name() + " is retired, so " + a.Name + " cannot start on it. Choose PostgreSQL " + current.Name() + " for it.", Fields: []string{RetiredPostgresField}}
 		}
 	}
 	return nil
+}
+
+// runningPostgres maps each managed database the applied specification runs to its image.
+func runningPostgres(applied Specification) map[uuid.UUID]string {
+	running := map[uuid.UUID]string{}
+	for _, a := range applied.Applications {
+		if a.Postgres != nil && a.Source.Image != nil {
+			running[a.ID] = *a.Source.Image
+		}
+	}
+	return running
 }
 
 type Postgres struct {

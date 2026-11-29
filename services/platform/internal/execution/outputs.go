@@ -37,9 +37,22 @@ func requireAgentSupport(ctx context.Context, q db.DBTX, ws, server uuid.UUID, s
 // postgresReleasesField marks a refusal an agent update clears.
 const postgresReleasesField = "server.capabilities.postgresReleases"
 
+// firstPostgresPins are the images agents from before the release list shipped with, the first
+// pins of 17.10 and 18.4. Such an agent knows these exact images and would refuse any other as an
+// invalid plan, a later build of the same version included.
+var firstPostgresPins = []string{
+	"postgres:17.10-alpine3.23@sha256:8189a1f6e40904781fc9e2612687877791d21679866db58b1de996b31fc312e4",
+	"postgres:18.4-alpine3.23@sha256:996d0920e4ff9df1fc19dacb904492f3c1ec0ec1cc338f0ad7123be7731c5f5e",
+}
+
+// knownToEveryAgent reports whether every agent that runs managed databases knows the release,
+// whether or not it lists its releases.
+func knownToEveryAgent(release domain.PostgresRelease) bool {
+	return slices.Contains(firstPostgresPins, release.Image)
+}
+
 // requirePostgresReleases refuses a managed database on a PostgreSQL release the server's agent
-// does not know. An agent from before the release list knows only the first two pins, 17.10 and
-// 18.4, and would refuse anything else as an invalid plan.
+// does not know. An agent from before the release list knows only firstPostgresPins.
 func requirePostgresReleases(ctx context.Context, q db.DBTX, ws, server uuid.UUID, spec domain.Specification) error {
 	var known []string
 	for _, a := range spec.Applications {
@@ -47,7 +60,7 @@ func requirePostgresReleases(ctx context.Context, q db.DBTX, ws, server uuid.UUI
 			continue
 		}
 		release, ok := domain.PostgresReleaseOf(*a.Source.Image)
-		if !ok || release.Version == 170010 || release.Version == 180004 {
+		if !ok || knownToEveryAgent(release) {
 			continue
 		}
 		if known == nil {
