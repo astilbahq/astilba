@@ -306,14 +306,15 @@ UPDATE backup_policies SET configuration = @configuration WHERE workspace_id = @
 -- name: ClaimDueKeyInstall :one
 -- unscoped: the key sweep installs re-minted keys for every workspace. It claims one active
 -- server key whose installs are due, moving its next look on first, so a pass that fails or runs
--- out of time on it keeps its place without trying it again at once. Whether any install is
--- waiting is read in the key's own workspace (KeyPendingInstalls), under that workspace's share
--- of the pass, so a workspace's installs, however many an import gave it, cost only its share.
--- A pass's workspaces each have a key claimed before any has a second.
+-- out of time on it keeps its place without trying it again at once. It reads whether a key lists
+-- installs from lists_installs, through its index, and never the installs: which are waiting is
+-- read in the key's own workspace (KeyPendingInstalls), under that workspace's share of the pass,
+-- so a workspace's installs, however many an import gave it, cost only its share. A pass's
+-- workspaces each have a key claimed before any has a second.
 UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
 WHERE id = (SELECT k.id FROM backup_storage_keys k
-    WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
-        AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
+    WHERE k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+        AND (k.install_next_at IS NULL OR k.install_next_at <= now())
         AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
     ORDER BY k.workspace_id = ANY(@served_workspaces::uuid[]),k.install_next_at NULLS FIRST,k.id
     LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -335,8 +336,8 @@ WHERE k.workspace_id = @workspace_id AND k.id = @id AND k.purpose = 'server' AND
     AND COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'
 ORDER BY p.id;
 
--- name: InstallOperationState :one
-SELECT state FROM execution_operations WHERE workspace_id = @workspace_id AND request_key = @request_key;
+-- name: InstallOperationStates :many
+SELECT request_key,state FROM execution_operations WHERE workspace_id = @workspace_id AND request_key = ANY(@request_keys::uuid[]);
 
 -- name: RestKeyInstalls :exec
 -- A key with no install waiting is looked at again in an hour rather than each pass. Its

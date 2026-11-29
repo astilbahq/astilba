@@ -254,6 +254,7 @@ type BackupStorageKey struct {
 	FoundTags        []byte      `json:"found_tags"`
 	EncryptedSecret  []byte      `json:"encrypted_secret"`
 	CreatedAt        time.Time   `json:"created_at"`
+	ListsInstalls    pgtype.Bool `json:"lists_installs"`
 }
 
 type BuildArtifact struct {

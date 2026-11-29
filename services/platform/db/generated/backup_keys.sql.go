@@ -257,7 +257,7 @@ func (q *Queries) BackupStorageAccount(ctx context.Context, arg BackupStorageAcc
 }
 
 const backupStorageKey = `-- name: BackupStorageKey :one
-SELECT id, workspace_id, account_id, destination_id, holder_server_id, purpose, recovery_request, recovery_policy_id, recovery_snapshot, recovery_id, scope, user_name, access_key_id, state, mint_deadline, handed_over, activated_at, revoked_at, next_attempt_at, attempts, last_error, installs, install_attempts, install_next_at, found_tags, encrypted_secret, created_at FROM backup_storage_keys WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, account_id, destination_id, holder_server_id, purpose, recovery_request, recovery_policy_id, recovery_snapshot, recovery_id, scope, user_name, access_key_id, state, mint_deadline, handed_over, activated_at, revoked_at, next_attempt_at, attempts, last_error, installs, install_attempts, install_next_at, found_tags, encrypted_secret, created_at, lists_installs FROM backup_storage_keys WHERE workspace_id = $1 AND id = $2
 `
 
 type BackupStorageKeyParams struct {
@@ -296,6 +296,7 @@ func (q *Queries) BackupStorageKey(ctx context.Context, arg BackupStorageKeyPara
 		&i.FoundTags,
 		&i.EncryptedSecret,
 		&i.CreatedAt,
+		&i.ListsInstalls,
 	)
 	return i, err
 }
@@ -398,8 +399,8 @@ func (q *Queries) ClaimDueBackupStorageKey(ctx context.Context, stalledWorkspace
 const claimDueKeyInstall = `-- name: ClaimDueKeyInstall :one
 UPDATE backup_storage_keys SET install_next_at = clock_timestamp() + interval '1 minute'
 WHERE id = (SELECT k.id FROM backup_storage_keys k
-    WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
-        AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
+    WHERE k.purpose = 'server' AND k.state = 'active' AND k.lists_installs
+        AND (k.install_next_at IS NULL OR k.install_next_at <= now())
         AND k.workspace_id <> ALL($1::uuid[])
     ORDER BY k.workspace_id = ANY($2::uuid[]),k.install_next_at NULLS FIRST,k.id
     LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -418,10 +419,11 @@ type ClaimDueKeyInstallRow struct {
 
 // unscoped: the key sweep installs re-minted keys for every workspace. It claims one active
 // server key whose installs are due, moving its next look on first, so a pass that fails or runs
-// out of time on it keeps its place without trying it again at once. Whether any install is
-// waiting is read in the key's own workspace (KeyPendingInstalls), under that workspace's share
-// of the pass, so a workspace's installs, however many an import gave it, cost only its share.
-// A pass's workspaces each have a key claimed before any has a second.
+// out of time on it keeps its place without trying it again at once. It reads whether a key lists
+// installs from lists_installs, through its index, and never the installs: which are waiting is
+// read in the key's own workspace (KeyPendingInstalls), under that workspace's share of the pass,
+// so a workspace's installs, however many an import gave it, cost only its share. A pass's
+// workspaces each have a key claimed before any has a second.
 func (q *Queries) ClaimDueKeyInstall(ctx context.Context, arg ClaimDueKeyInstallParams) (ClaimDueKeyInstallRow, error) {
 	row := q.db.QueryRow(ctx, claimDueKeyInstall, arg.StalledWorkspaces, arg.ServedWorkspaces)
 	var i ClaimDueKeyInstallRow
@@ -779,20 +781,38 @@ func (q *Queries) InsertFoundBackupStorageKey(ctx context.Context, arg InsertFou
 	return result.RowsAffected(), nil
 }
 
-const installOperationState = `-- name: InstallOperationState :one
-SELECT state FROM execution_operations WHERE workspace_id = $1 AND request_key = $2
+const installOperationStates = `-- name: InstallOperationStates :many
+SELECT request_key,state FROM execution_operations WHERE workspace_id = $1 AND request_key = ANY($2::uuid[])
 `
 
-type InstallOperationStateParams struct {
-	WorkspaceID uuid.UUID `json:"workspace_id"`
-	RequestKey  uuid.UUID `json:"request_key"`
+type InstallOperationStatesParams struct {
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	RequestKeys []uuid.UUID `json:"request_keys"`
 }
 
-func (q *Queries) InstallOperationState(ctx context.Context, arg InstallOperationStateParams) (string, error) {
-	row := q.db.QueryRow(ctx, installOperationState, arg.WorkspaceID, arg.RequestKey)
-	var state string
-	err := row.Scan(&state)
-	return state, err
+type InstallOperationStatesRow struct {
+	RequestKey uuid.UUID `json:"request_key"`
+	State      string    `json:"state"`
+}
+
+func (q *Queries) InstallOperationStates(ctx context.Context, arg InstallOperationStatesParams) ([]InstallOperationStatesRow, error) {
+	rows, err := q.db.Query(ctx, installOperationStates, arg.WorkspaceID, arg.RequestKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []InstallOperationStatesRow{}
+	for rows.Next() {
+		var i InstallOperationStatesRow
+		if err := rows.Scan(&i.RequestKey, &i.State); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const keyPendingInstalls = `-- name: KeyPendingInstalls :many
