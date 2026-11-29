@@ -55,15 +55,16 @@ func revokedEvidence(host deployment.RecoveryEvidence) deployment.RecoveryEviden
 // its revocation only does again what revoking it again would: it advances the generations of its
 // domain and of the preview policies still bound to it.
 func (s *Service) settleRecoveredRevocations(ctx context.Context, tx pgx.Tx, ws uuid.UUID, revoked map[uuid.UUID]bool) error {
+	var jobs revokedJobs
 	for server, settle := range revoked {
 		if !settle {
 			continue
 		}
-		if err := s.settleRevokedWork(ctx, tx, ws, server); err != nil {
+		if err := s.settleRevokedWork(ctx, tx, ws, server, &jobs); err != nil {
 			return err
 		}
 	}
-	return nil
+	return s.requestJobs(ctx, tx, jobs.requests()...)
 }
 
 // recoveredUnits are the units a recovered root still coordinates.

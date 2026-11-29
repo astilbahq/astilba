@@ -83,7 +83,7 @@ func (a *AWS) serve(w http.ResponseWriter, r *http.Request) {
 			a.queryError(w, code)
 			return
 		}
-		a.count(action)
+		a.count(action, who)
 		a.hook(action)
 		if failed := a.injected(action); failed != "" {
 			a.queryError(w, failed)
@@ -99,10 +99,13 @@ func (a *AWS) serve(w http.ResponseWriter, r *http.Request) {
 	a.s3(w, r, who, body)
 }
 
-func (a *AWS) count(action string) {
+func (a *AWS) count(action string, who caller) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls[action]++
+	if who.key != nil {
+		a.callers[action] = append(a.callers[action], who.key.user)
+	}
 }
 
 func (a *AWS) injected(action string) string {

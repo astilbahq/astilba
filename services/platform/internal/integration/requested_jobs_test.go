@@ -40,8 +40,9 @@ func holdRows(t *testing.T, f *fixture, query string, args ...any) *jobHold {
 	return h
 }
 
-// An account check that failed in management waits to retry. A check the owner asks for meanwhile
-// runs now, rather than being taken for the one waiting.
+// An account check the previous release queued, which may make more than one attempt, waits to
+// retry. A check the owner asks for meanwhile runs now, rather than being taken for the one
+// waiting.
 func TestACheckAskedForWhileOneWaitsToRetryRunsNow(t *testing.T) {
 	k := newKeysFixture(t)
 	ctx := context.Background()

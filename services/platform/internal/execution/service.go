@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/applicationdns"
@@ -57,6 +58,11 @@ type Service struct {
 	// AWS mints and revokes managed backup storage keys. Tests point it at a fake.
 	AWS   *awskeys.Client
 	nonce nonceSecret
+	// checkCooldown is how often one storage account may be checked (accountCheckCooldown).
+	checkCooldown atomic.Int64
+	// checkClaimsLapsed is whether the account check has given, since Start, the previous release's
+	// claims their lease (LapseUnmarkedBackupStorageAccountClaims).
+	checkClaimsLapsed atomic.Bool
 }
 
 // River stops a job at 10 seconds. A pass ends itself first so that running out of time
@@ -79,6 +85,7 @@ func sweepFailure(err error) error {
 
 func New(st *store.Store) (*Service, error) {
 	s := &Service{Store: st, AWS: awskeys.New(), Policy: pipeline.Policy{Origins: strings.FieldsFunc(os.Getenv("ASTILBA_INTEGRATION_ORIGINS"), func(r rune) bool { return r == ',' })}}
+	s.checkCooldown.Store(int64(accountCheckCooldown))
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &domainWorker{service: s})
 	river.AddWorker(workers, &networkSweepWorker{service: s})
@@ -103,11 +110,13 @@ func New(st *store.Store) (*Service, error) {
 	river.AddWorker(workers, s.ResetMail)
 	s.SecurityNotice = &auth.SecurityNoticeWorker{}
 	river.AddWorker(workers, s.SecurityNotice)
-	q, err := river.NewClient(riverpgxv5.New(st.Pool), &river.Config{PeriodicJobs: []*river.PeriodicJob{river.NewPeriodicJob(river.PeriodicInterval(5*time.Second), func() (river.JobArgs, *river.InsertOpts) { return networkSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(30*time.Second), func() (river.JobArgs, *river.InsertOpts) { return coordinatedScheduleArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Minute), func() (river.JobArgs, *river.InsertOpts) { return keySweepArgs{}, &keySweepNow }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(10*time.Minute), func() (river.JobArgs, *river.InsertOpts) { return accountCheckArgs{}, &keySweepNow }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(30*time.Second), func() (river.JobArgs, *river.InsertOpts) { return previewSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(30*time.Second), func() (river.JobArgs, *river.InsertOpts) { return troubleshootingSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Minute), func() (river.JobArgs, *river.InsertOpts) { return secretAccessSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Hour), func() (river.JobArgs, *river.InsertOpts) { return secretAccessExpiryArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(6*time.Hour), func() (river.JobArgs, *river.InsertOpts) { return secretLengthsArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(10*time.Minute), func() (river.JobArgs, *river.InsertOpts) { return custodyKeysArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true})}, Workers: workers, Middleware: []rivertype.Middleware{&uniqueOrder{}}, Queues: map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 4}, gitQueue: {MaxWorkers: gitQueueWorkers}, auth.ResetMailQueue: {MaxWorkers: 4}, auth.SecurityMailQueue: {MaxWorkers: 2}}, JobTimeout: 10 * time.Second})
+	q, err := river.NewClient(riverpgxv5.New(st.Pool), &river.Config{PeriodicJobs: []*river.PeriodicJob{river.NewPeriodicJob(river.PeriodicInterval(5*time.Second), func() (river.JobArgs, *river.InsertOpts) { return networkSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(30*time.Second), func() (river.JobArgs, *river.InsertOpts) { return coordinatedScheduleArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Minute), func() (river.JobArgs, *river.InsertOpts) { return keySweepArgs{}, &keySweepNow }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Minute), func() (river.JobArgs, *river.InsertOpts) { return accountCheckArgs{}, &accountCheckNow }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(30*time.Second), func() (river.JobArgs, *river.InsertOpts) { return previewSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(30*time.Second), func() (river.JobArgs, *river.InsertOpts) { return troubleshootingSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Minute), func() (river.JobArgs, *river.InsertOpts) { return secretAccessSweepArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(time.Hour), func() (river.JobArgs, *river.InsertOpts) { return secretAccessExpiryArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(6*time.Hour), func() (river.JobArgs, *river.InsertOpts) { return secretLengthsArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}), river.NewPeriodicJob(river.PeriodicInterval(10*time.Minute), func() (river.JobArgs, *river.InsertOpts) { return custodyKeysArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true})}, Workers: workers, Middleware: []rivertype.Middleware{&uniqueOrder{}}, Queues: map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 4}, gitQueue: {MaxWorkers: gitQueueWorkers}, auth.ResetMailQueue: {MaxWorkers: 4}, auth.SecurityMailQueue: {MaxWorkers: 2}}, JobTimeout: 10 * time.Second})
 	s.Queue = q
 	return s, err
 }
 func (s *Service) Start(ctx context.Context) error {
+	// Only one process runs, so a claim it finds unmarked is one whose check died with the last.
+	s.checkClaimsLapsed.Store(false)
 	if err := s.Queue.Start(ctx); err != nil {
 		return err
 	}
@@ -344,7 +353,11 @@ func (s *Service) control(ctx context.Context, p store.Principal, ws, id uuid.UU
 				return e
 			}
 		}
-		return s.settleRevokedWork(ctx, tx, ws, id)
+		var jobs revokedJobs
+		if e = s.settleRevokedWork(ctx, tx, ws, id, &jobs); e != nil {
+			return e
+		}
+		return s.requestJobs(ctx, tx, jobs.requests()...)
 	})
 }
 

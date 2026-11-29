@@ -42,24 +42,25 @@ func dnsName(base string, server uuid.UUID) string { return "*." + domain.Server
 
 // withdrawRevokedDomain runs in the revocation's transaction. It ends the address approval and
 // marks every name the server may hold for removal, so neither a renewal nor a transfer that
-// lifts the revocation keeps the records. The job it queues starts removal straight away.
-func (s *Service) withdrawRevokedDomain(ctx context.Context, tx pgx.Tx, ws, server uuid.UUID) error {
+// lifts the revocation keeps the records. It returns the job that starts removal straight away,
+// if one is needed, for the revocation to ask for with its others.
+func (s *Service) withdrawRevokedDomain(ctx context.Context, tx pgx.Tx, ws, server uuid.UUID) (*domainArgs, error) {
 	if e := store.LockServerDNS(ctx, tx, server); e != nil {
-		return e
+		return nil, e
 	}
 	q := db.New(tx)
 	generation, e := q.WithdrawRevokedServerDomain(ctx, db.WithdrawRevokedServerDomainParams{Note: revokedDomainNote, WorkspaceID: ws, ServerID: server})
 	if errors.Is(e, pgx.ErrNoRows) {
 		generation = 0
 	} else if e != nil {
-		return e
+		return nil, e
 	}
 	// Marked even while automation is off, so the removal still happens once it's back.
 	marked, e := q.RevokeDNSPublications(ctx, server)
 	if e != nil || marked == 0 || s.DNS == nil {
-		return e
+		return nil, e
 	}
-	return s.enqueueDomain(ctx, tx, domainArgs{Server: server, Generation: generation})
+	return &domainArgs{Server: server, Generation: generation}, nil
 }
 
 // River ends a DNS job's context after dnsWork, which it starts before the job takes its lease.

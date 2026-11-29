@@ -29,10 +29,30 @@ const (
 	revokedBeforeChangesNote = "A server was revoked, so this stopped before any host changed."
 )
 
+// revokedJobs are the unique jobs revocations need, which the transaction asks for together once
+// every server's work is settled (see requestJobs).
+type revokedJobs struct {
+	domains []domainArgs
+	sweep   bool
+}
+
+func (j revokedJobs) requests() []jobRequest {
+	out := make([]jobRequest, 0, len(j.domains)+1)
+	for _, d := range j.domains {
+		out = append(out, jobRequest{d, &domainNow})
+	}
+	if j.sweep {
+		out = append(out, jobRequest{keySweepArgs{}, &keySweepNow})
+	}
+	return out
+}
+
 // settleRevokedWork runs in the revocation's transaction. Nothing a revoked server could say would
 // be accepted, so waiting for it can't produce an answer, and the healthy hosts waiting with it stay
-// held until it stops. Only the owner's revocation decides this: nothing is read from the host.
-func (s *Service) settleRevokedWork(ctx context.Context, tx pgx.Tx, ws, server uuid.UUID) error {
+// held until it stops. Only the owner's revocation decides this: nothing is read from the host. The
+// unique jobs it needs are added to jobs, for the transaction to ask for once it has settled every
+// server it revokes.
+func (s *Service) settleRevokedWork(ctx context.Context, tx pgx.Tx, ws, server uuid.UUID, jobs *revokedJobs) error {
 	q := db.New(tx)
 	if err := q.SettleRevokedServerOperations(ctx, db.SettleRevokedServerOperationsParams{ReportSequence: settledReportSequence, WorkspaceID: ws, ServerID: server}); err != nil {
 		return err
@@ -46,8 +66,12 @@ func (s *Service) settleRevokedWork(ctx context.Context, tx pgx.Tx, ws, server u
 	if err := s.releaseRevokedPreviews(ctx, tx, ws, server); err != nil {
 		return err
 	}
-	if err := s.withdrawRevokedDomain(ctx, tx, ws, server); err != nil {
+	removal, err := s.withdrawRevokedDomain(ctx, tx, ws, server)
+	if err != nil {
 		return err
+	}
+	if removal != nil {
+		jobs.domains = append(jobs.domains, *removal)
 	}
 	// A revoked server's minted backup keys are revoked at AWS, except those handed over at this
 	// revocation, and none is made for it until it is renewed. The sweep starts at once.
@@ -58,11 +82,7 @@ func (s *Service) settleRevokedWork(ctx context.Context, tx pgx.Tx, ws, server u
 	if err = q.ClearServerBackupRemints(ctx, db.ClearServerBackupRemintsParams{WorkspaceID: ws, ServerID: &server}); err != nil {
 		return err
 	}
-	if len(latched) > 0 {
-		if err = s.queueKeySweep(ctx, tx); err != nil {
-			return err
-		}
-	}
+	jobs.sweep = jobs.sweep || len(latched) > 0
 	parked, err := q.ParkedMaintenanceOnPrimary(ctx, db.ParkedMaintenanceOnPrimaryParams{WorkspaceID: ws, ServerID: server})
 	if err != nil {
 		return err
