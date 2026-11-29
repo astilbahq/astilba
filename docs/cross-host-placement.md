@@ -183,7 +183,9 @@ from erased versions created in the week before it was captured, which it lists 
 - **Retired environments.** A base carries every standard environment, retired or not, and
   each preview environment whose runtime is applied or changed inside its window. A backup that
   shows a runtime applied for a preview environment retired before the window opened is refused
-  with the dates.
+  with the dates. A backup that shows such a preview's request open, without a runtime applied,
+  gets the request ended: recovery frees its preview slot, deletes its secret copies and destroys
+  its environment's key, as the preview's cleanup did.
 
 Recovery merges only the newest checkpoint, N: the one no other supplied checkpoint lists as
 superseded, captured last. N carries every unfinished root with everything it names, so an older

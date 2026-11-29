@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,27 +57,77 @@ func nativeUpgradeLocaleRefusals(t *testing.T, e *Engine, helper pgClient, sourc
 		}
 		recreate(database.name, "")
 	}
-	// A superuser's ALTER SYSTEM is refused before the server reloads it, since the isolated
-	// source, a fresh start, would read it only once the writers have stopped (PLAT-615). So is a
-	// text search configuration outside pg_catalog, which the preflight's sessions can't find and
-	// pg_file_settings so reads as not applicable, but a fresh start takes.
+	// A superuser's ALTER SYSTEM is refused before the server reloads it, whatever the setting, since
+	// the isolated source, a fresh start, would read it only once the writers have stopped, and the
+	// new cluster wouldn't keep it (PLAT-615, PLAT-635). So is a text search configuration outside
+	// pg_catalog, which the preflight's sessions can't find and pg_file_settings so reads as not
+	// applicable, but a fresh start takes. So is a setting postgresql.conf adds, before a reload
+	// and after, and one the server takes from it with a value the new cluster's initdb doesn't
+	// write. Settings ALTER SYSTEM reset and postgresql.conf as initdb wrote it are accepted again.
+	altered := refusal + "settings ALTER SYSTEM or an included file sets "
 	public := pgClient{container: source, env: []string{"PGOPTIONS=-c search_path=public,pg_catalog"}}
-	for _, statement := range []struct {
-		sql, want string
-		as        pgClient
-	}{
-		{"ALTER SYSTEM SET lc_monetary = 'C'", refusal + "the server's settings (lc_monetary)", pgClient{container: source}},
-		{"ALTER SYSTEM RESET lc_monetary", "", pgClient{container: source}},
-		{"CREATE TEXT SEARCH CONFIGURATION public.searched (COPY = pg_catalog.english)", "", public},
-		{"ALTER SYSTEM SET default_text_search_config = 'searched'", refusal + "the server's settings (default_text_search_config)", public},
-		{"ALTER SYSTEM RESET default_text_search_config", "", public},
-		{"DROP TEXT SEARCH CONFIGURATION public.searched", "", public},
-	} {
-		if _, err = e.pgQuery(ctx, statement.as, a, statement.sql); err != nil {
-			t.Fatalf("%s: %v", statement.sql, err)
+	raw, err := e.pgQuery(ctx, pgClient{container: source}, a, "SHOW config_file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := strings.TrimSpace(string(raw))
+	edit := func(script string, args ...string) {
+		t.Helper()
+		if err := e.containerExec(ctx, pgClient{container: source}, io.Discard, append([]string{"sh", "-c", script, "sh", conf}, args...)...); err != nil {
+			t.Fatalf("%s: %v", script, err)
 		}
-		if err = e.upgradeDatabaseChecks(ctx, helper, a, target); statement.want == "" && err != nil || statement.want != "" && (err == nil || err.Error() != statement.want) {
-			t.Fatalf("after %s, without a reload: %v", statement.sql, err)
+	}
+	// Both keep the file's inode, so its owner and mode stay as initdb made them.
+	appendLine, dropLine := `printf '%s\n' "$2" >> "$1"`, `kept=$(sed '$d' "$1") && printf '%s\n' "$kept" > "$1"`
+	for _, step := range []struct {
+		sql, file, line, want string
+		as                    pgClient
+		reload                bool
+	}{
+		{sql: "ALTER SYSTEM SET lc_monetary = 'C'", want: altered + "(lc_monetary)"},
+		{sql: "ALTER SYSTEM RESET lc_monetary"},
+		{sql: "CREATE TEXT SEARCH CONFIGURATION public.searched (COPY = pg_catalog.english)", as: public},
+		{sql: "ALTER SYSTEM SET default_text_search_config = 'searched'", want: altered + "(default_text_search_config)", as: public},
+		{sql: "ALTER SYSTEM RESET default_text_search_config", as: public},
+		{sql: "DROP TEXT SEARCH CONFIGURATION public.searched", as: public},
+		{sql: "ALTER SYSTEM SET search_path = 'app, public'", want: altered + "(search_path)"},
+		{sql: "ALTER SYSTEM RESET search_path"},
+		{sql: "ALTER SYSTEM SET statement_timeout = '1h'", want: altered + "(statement_timeout)", reload: true},
+		// Reset but not yet reloaded, the server still holds it from postgresql.auto.conf.
+		{sql: "ALTER SYSTEM RESET ALL", want: altered + "(statement_timeout)"},
+		{reload: true},
+		{file: appendLine, line: "statement_timeout = '1h'", want: refusal + "the server's settings (statement_timeout)"},
+		{want: refusal + "the server's settings (statement_timeout)", reload: true},
+		{file: dropLine, reload: true},
+		{file: appendLine, line: "log_timezone = 'Europe/London'", want: refusal + "the server's settings (log_timezone)", reload: true},
+		{file: dropLine, reload: true},
+	} {
+		as := step.as
+		if as.container == "" {
+			as = pgClient{container: source}
+		}
+		if step.sql != "" {
+			if _, err = e.pgQuery(ctx, as, a, step.sql); err != nil {
+				t.Fatalf("%s: %v", step.sql, err)
+			}
+		}
+		if step.file != "" {
+			edit(step.file, step.line)
+		}
+		if step.reload {
+			if _, err = e.pgQuery(ctx, as, a, "SELECT pg_reload_conf()"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The server takes a reload a moment after it's asked to.
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			err = e.upgradeDatabaseChecks(ctx, helper, a, target)
+			if step.want == "" && err == nil || step.want != "" && err != nil && err.Error() == step.want || !step.reload || time.Now().After(deadline) {
+				break
+			}
+		}
+		if step.want == "" && err != nil || step.want != "" && (err == nil || err.Error() != step.want) {
+			t.Fatalf("after %q%s, reloaded %t: %v", step.sql, step.line, step.reload, err)
 		}
 	}
 	// Clusters of their own, before the owner model, for what the source must keep: the
@@ -127,11 +179,35 @@ func nativeUpgradeLocaleRefusals(t *testing.T, e *Engine, helper pgClient, sourc
 		if err := preflight(lang); err == nil || err.Error() != refusal+"the application database"+mismatch+"; the postgres maintenance database"+mismatch+"; the server's settings (lc_messages, lc_monetary, lc_numeric, lc_time); template0"+mismatch+"; template1"+mismatch {
 			t.Fatalf("a cluster made with LANG=C.UTF-8 wasn't refused at preflight by name: %v", err)
 		}
-		if err := preflight(monetary); err == nil || err.Error() != refusal+"the server's settings (lc_monetary, TimeZone)" {
+		if err := preflight(monetary); err == nil || err.Error() != refusal+"the server's settings (TimeZone, lc_monetary, log_timezone)" {
 			t.Fatalf("a cluster made with LC_MONETARY=C and TZ=Europe/London wasn't refused at preflight by name: %v", err)
 		}
-		if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err != nil {
+		if err := preflight(cluster); err != nil {
 			t.Fatal("a cluster as initdb made it was refused:", err)
+		}
+		// A superuser's ALTER SYSTEM, which the new cluster wouldn't keep, is refused at preflight
+		// whatever the setting, here the search_path the application's SQL resolves names by
+		// (PLAT-635).
+		for _, statement := range []string{"ALTER SYSTEM SET search_path = 'app, public'", "SELECT pg_reload_conf()"} {
+			if _, err = e.pgQuery(ctx, cluster, legacy, statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		if err := preflight(cluster); err == nil || err.Error() != refusal+"settings ALTER SYSTEM or an included file sets (search_path)" {
+			t.Fatalf("a cluster whose search_path ALTER SYSTEM set wasn't refused at preflight by name: %v", err)
+		}
+		for _, statement := range []string{"ALTER SYSTEM RESET search_path", "SELECT pg_reload_conf()"} {
+			if _, err = e.pgQuery(ctx, cluster, legacy, statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			if err = e.upgradeDatabaseChecks(ctx, cluster, legacy, target); err == nil || time.Now().After(deadline) {
+				break
+			}
+		}
+		if err != nil {
+			t.Fatal("a cluster whose ALTER SYSTEM was reset and reloaded was refused:", err)
 		}
 		for _, statement := range []string{"DROP DATABASE app WITH (FORCE)", "CREATE DATABASE app TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'"} {
 			if _, err = e.pgQuery(ctx, cluster, maintenance, statement); err != nil {

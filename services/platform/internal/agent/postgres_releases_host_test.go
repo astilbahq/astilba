@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -85,15 +86,17 @@ func nativePostgresInitdbRecords(t *testing.T, e *Engine, base deployment.Plan) 
 			}
 			database := strings.Join([]string{i.Encoding, i.LocaleProvider, i.Collate, i.Ctype, locale, "true"}, "|")
 			want := "postgres|" + database + "\ntemplate0|" + database + "\ntemplate1|" + database
-			var named []string
-			for _, setting := range i.Settings() {
+			// Every setting the server takes from postgresql.conf, which holds them all, is the
+			// record's, and nothing else.
+			file := i.File()
+			slices.SortFunc(file, func(a, b [2]string) int { return strings.Compare(a[0], b[0]) })
+			for _, setting := range file {
 				want += "\n" + setting[0] + "=" + setting[1]
-				named = append(named, quoteLiteral(setting[0]))
 			}
-			names := strings.Join(named, ", ")
+			want += "\n0"
 			errs[n] = e.runIsolated(ctx, isolatedCluster{name: "astilba-initdb-" + volume.String(), labels: visualLabels(base, volume), release: r, volume: volume, env: env}, func(id string) error {
 				// inline-sql: reads a managed database's catalog, not the platform database.
-				raw, err := e.dataOutput(ctx, pgClient{container: id}, "psql", "-XAqt", "-v", "ON_ERROR_STOP=1", "-U", domain.PostgresSuperuser, "-d", "postgres", "-c", "SELECT datname || '|' || pg_encoding_to_char(encoding) || '|' || datlocprovider::text || '|' || datcollate || '|' || datctype || '|' || coalesce(datlocale, '<null>') || '|' || (daticurules IS NULL) FROM pg_database ORDER BY datname COLLATE \"C\"", "-c", "SELECT name || '=' || setting FROM pg_settings WHERE name IN ("+names+") ORDER BY array_position(ARRAY["+names+"], name)")
+				raw, err := e.dataOutput(ctx, pgClient{container: id}, "psql", "-XAqt", "-v", "ON_ERROR_STOP=1", "-U", domain.PostgresSuperuser, "-d", "postgres", "-c", "SELECT datname || '|' || pg_encoding_to_char(encoding) || '|' || datlocprovider::text || '|' || datcollate || '|' || datctype || '|' || coalesce(datlocale, '<null>') || '|' || (daticurules IS NULL) FROM pg_database ORDER BY datname COLLATE \"C\"", "-c", "SELECT name || '=' || setting FROM pg_settings WHERE source = 'configuration file' AND sourcefile = current_setting('config_file') ORDER BY name COLLATE \"C\"", "-c", "SELECT count(*) FROM pg_file_settings WHERE sourcefile IS DISTINCT FROM current_setting('config_file')")
 				if err != nil {
 					return err
 				}
