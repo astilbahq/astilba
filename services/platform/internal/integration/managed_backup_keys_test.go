@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -76,10 +77,19 @@ func (k *keysFixture) managed(name string, server uuid.UUID) map[string]any {
 	return map[string]any{"name": name, "kind": "s3", "serverId": server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": k.account.Id}
 }
 
-// run queues job and waits for it to complete.
+// run queues job and waits for it, and any other job of its kind, to complete. Work the owner asks
+// for queues its own run of the job, which may hold what the test's run would otherwise do, such
+// as a key's claim, until after the test's has ended.
 func (k *keysFixture) run(t *testing.T, job interface{ Kind() string }) {
 	t.Helper()
 	runJob(t, k.f, job)
+	waitFor(t, job.Kind()+" jobs didn't finish", 30*time.Second, func() bool {
+		var n int
+		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM river_job WHERE kind=$1 AND state IN ('available','running')`, job.Kind()).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 0
+	})
 }
 
 // runJob queues job at f's management and waits for it to complete.
@@ -369,6 +379,9 @@ func TestTheAccountCheckReportsUsersManagementDidntMake(t *testing.T) {
 	k := newKeysFixture(t)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	// A check still to come from the account's addition would delete the extra key before the
+	// one asked for below, which would then report none deleted.
+	k.idle(t)
 	path := awskeys.Path(k.ws.String())
 	stranger := "astilba-" + uuid.NewString()
 	k.aws.CreateUser(stranger, path, k.boundary, map[string]string{"astilba:installation": uuid.NewString()}, "")
@@ -401,10 +414,6 @@ func TestTheAccountCheckReportsUsersManagementDidntMake(t *testing.T) {
 		}
 	}
 	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/found-users/someone-else/revoke", nil, 404, nil)
-	k.run(t, keySweep{})
-	for _, u := range k.aws.Users(path) {
-		if u == stranger {
-			t.Fatal("the owner's revocation left the found user")
-		}
-	}
+	// The revocation asked for the sweep that deletes the user.
+	waitFor(t, "the owner's revocation left the found user", 30*time.Second, func() bool { return !slices.Contains(k.aws.Users(path), stranger) })
 }

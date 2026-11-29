@@ -119,6 +119,19 @@ func arrive(t *testing.T, arrived <-chan struct{}, what string) {
 	}
 }
 
+// idle waits until no key sweep, account check or re-mint is queued or running. A job asked for
+// again as it ends is inserted as it completes, so none can be between the two.
+func (k *keysFixture) idle(t *testing.T) {
+	t.Helper()
+	waitFor(t, "the key jobs didn't finish", 30*time.Second, func() bool {
+		var n int
+		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM river_job WHERE kind LIKE 'platform\_backup\_%' AND state IN ('available','running')`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 0
+	})
+}
+
 // storageAccount is the one storage account of the workspace at base, once its check, if one is
 // under way, has reported.
 func storageAccount(t *testing.T, b *browser, base string) api.BackupStorageAccount {
@@ -252,7 +265,6 @@ func TestARetryAskedForWhileAReMintRunsMintsOnceItEnds(t *testing.T) {
 	}
 	create()
 	k.rotated(t, d.Id, old.Id)
-	if view := k.destinations()[d.Id]; view.RemintError != nil {
-		t.Fatalf("after the retry, the destination shows %q", *view.RemintError)
-	}
+	// The re-mint records its success once the key it made is active.
+	waitFor(t, "after the retry, the destination still shows its failure", 30*time.Second, func() bool { return k.destinations()[d.Id].RemintError == nil })
 }

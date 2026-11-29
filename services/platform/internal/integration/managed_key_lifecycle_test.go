@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -227,6 +228,27 @@ func TestABusyEnvironmentDoesntHoldUpRevocation(t *testing.T) {
 	}
 }
 
+// attempt has the sweep try to revoke key id once more. A pass that runs out of its time for the
+// key, or finds it claimed, records nothing and leaves it to a later pass, so passes run until one
+// has recorded a failed attempt or revoked the key, which may take the key's row with its
+// destination.
+func (k *keysFixture) attempt(t *testing.T, id uuid.UUID) {
+	t.Helper()
+	attempts := func() (n int, pending bool) {
+		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT COALESCE(max(attempts),0),COALESCE(bool_or(state='revoking'),false) FROM backup_storage_keys WHERE id=$1`, id).Scan(&n, &pending); err != nil {
+			t.Fatal(err)
+		}
+		return n, pending
+	}
+	before, _ := attempts()
+	waitFor(t, "no sweep attempted the key", 30*time.Second, func() bool {
+		k.exec(t, `UPDATE backup_storage_keys SET next_attempt_at=now() WHERE id=$1`, id)
+		k.run(t, keySweep{})
+		n, pending := attempts()
+		return n > before || !pending
+	})
+}
+
 // keyState is a key's state and last error as its row has them.
 func (k *keysFixture) keyState(t *testing.T, id uuid.UUID) (string, string) {
 	t.Helper()
@@ -258,11 +280,11 @@ func TestAKeyWhoseUserIsGoneIsRevokedWhateverIAMAnswers(t *testing.T) {
 			s, _ := k.keyState(t, d.Keys[0].Id)
 			return s != "active"
 		})
-		k.exec(t, `UPDATE backup_storage_keys SET next_attempt_at=now() WHERE id=$1`, d.Keys[0].Id)
-		k.run(t, keySweep{})
-		if s, e := k.keyState(t, d.Keys[0].Id); s != "revoked" {
-			t.Fatalf("reporting missing users %v, the key whose user is gone is %s (%s)", report, s, e)
-		}
+		// The check that latched the key asked for the sweep that revokes it.
+		waitFor(t, fmt.Sprintf("reporting missing users %v, the key whose user is gone wasn't revoked", report), 30*time.Second, func() bool {
+			s, _ := k.keyState(t, d.Keys[0].Id)
+			return s == "revoked"
+		})
 	}
 }
 
@@ -328,12 +350,12 @@ func TestUnlistedUsersWithoutAKeyAreRevokedOnceTheyWouldBeListed(t *testing.T) {
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	k.aws.DeleteUser(d.Keys[0].UserName)
 	k.exec(t, `UPDATE backup_storage_keys SET state='revoking',activated_at=NULL,access_key_id=NULL,encrypted_secret=NULL,mint_deadline=now() - interval '10 minutes',next_attempt_at=now() WHERE id=$1`, d.Keys[0].Id)
-	k.run(t, keySweep{})
+	k.attempt(t, d.Keys[0].Id)
 	if s, e := k.keyState(t, d.Keys[0].Id); s != "revoking" || e != "not_listed" {
 		t.Fatalf("an unfinished mint's missing user, just after its mint, is %s (%s)", s, e)
 	}
-	k.exec(t, `UPDATE backup_storage_keys SET created_at=now() - interval '20 minutes',next_attempt_at=now() WHERE id=$1`, d.Keys[0].Id)
-	k.run(t, keySweep{})
+	k.exec(t, `UPDATE backup_storage_keys SET created_at=now() - interval '20 minutes' WHERE id=$1`, d.Keys[0].Id)
+	k.attempt(t, d.Keys[0].Id)
 	// Revoked, the key goes with its destination, which never had an active key.
 	if _, ok := k.destinations()[d.Id]; ok {
 		t.Fatalf("an unfinished mint's missing user, well after its mint, is %v", k.destinations()[d.Id].Keys)
