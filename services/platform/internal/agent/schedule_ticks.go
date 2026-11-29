@@ -201,8 +201,13 @@ func dueAt(s scheduleState, now time.Time) bool {
 }
 
 // runDue starts schedule id's run if it is still due, unless a run left uncertain since holds the
-// host's schedules.
+// host's schedules. An agent asked to stop, perhaps while this turn waited for the lock, starts
+// nothing: the run would fail before its first effect and lose its slot, which the agent's next
+// start takes up under the catch-up rules.
 func (e *Engine) runDue(ctx context.Context, id uuid.UUID, clock func() time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	states, err := e.Journal.scheduleStates()
 	if err != nil {
 		return err

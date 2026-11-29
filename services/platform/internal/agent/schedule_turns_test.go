@@ -212,3 +212,24 @@ func TestStalledTickReleasesTheHostLockWithinItsBound(t *testing.T) {
 		t.Fatal("the schedule after the stalled ones did not tick")
 	}
 }
+
+// PLAT-631. An agent asked to stop, perhaps while a tick waited for the host lock, starts no due
+// run: one started then would fail before its first effect and lose its slot for good.
+func TestDueRunWaitsForTheNextStartOnceTheAgentIsAskedToStop(t *testing.T) {
+	j, p := testVisualJournal(t)
+	e := writerFixture(t, j, p, nil)
+	now := time.Now().UTC()
+	due := missedJob(p, now)
+	if err := j.saveSchedule(due); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	if err := e.runDue(ctx, due.Installation.Policy.ID, func() time.Time { return now }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a due run after the stop returned %v", err)
+	}
+	after, err := j.schedule(due.Installation.Policy.ID)
+	if err != nil || len(after.Runs) != 0 || !after.Installation.Next.Equal(due.Installation.Next) {
+		t.Fatalf("the stopped agent recorded %+v and moved the schedule to %v (%v)", after.Runs, after.Installation.Next, err)
+	}
+}
