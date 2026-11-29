@@ -184,8 +184,10 @@ from erased versions created in the week before it was captured, which it lists 
   each preview environment whose runtime is applied or changed inside its window. A backup that
   shows a runtime applied for a preview environment retired before the window opened is refused
   with the dates. A backup that shows such a preview's request open, without a runtime applied,
-  gets the request ended: recovery frees its preview slot, deletes its secret copies and destroys
-  its environment's key, as the preview's cleanup did.
+  gets the request ended: recovery frees its preview slot, releases its hostnames, ports and
+  volumes, deletes its secret copies and destroys its environment's key, as the preview's cleanup
+  did. On a revoked host its hostnames, ports and volumes stay listed, as revoking the host left
+  them, since the host may still have them.
 
 Recovery merges only the newest checkpoint, N: the one no other supplied checkpoint lists as
 superseded, captured last. N carries every unfinished root with everything it names, so an older

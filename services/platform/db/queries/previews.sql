@@ -85,6 +85,26 @@ DELETE FROM secrets s USING environments e
 WHERE s.workspace_id = @workspace_id AND e.workspace_id=s.workspace_id AND e.id=s.environment_id AND e.purpose='preview'
     AND NOT EXISTS(SELECT 1 FROM preview_requests r WHERE r.workspace_id=e.workspace_id AND r.environment_id=e.id AND r.state<>'deleted');
 
+-- name: ReleaseEndedPreviewRouteClaims :exec
+-- A preview's cleanup releases its hostnames and ports as it ends the request, once its host confirms
+-- the removal. Revoking its host ends the request without that, and keeps them: the host may still
+-- serve them, and nothing is planned there again. Only those two end a request that was given an
+-- environment, and a revoked host comes back only clean, so a host that isn't revoked no longer
+-- serves a preview no open request names. Recovery can end a request whose restored copy was open,
+-- and merging never deletes, so it releases them this way on every host that isn't revoked.
+DELETE FROM route_claims c USING environments e, servers s
+WHERE c.workspace_id = @workspace_id AND e.workspace_id=c.workspace_id AND e.id=c.environment_id AND e.purpose='preview'
+    AND s.id=c.server_id AND NOT s.revoked
+    AND NOT EXISTS(SELECT 1 FROM preview_requests r WHERE r.workspace_id=e.workspace_id AND r.environment_id=e.id AND r.state<>'deleted');
+
+-- name: ReleaseEndedPreviewVolumes :exec
+-- As ReleaseEndedPreviewRouteClaims, for the volumes a preview's cleanup deletes. A volume whose unit
+-- is on a revoked host stays listed, as for anything a revoked host ran.
+UPDATE managed_volumes v SET deleted=true FROM environments e
+WHERE v.workspace_id = @workspace_id AND NOT v.deleted AND e.workspace_id=v.workspace_id AND e.id=v.environment_id AND e.purpose='preview'
+    AND NOT EXISTS(SELECT 1 FROM preview_requests r WHERE r.workspace_id=e.workspace_id AND r.environment_id=e.id AND r.state<>'deleted')
+    AND NOT EXISTS(SELECT 1 FROM deployment_units u JOIN servers s ON s.id=u.server_id WHERE u.workspace_id=v.workspace_id AND u.id=v.unit_id AND s.revoked);
+
 -- name: PreviewRefusalHost :one
 -- What a preview step reads of its host that an agent update or a revocation changes: the
 -- capabilities its agent last advertised, as a digest, and whether it is revoked.

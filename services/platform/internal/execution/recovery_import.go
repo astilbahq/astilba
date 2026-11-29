@@ -242,7 +242,7 @@ func (s *Service) RecoverCrossHost(ctx context.Context, in RecoveryImport) (_ Re
 		return out, err
 	}
 	// Merging never deletes, so where it ends a preview the restored database lists open, that
-	// preview's secret copies are removed here.
+	// preview's secret copies are removed here, and its key destroyed.
 	if err = q.DeleteEndedPreviewSecretVersions(ctx, in.WorkspaceID); err != nil {
 		return out, err
 	}
@@ -250,6 +250,14 @@ func (s *Service) RecoverCrossHost(ctx context.Context, in RecoveryImport) (_ Re
 		return out, err
 	}
 	if err = s.Store.Broker.DestroyEndedEnvironmentKeys(ctx, q, in.WorkspaceID); err != nil {
+		return out, err
+	}
+	// Its routes and volumes are released too, as its cleanup releases them, except on a revoked
+	// host, which keeps them as revoking it does.
+	if err = q.ReleaseEndedPreviewRouteClaims(ctx, in.WorkspaceID); err != nil {
+		return out, err
+	}
+	if err = q.ReleaseEndedPreviewVolumes(ctx, in.WorkspaceID); err != nil {
 		return out, err
 	}
 	if err = portability.StoreRecoveredHistory(ctx, tx, in.WorkspaceID, source.History); err != nil {
