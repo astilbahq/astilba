@@ -227,9 +227,19 @@ func (e *Engine) prepareUpgrade(ctx context.Context, c api.ExecutionCommand, s *
 		return err
 	}
 	for _, id := range s.Writers {
+		// Once its stop is sent and until it returns, the writer may be stopping whatever
+		// becomes of this prepare; see settleUpgradeStops.
+		s.Unsettled = append(s.Unsettled, id)
+		if err = e.Journal.saveUpgrade(*s); err != nil {
+			return err
+		}
 		if _, err = e.Docker.ContainerStop(ctx, id, client.ContainerStopOptions{}); err != nil {
 			return err
 		}
+	}
+	s.Unsettled = nil
+	if err = e.Journal.saveUpgrade(*s); err != nil {
+		return err
 	}
 	s.Status.Serving = "none"
 	e.point("upgrade-quiesce-effect")
@@ -273,8 +283,8 @@ func (e *Engine) prepareUpgrade(ctx context.Context, c api.ExecutionCommand, s *
 	if err = e.upgradeDump(ctx, *s, created.ID, a, stage, &m); err != nil {
 		return err
 	}
-	raw, _ := stablejson.Marshal(m)
-	if err = os.WriteFile(filepath.Join(stage, "manifest.json"), raw, 0600); err != nil {
+	raw, err := writeManifest(stage, m)
+	if err != nil {
 		return err
 	}
 	out, err := e.restic(ctx, s.Command.Installation, stage, "backup", "--quiet", "--host", policy.ID.String(), "--tag", "upgrade="+p.ID.String(), ".")
@@ -403,12 +413,34 @@ func (e *Engine) removeUpgradeHelpers(ctx context.Context, s upgradeState) error
 	}
 	return nil
 }
+
+// settleUpgradeStops waits out each stop prepare sent to a writer without seeing it finish, before
+// anything starts the writers again: Docker finishes a stop its client stopped waiting for, so one
+// still under way would stop a writer just started, after the upgrade had found it running. A
+// writer stopped again waits for that stop, and one that has stopped meanwhile is left as it is.
+// One Docker no longer has can't be stopping.
+func (e *Engine) settleUpgradeStops(ctx context.Context, s *upgradeState) error {
+	if len(s.Unsettled) == 0 {
+		return nil
+	}
+	for _, id := range s.Unsettled {
+		if _, err := e.Docker.ContainerStop(ctx, id, client.ContainerStopOptions{}); err != nil && !errdefs.IsNotFound(err) {
+			return err
+		}
+	}
+	s.Unsettled = nil
+	return e.Journal.saveUpgrade(*s)
+}
+
 func (e *Engine) activateUpgrade(ctx context.Context, c api.ExecutionCommand, s *upgradeState, old bool) error {
 	p := s.Command.Plan
 	if old && s.Status.WritesPossible {
 		return errors.New("new writes may exist; returning to the old database would lose data")
 	}
 	if err := e.upgradeStep(c, s, "reconcile"); err != nil {
+		return err
+	}
+	if err := e.settleUpgradeStops(ctx, s); err != nil {
 		return err
 	}
 	if err := e.removeUpgradeHelpers(ctx, *s); err != nil {

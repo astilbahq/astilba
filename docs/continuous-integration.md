@@ -202,6 +202,8 @@ profile if fixtures remain. The rest must be asked for by name:
 | Test | Also needs |
 | --- | --- |
 | `TestNativeBackupOfStoppedWriter`, `TestNativeRefusedReservationOfStoppedWriterCompletes`, `TestNativeBackupOfWriterFailingItsHealthCheck`, `TestNativeBackupOfWriterFailingItsReadiness`, `TestNativeReservationRefusesChangedConfiguration`, `TestNativePauseRefusesAWriterStoppedSinceReserving`, `TestNativeWriterAlreadyFailingThatCannotRestart`, `TestNativeAcceptingAWriterThatCannotStart`, `TestNativeAcceptingAWriterThatDoesNotComeBack` | Nothing more, but they wait out readiness probes for about a minute and a half in all |
+| `TestNativeWriterStillStoppingWhenTheAgentStopsRunsAgain` | Nothing more, but waits out Docker's ten-second stop of a writer twice, about 25 seconds in all |
+| `TestNativeAgentStopsWithinItsBudgetOnAStalledDocker` | `/opt/astilba-platform-tools/restic` |
 | `TestNativeRecoveryRestore` | `/opt/astilba-platform-tools/restic` and the pinned Garage and PostgreSQL images |
 | `TestNativeRestoreHoldsTheClusterToItsDump` | The pinned PostgreSQL 18 image |
 | `TestNativeComposeDeployment` | Publishes a loopback host port; the pinned Compose plugin and PostgreSQL image |

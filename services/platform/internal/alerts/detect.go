@@ -11,6 +11,7 @@ import (
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
 	"github.com/astilbahq/astilba/services/platform/internal/deployment"
+	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/astilbahq/astilba/services/platform/internal/pipeline"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -277,7 +278,7 @@ func (s *Service) servers(ctx context.Context, tx pgx.Tx, ws uuid.UUID) error {
 		last     *time.Time
 		disabled bool
 	}
-	rows, err := tx.Query(ctx, "SELECT id,last_seen,revoked OR awaiting_transfer FROM servers WHERE workspace_id=$1 ORDER BY id LIMIT 100", ws)
+	rows, err := tx.Query(ctx, "SELECT id,last_seen,revoked OR awaiting_transfer FROM servers WHERE workspace_id=$1 ORDER BY id LIMIT $2", ws, domain.MaxServers)
 	if err != nil {
 		return err
 	}

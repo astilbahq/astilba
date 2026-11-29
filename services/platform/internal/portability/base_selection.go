@@ -48,6 +48,14 @@ func baseSelection(ctx context.Context, tx pgx.Tx, ws uuid.UUID, since time.Time
 	return selectArchive(ctx, tx, ws, []archiveStep{{baseEnvironments, []any{since}}, {baseSeeds, []any{since}}}, archiveStep{keptSecretVersions, []any{SecretVersionsKept}})
 }
 
+// SelectionCut is the time the base chose its preview environments by (baseSelection): it carries
+// every preview created at or after it, and every one an open request named at capture. So a
+// preview created before it that the base doesn't carry (Environments) had ended by the capture,
+// and a request that comes back gets a new environment, so nothing opens that one again.
+func (h *RecoveryHistory) SelectionCut() time.Time {
+	return h.WindowStart.Add(-recoveryFallbackMargin)
+}
+
 // A preview environment is live while an open request names it or its runtime is applied. One
 // retired inside the window is carried too, so a backup from inside the window can't show it live
 // without the base saying it isn't.

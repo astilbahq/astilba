@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -27,6 +29,14 @@ func (f scheduleTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 // scheduledJobFixture fails one Docker call named by mode. A mode prefixed "running" keeps the
 // job running until it is stopped.
 func scheduledJobFixture(t *testing.T, mode string) (*Engine, backup.Policy, *int) {
+	return stallingJobFixture(t, mode, nil, nil)
+}
+
+// stallingJobFixture is scheduledJobFixture whose Docker stalls once it has started the job,
+// when stalled is not nil: until the caller clears stalled, it answers nothing until each caller
+// gives up, as a stalled daemon does. The first call it stalls calls onStall.
+func stallingJobFixture(t *testing.T, mode string, stalled *atomic.Bool, onStall func()) (*Engine, backup.Policy, *int) {
+	var stallOnce sync.Once
 	running := strings.HasPrefix(mode, "running")
 	cleanupFailure := strings.TrimPrefix(strings.TrimPrefix(mode, "running"), "-")
 	stopped := false
@@ -111,8 +121,18 @@ func scheduledJobFixture(t *testing.T, mode string) (*Engine, backup.Policy, *in
 		}
 	})
 	transport := scheduleTransport(func(r *http.Request) (*http.Response, error) {
+		if stalled != nil && stalled.Load() {
+			if onStall != nil {
+				stallOnce.Do(onStall)
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
+		if stalled != nil && strings.HasSuffix(r.URL.Path, "/containers/job/start") {
+			stalled.Store(true)
+		}
 		return w.Result(), nil
 	})
 	docker, err := client.New(client.WithHost("http://docker-fixture"), client.WithHTTPClient(&http.Client{Transport: transport}), client.WithAPIVersion("1.56"))

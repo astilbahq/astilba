@@ -35,10 +35,11 @@ type PostgresRelease struct {
 
 // PostgresInitdb is what a release's initdb gives a cluster the agent creates, which has only the
 // image's own environment and no initdb arguments: the encoding and locale of each database it
-// makes, and the settings it writes to postgresql.conf from that environment that change what a
-// client reads. A cluster initdb made with other variables, such as LANG, LC_MONETARY or TZ, or one
-// whose databases or settings a superuser changed later, differs from it. TestNativePostgresReleases
-// checks each release's record against a cluster its image makes.
+// makes, the settings it writes to postgresql.conf from that environment that change what a client
+// reads, the other settings it writes there, and the client authentication rules it and the image's
+// entrypoint write. A cluster initdb made with other variables, such as LANG, LC_MONETARY or TZ, or
+// one whose databases, settings or authentication rules a superuser changed later, differs from it. TestNativePostgresReleases checks each release's record against a cluster its image
+// makes.
 type PostgresInitdb struct {
 	// Encoding is the encoding's name, such as UTF8.
 	Encoding string
@@ -53,16 +54,58 @@ type PostgresInitdb struct {
 	// default_text_search_config from LC_TIME and LC_CTYPE, and TimeZone from TZ or the system's
 	// zone. log_timezone, which only the server's log shows, is left out.
 	Messages, Monetary, Numeric, Time, DateStyle, TextSearch, TimeZone string
+	// Server is every other setting postgresql.conf gives a new cluster, as PostgreSQL name and
+	// value pairs as pg_settings shows them: the ones initdb sizes or chooses for the host, such as
+	// max_connections and shared_buffers, log_timezone, and listen_addresses, which the image's
+	// sample file sets.
+	Server [][2]string
+	// HBA is the client authentication rules pg_hba.conf gives a new cluster, in order: what initdb
+	// writes, then the line the image's entrypoint adds for network clients. None has a map
+	// option, so the server reads no user name map from pg_ident.conf.
+	HBA []PostgresHBARule
 }
 
-// Settings lists the record's postgresql.conf settings as PostgreSQL name, value pairs.
+// PostgresHBARule is a pg_hba.conf rule as pg_hba_file_rules shows it, with arrays as PostgreSQL
+// prints them and an absent value empty.
+type PostgresHBARule struct {
+	Type     string `json:"type"`
+	Database string `json:"database"`
+	User     string `json:"user"`
+	Address  string `json:"address"`
+	Netmask  string `json:"netmask"`
+	Method   string `json:"method"`
+	Options  string `json:"options"`
+}
+
+// Settings lists the record's postgresql.conf settings that change what a client reads, as
+// PostgreSQL name, value pairs.
 func (i PostgresInitdb) Settings() [][2]string {
 	return [][2]string{{"lc_messages", i.Messages}, {"lc_monetary", i.Monetary}, {"lc_numeric", i.Numeric}, {"lc_time", i.Time}, {"DateStyle", i.DateStyle}, {"default_text_search_config", i.TextSearch}, {"TimeZone", i.TimeZone}}
 }
 
+// File lists every setting postgresql.conf gives a new cluster: Settings, then Server.
+func (i PostgresInitdb) File() [][2]string {
+	return append(i.Settings(), i.Server...)
+}
+
 // alpineInitdb is what the alpine3.23 images give a cluster: their LANG is en_US.utf8, and they set
-// no other locale variable or TZ and have no system time zone.
-var alpineInitdb = PostgresInitdb{Encoding: "UTF8", LocaleProvider: "c", Collate: "en_US.utf8", Ctype: "en_US.utf8", Messages: "en_US.utf8", Monetary: "en_US.utf8", Numeric: "en_US.utf8", Time: "en_US.utf8", DateStyle: "ISO, MDY", TextSearch: "pg_catalog.english", TimeZone: "UTC"}
+// no other locale variable or TZ and have no system time zone. extra is what a major's initdb writes
+// beyond the others', such as PostgreSQL 18's autovacuum_worker_slots. initdb, given no
+// authentication method, trusts local and loopback clients, which only the agent's helpers in the
+// database's network namespace are, and the entrypoint asks every other client for a password.
+func alpineInitdb(extra ...[2]string) PostgresInitdb {
+	server := [][2]string{{"listen_addresses", "*"}, {"max_connections", "100"}, {"shared_buffers", "16384"}, {"dynamic_shared_memory_type", "posix"}, {"max_wal_size", "1024"}, {"min_wal_size", "80"}, {"log_timezone", "UTC"}}
+	var hba []PostgresHBARule
+	for _, database := range []string{"{all}", "{replication}"} {
+		hba = append(hba, PostgresHBARule{Type: "local", Database: database, User: "{all}", Method: "trust"},
+			PostgresHBARule{Type: "host", Database: database, User: "{all}", Address: "127.0.0.1", Netmask: "255.255.255.255", Method: "trust"},
+			PostgresHBARule{Type: "host", Database: database, User: "{all}", Address: "::1", Netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", Method: "trust"})
+	}
+	hba = append(hba, PostgresHBARule{Type: "host", Database: "{all}", User: "{all}", Address: "all", Method: "scram-sha-256"})
+	return PostgresInitdb{Encoding: "UTF8", LocaleProvider: "c", Collate: "en_US.utf8", Ctype: "en_US.utf8", Messages: "en_US.utf8", Monetary: "en_US.utf8", Numeric: "en_US.utf8", Time: "en_US.utf8", DateStyle: "ISO, MDY", TextSearch: "pg_catalog.english", TimeZone: "UTC", Server: append(server, extra...), HBA: hba}
+}
+
+var alpine17Initdb, alpine18Initdb = alpineInitdb(), alpineInitdb([2]string{"autovacuum_worker_slots", "16"})
 
 // postgresReindex lists, by the PostgreSQL release that fixed them, the indexes release notes say
 // to rebuild after updating, because the fix does not repair entries already written. Each query
@@ -144,10 +187,10 @@ func ExclusionIndexes(query string) string {
 
 // postgresReleases lists every pinned release, oldest first within each major.
 var postgresReleases = []PostgresRelease{
-	{Image: "postgres:17.10-alpine3.23@sha256:8189a1f6e40904781fc9e2612687877791d21679866db58b1de996b31fc312e4", Version: 170010, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpineInitdb},
-	{Image: Postgres17Image, Version: 170012, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpineInitdb},
-	{Image: "postgres:18.4-alpine3.23@sha256:996d0920e4ff9df1fc19dacb904492f3c1ec0ec1cc338f0ad7123be7731c5f5e", Version: 180004, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpineInitdb},
-	{Image: PostgresImage, Version: 180007, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpineInitdb},
+	{Image: "postgres:17.10-alpine3.23@sha256:8189a1f6e40904781fc9e2612687877791d21679866db58b1de996b31fc312e4", Version: 170010, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
+	{Image: Postgres17Image, Version: 170012, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
+	{Image: "postgres:18.4-alpine3.23@sha256:996d0920e4ff9df1fc19dacb904492f3c1ec0ec1cc338f0ad7123be7731c5f5e", Version: 180004, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
+	{Image: PostgresImage, Version: 180007, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
 }
 
 // PostgresReleases returns every known release, oldest first within each major.

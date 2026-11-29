@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -36,13 +37,17 @@ func TestNativeRestoreHoldsTheClusterToItsDump(t *testing.T) {
 	j, plan := testVisualJournal(t)
 	e := &Engine{Docker: docker, Journal: j}
 	const password = "deployment-password-canary"
-	type cluster struct{ image, database string }
-	current, older := cluster{domain.PostgresImage, "app"}, cluster{domain.Postgres17Image, "postgres"}
+	// env is what the cluster's initdb takes besides the image's own variables.
+	type cluster struct {
+		image, database string
+		env             []string
+	}
+	current, older := cluster{image: domain.PostgresImage, database: "app"}, cluster{image: domain.Postgres17Image, database: "postgres"}
 	data := "/var/lib/postgresql/18/docker"
 
 	start := func(t *testing.T, c cluster, p deployment.Plan, volume, resource uuid.UUID, network string) string {
 		t.Helper()
-		created, err := docker.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{Image: c.image, Env: []string{"POSTGRES_USER=app", "POSTGRES_DB=" + c.database, "POSTGRES_PASSWORD=" + password}, Labels: visualLabels(p, resource)}, HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network), Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: deployment.VolumeName(volume), Target: domain.PostgresMount(c.image)}}}})
+		created, err := docker.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{Image: c.image, Env: append([]string{"POSTGRES_USER=app", "POSTGRES_DB=" + c.database, "POSTGRES_PASSWORD=" + password}, c.env...), Labels: visualLabels(p, resource)}, HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(network), Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: deployment.VolumeName(volume), Target: domain.PostgresMount(c.image)}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -221,6 +226,55 @@ INSERT INTO public.stamped VALUES ('2026-06-01 12:00:00+00', 'stamped');`)
 		m.DumpSettings = nil
 		if _, err = e.restorePostgres(ctx, policy, uuid.New(), newVolume(t, policy.Plan), dir, m, release, password); err != nil {
 			t.Fatal("an archive whose settings weren't recorded failed to restore: ", err)
+		}
+	})
+
+	// A cluster from before the owner model whose initdb took locale variables or TZ keeps their
+	// values, which a restore's new cluster takes from its own initdb instead, so its backup records
+	// them and the restore's note names those this server gives other values. So is the value the
+	// database user's role sets for itself, which no dump carries. One the database's own setting
+	// gives comes with the dump, and isn't recorded (PLAT-634).
+	t.Run("a legacy server's locale settings are named", func(t *testing.T) {
+		legacy := current
+		legacy.env = []string{"LC_MONETARY=C", "LC_NUMERIC=C", "TZ=Europe/London"}
+		_, _, m, err := backUp(t, legacy, "ALTER DATABASE app SET lc_numeric = 'C'; ALTER ROLE app SET lc_time = 'C';")
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, _ := domain.PostgresReleaseOf(current.image)
+		recorded := map[string]string{}
+		for _, setting := range release.Initdb.Settings() {
+			recorded[setting[0]] = setting[1]
+		}
+		delete(recorded, "lc_numeric")
+		recorded["lc_monetary"], recorded["lc_time"], recorded["TimeZone"] = "C", "C", "Europe/London"
+		if !maps.Equal(m.ServerSettings, recorded) {
+			t.Fatalf("the backup recorded %v, not %v", m.ServerSettings, recorded)
+		}
+		if changed := changedServerSettings(m, release); !slices.Equal(changed, []string{"lc_monetary", "lc_time", "TimeZone"}) {
+			t.Fatalf("the restore would name %v", changed)
+		}
+		_, _, m, err = backUp(t, current, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed := changedServerSettings(m, release); len(m.ServerSettings) != 7 || changed != nil {
+			t.Fatalf("a cluster as the image made it recorded %v and would name %v", m.ServerSettings, changed)
+		}
+		// The user's role setting is recorded as the server reads it, not as it was written; one the
+		// agent's session can't read, a text search configuration its user finds through its own
+		// search_path, is recorded as written, so the restore names it.
+		if _, _, m, err = backUp(t, current, "ALTER ROLE app SET DateStyle = 'iso, mdy';"); err != nil {
+			t.Fatal(err)
+		}
+		if changed := changedServerSettings(m, release); m.ServerSettings["DateStyle"] != release.Initdb.DateStyle || changed != nil {
+			t.Fatalf("a role's DateStyle as the image's, written otherwise, recorded %v and would name %v", m.ServerSettings, changed)
+		}
+		if _, _, m, err = backUp(t, current, "CREATE TEXT SEARCH CONFIGURATION public.own (COPY = pg_catalog.simple); ALTER ROLE app SET default_text_search_config = 'own';"); err != nil {
+			t.Fatal(err)
+		}
+		if changed := changedServerSettings(m, release); m.ServerSettings["default_text_search_config"] != "own" || !slices.Equal(changed, []string{"default_text_search_config"}) {
+			t.Fatalf("a role's text search configuration its search_path finds recorded %v and would name %v", m.ServerSettings, changed)
 		}
 	})
 

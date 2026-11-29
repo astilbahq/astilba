@@ -201,7 +201,7 @@ func (s *Service) Servers(ctx context.Context, p store.Principal, ws uuid.UUID) 
 	out := []api.Server{}
 	err := s.scope(ctx, p, ws, workspaceAccess{}, "", uuid.Nil, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		rows, err := q.ListServers(ctx, ws)
+		rows, err := q.ListServers(ctx, db.ListServersParams{WorkspaceID: ws, MaxServers: domain.MaxServers})
 		if err != nil {
 			return err
 		}
@@ -247,8 +247,8 @@ func (s *Service) CreateServer(ctx context.Context, p store.Principal, ws uuid.U
 		if e := s.Store.ManagedServerAdmission(ctx, tx, ws, uuid.Nil); e != nil {
 			return e
 		}
-		if count >= 100 {
-			return domain.Conflict
+		if count >= domain.MaxServers {
+			return domain.ServerLimitReached
 		}
 		row, e := q.InsertServer(ctx, db.InsertServerParams{ID: id, WorkspaceID: ws, Name: name, Role: string(in.Role), EnrollmentHash: hash(out.Token), EnrollmentExpires: &out.ExpiresAt, EnrollmentIssuerID: p.Account.ID, EnrollmentIssuerAuthVersion: p.Account.AuthVersion, PreviewOnly: in.PreviewOnly != nil && *in.PreviewOnly})
 		if e != nil {

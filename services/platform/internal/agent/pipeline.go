@@ -408,7 +408,7 @@ func (e *Engine) executePipeline(ctx context.Context, c api.ExecutionCommand, r 
 	ctx, stopCommand := e.commandContext(ctx, c, r.workEnd(p.Lifetime()))
 	defer stopCommand()
 	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanup, stop := e.cleanupContext(ctx, 15*time.Second)
 		defer stop()
 		_ = e.removePipeline(cleanup, c)
 	}()
@@ -467,11 +467,15 @@ func (e *Engine) pipelineFailure(ctx context.Context, c api.ExecutionCommand, er
 }
 
 // A terminal report is durable only after the independently running container is gone.
-// An interrupted process keeps its running journal entry and replays ownership cleanup.
+// An interrupted process keeps its running journal entry and replays ownership cleanup, and
+// so does an agent asked to stop before the removal is confirmed: its next start replays it.
 func (e *Engine) finishPipeline(c api.ExecutionCommand, state api.ExecutionState, note string) error {
-	cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	cleanup, cancel := e.cleanupContext(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := e.removePipeline(cleanup, c); err != nil {
+		if e.stopping() {
+			return err
+		}
 		return e.finish(c.Id, "needs_attention", "Runner cleanup failed. Inspect the owned container and retry this operation locally.")
 	}
 	return e.finish(c.Id, state, note)

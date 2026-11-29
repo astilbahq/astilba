@@ -60,19 +60,6 @@ type Enrollment struct {
 	Code       string `json:",omitempty"`
 	FirstSent  time.Time
 }
-type Record struct {
-	Command      api.ExecutionCommand
-	Report       api.AgentReport
-	Checkpoint   string
-	Acknowledged bool
-	AcceptedAt   *time.Time `json:",omitempty"`
-	// StartedAt is when this host first took the command up under its execution lock, after any
-	// wait for the host. The client accepts a command when it polls, before that wait.
-	StartedAt *time.Time                 `json:",omitempty"`
-	Railpack  *pipeline.PreparedRailpack `json:",omitempty"`
-	// ValuesWanted says the running command waits for management to release its values again.
-	ValuesWanted bool `json:",omitempty"`
-}
 type Journal struct {
 	db *journalDB
 	// keys seals and opens records. A rekey replaces it rather than changing it.

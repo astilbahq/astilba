@@ -98,7 +98,7 @@ func (s *Store) InWorkspaceRevocation(ctx context.Context, p Principal, id uuid.
 	return s.inWorkspaceTx(ctx, p, id, access, admitRevocation, fn)
 }
 func (s *Store) GrantManagement(ctx context.Context, ws uuid.UUID, until time.Time, limit int) error {
-	if !s.Hosted || limit < 1 || limit > 100 || !until.After(time.Now()) {
+	if !s.Hosted || limit < 1 || limit > domain.MaxServers || !until.After(time.Now()) {
 		return domain.Invalid("grant")
 	}
 	tx, done, e := s.BeginWorkspaceWrite(ctx, ws)

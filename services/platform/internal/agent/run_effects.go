@@ -31,32 +31,34 @@ func hasUncertainRun(s scheduleState) bool {
 // interruptedRunOutcome settles an interrupted backup or restore command by what its run did:
 // failed when it was never recorded, recorded as failed, or stopped before its first effect
 // (which it now records as failed); succeeded when its run succeeded before the command could
-// finish; and needs_attention otherwise.
-func (e *Engine) interruptedRunOutcome(b backup.Command) (api.ExecutionState, error) {
+// finish; and needs_attention otherwise. warning is the run's warning that the database its
+// restore refused may have been compromised, if it gives one.
+func (e *Engine) interruptedRunOutcome(b backup.Command) (state api.ExecutionState, warning string, err error) {
 	if b.RunID == uuid.Nil {
-		return "needs_attention", nil
+		return "needs_attention", "", nil
 	}
 	s, err := e.Journal.schedule(b.Installation.Policy.ID)
 	if errors.Is(err, os.ErrNotExist) {
-		return "failed", nil
+		return "failed", "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, run := range s.Runs {
 		if run.ID != b.RunID {
 			continue
 		}
+		warning = keptCompromise(run.Note)
 		if run.State == "failed" || run.State == "succeeded" {
-			return api.ExecutionState(run.State), nil
+			return api.ExecutionState(run.State), warning, nil
 		}
 		if run.State != "running" || s.BeforeEffects != b.RunID {
-			return "needs_attention", nil
+			return "needs_attention", warning, nil
 		}
 		settleUnstarted(&s, time.Now().UTC())
-		return "failed", e.Journal.saveSchedule(s)
+		return "failed", "", e.Journal.saveSchedule(s)
 	}
-	return "failed", nil
+	return "failed", "", nil
 }
 
 // settleUnstarted fails the run the agent stopped before its first effect. Only a caller that
@@ -93,6 +95,50 @@ func (e *Engine) beginEffects(ctx context.Context, s *scheduleState, r *backup.R
 	return nil
 }
 
+// unremovedRun is the outcome a run reached before the agent stopped while removing its
+// containers: the outcome it is settled with once they are confirmed gone.
+type unremovedRun struct {
+	Run         uuid.UUID
+	State, Note string
+}
+
+// unconfirmedCleanupNote is the note of a run whose cleanup left what removeRunContainers says.
+func unconfirmedCleanupNote(left string) string {
+	return "The run's cleanup could not be confirmed: " + left + ". Inspect containers with its com.astilba.run label and any target volume, then resolve the run."
+}
+
+const unremovedNote = "The agent stopped while removing this run's containers. It finishes that when it next starts, and settles the run then."
+
+// settleUnremoved finishes removing the containers of the run the agent stopped while
+// removing them, s.Unremoved, and settles the run: with the outcome it had reached once they
+// are confirmed gone, and as needing attention otherwise, as it would have been settled had
+// the agent not stopped. It says whether it changed s, which the caller saves. An agent asked
+// to stop meanwhile leaves the run for its next start again. Only a caller that holds the
+// engine's lock, with no run in progress, may call it.
+func (e *Engine) settleUnremoved(s *scheduleState) bool {
+	if s.Unremoved == nil {
+		return false
+	}
+	u := *s.Unremoved
+	left := e.removeRunContainers(s.Installation.Policy, u.Run)
+	if left != "" && e.stopping() {
+		return false
+	}
+	now := time.Now().UTC()
+	for i := range s.Runs {
+		if s.Runs[i].ID != u.Run || s.Runs[i].State != "running" {
+			continue
+		}
+		s.Runs[i].State, s.Runs[i].Note, s.Runs[i].FinishedAt = u.State, u.Note, &now
+		if left != "" {
+			s.Runs[i].State = "needs_attention"
+			s.Runs[i].Note = keepCompromise(u.Note, unconfirmedCleanupNote(left))
+		}
+	}
+	s.Unremoved = nil
+	return true
+}
+
 // errRunUncertain marks a run that ended needs_attention: it may have changed things that nothing
 // confirmed, so it holds the host until it is resolved or, under a coordinated reservation,
 // rejected.
@@ -106,8 +152,10 @@ const interruptedBackupNote = "An interrupted backup command needs local inspect
 // whatever ran in it, such as pg_dump in the run's helper, and the database ends that dump's
 // connection within a second (postgresHelper). restic needs no check: the agent waits for it to
 // exit, and kills it when the run stops.
+//
+// Once the agent is asked to stop, it shares the agent's stop budget.
 func (e *Engine) removeRunContainers(p backup.Policy, run uuid.UUID) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := e.cleanupContext(context.Background(), 30*time.Second)
 	defer cancel()
 	// A container already being removed may take a moment to go.
 	for attempt := 0; ; attempt++ {
@@ -175,6 +223,12 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 			return errors.New("distributed writer recovery requires coordinated maintenance")
 		}
 	}
+	// No run starts while writers are recorded, so those recorded are the last run's: only
+	// resolving that run drops one on the operator's word.
+	stopper := len(s.Writers) > 0 && len(s.Runs) > 0 && s.Runs[len(s.Runs)-1].ID == run
+	if err = e.settleRemovedWriters(ctx, &s, stopper); err != nil {
+		return err
+	}
 	if err = e.resumeBackupWriters(ctx, &s); err != nil {
 		return err
 	}
@@ -189,8 +243,16 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 	}
 	for i := range s.Runs {
 		if s.Runs[i].ID == run && (s.Runs[i].State == "running" || s.Runs[i].State == "needs_attention") {
+			// A refused restore keeps its warning that its database may have been compromised,
+			// which a run the agent stopped while removing its containers holds in Unremoved.
+			reached := s.Runs[i].Note
+			if s.Unremoved != nil && s.Unremoved.Run == run {
+				reached = s.Unremoved.Note
+				s.Unremoved = nil
+			}
 			s.Runs[i].State = "failed"
-			s.Runs[i].Note = "Local operator resolved the interrupted run after inspection; no successful recovery was inferred."
+			// The run keeps its record of writers Docker no longer had.
+			s.Runs[i].Note = keepCompromise(reached, joinNote("Local operator resolved the interrupted run after inspection; no successful recovery was inferred.", keptRemovedWriters(s.Runs[i].Note)))
 			if s.BeforeEffects == run {
 				s.BeforeEffects = uuid.Nil
 			}
@@ -203,7 +265,11 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 			})
 		}
 	}
-	return e.settleRunCommands(policy, run)
+	// A run that ended with its writers still stopped is resolved once they are settled.
+	if err = e.settleRunCommands(policy, run); stopper && errors.Is(err, errRunNotAwaiting) {
+		return nil
+	}
+	return err
 }
 
 const resolvedRunNote = "Local operator resolved the command's interrupted run after inspection; no success was inferred."
@@ -227,13 +293,15 @@ func (e *Engine) resolveRecoveryRun(ctx context.Context, policy, run uuid.UUID) 
 	return e.settleRunCommands(policy, run)
 }
 
+var errRunNotAwaiting = errors.New("run is not awaiting local inspection")
+
 // settleRunCommands fails the commands of a run with no schedule entry awaiting inspection, once
 // nothing the run started is still running.
 func (e *Engine) settleRunCommands(policy, run uuid.UUID) error {
 	return e.Journal.db.Update(func(tx *bolt.Tx) error {
 		settled, err := e.Journal.failRunCommands(tx, policy, run, resolvedRunNote)
 		if err == nil && settled == 0 {
-			err = errors.New("run is not awaiting local inspection")
+			err = errRunNotAwaiting
 		}
 		return err
 	})
@@ -272,7 +340,8 @@ func (j *Journal) failRunCommands(tx *bolt.Tx, policy, run uuid.UUID, note strin
 		return 0, err
 	}
 	for _, r := range settle {
-		settleReport(&r, "failed", note)
+		// A refused restore keeps its warning that its database may have been compromised.
+		settleReport(&r, "failed", keepCompromise(r.Report.Note, note))
 		r.Report.Sequence++
 		if err := j.put(tx, "operations", r.Command.Id.String(), r); err != nil {
 			return 0, err

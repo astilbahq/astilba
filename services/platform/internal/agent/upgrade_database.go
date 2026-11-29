@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
@@ -57,6 +57,9 @@ func (e *Engine) upgradeDatabaseChecks(ctx context.Context, db pgClient, a domai
 		}
 	}
 	if err := e.upgradeLocaleCheck(ctx, db, a, target); err != nil {
+		return err
+	}
+	if err := e.upgradeAuthenticationCheck(ctx, db, a, target); err != nil {
 		return err
 	}
 	for _, other := range []struct{ database, called string }{{"postgres", "the postgres maintenance database"}, {"template1", "template1"}} {
@@ -119,35 +122,57 @@ func (e *Engine) upgradeDatabaseChecks(ctx context.Context, db pgClient, a domai
 }
 
 // localeKeys names, by the key upgradeLocaleSQL gives it, each database whose encoding and locale
-// the upgrade's new cluster sets, and the server's settings it sets.
-var localeKeys = map[string]string{"template0": "template0", "application": "the application database", "postgres": "the postgres maintenance database", "template1": "template1", "settings": "the server's settings"}
+// the upgrade's new cluster sets, and the server's settings it sets: those whose values differ from
+// what it gives (settings), and those set from postgresql.auto.conf, which ALTER SYSTEM writes, or
+// from a file postgresql.conf includes (altered).
+var localeKeys = map[string]string{"template0": "template0", "application": "the application database", "postgres": "the postgres maintenance database", "template1": "template1", "settings": "the server's settings", "altered": "settings ALTER SYSTEM or an included file sets"}
+
+// settingsRoom bounds, in bytes, each list of settings a refusal names, so that with the databases'
+// parts it fits the 900 bytes an upgrade's note keeps of its error.
+const settingsRoom = 130
 
 // upgradeLocaleSQL lists, one per line as key:properties, the databases of localeKeys whose
 // encoding or locale differs from what the target release's initdb gives the upgrade's new cluster,
-// and, under the key settings, the settings of its record the source's server has another value
-// for. A source's initdb takes them from its variables, which a database from before the owner
-// model can have, such as LANG, LC_COLLATE or LC_MONETARY: its every database and its
-// postgresql.conf then differ from the new cluster. Before the owner model the database user is a
-// superuser, too, and can change the settings with ALTER SYSTEM, change template0's row or, with
+// and, under the keys settings and altered, the server's settings it wouldn't keep. A source's
+// initdb takes the encoding, locale and the settings of Settings from its variables, which a
+// database from before the owner model can have, such as LANG, LC_COLLATE or LC_MONETARY: its every
+// database and its postgresql.conf then differ from the new cluster. Before the owner model the
+// database user is a superuser, too, and can change template0's row or, with
 // allow_system_table_mods, make it again under oid 4, drop template1 or postgres and create it
 // again from template0 in another encoding or locale, or do the same to the application's database
 // from another one. The restore's verification refuses the application's database differing, but
-// only after downtime, and the rest it can't see. The checks before it refuse per-database and
-// per-role settings, and no option the agent's sessions set touches these, so a session reads the
-// server's own. initdb writes them only to postgresql.conf, so a setting a file other than it would
-// give, as ALTER SYSTEM's postgresql.auto.conf does, counts too, even before the server reloads it:
-// the isolated source, a fresh start, reads it after the writers stop. The columns are PostgreSQL 17's and 18's, the majors an upgrade starts from or
-// reaches. datcollversion is left out: it records the collation library's version, which a new
-// cluster records afresh. The values are the agent's own, quoted all the same.
+// only after downtime, and the rest it can't see.
+//
+// The superuser can also change any setting of the server with ALTER SYSTEM, which writes
+// postgresql.auto.conf, or by editing postgresql.conf, as search_path, statement_timeout or
+// shared_preload_libraries, and the new cluster has only the postgresql.conf initdb writes
+// (PostgresInitdb.File). So, as settings, the query lists each setting of Settings whose value
+// differs, which no option the agent's sessions set touches, so a session reads the server's own;
+// each setting the server takes from postgresql.conf with a value File doesn't give it; and each
+// postgresql.conf names that File doesn't, even before the server reloads it. As altered, it lists
+// every setting a file other than postgresql.conf sets, whatever its value and even before the
+// server reloads it, and every one the server still holds from such a file: the isolated source, a
+// fresh start, reads the files after the writers stop. The options the agent's sessions set, such as
+// search_path, hide the server's own value, so one the server took from a file whose line has since
+// gone without a reload isn't seen; the old server drops it too when it next starts. The checks
+// before it refuse per-database and per-role settings. A value postgresql.conf changes before a
+// reload isn't compared: the file holds it as written, such as 'iso, mdy' for DateStyle, and only
+// the superuser can rewrite the file. The columns are PostgreSQL 17's and 18's, the majors an
+// upgrade starts from or reaches. datcollversion is left out: it records the collation library's
+// version, which a new cluster records afresh. The values are the agent's own, quoted all the same.
 func upgradeLocaleSQL(target domain.PostgresInitdb) string {
 	locale := "NULL"
 	if target.Locale != "" {
 		locale = quoteLiteral(target.Locale)
 	}
-	settings := make([]string, 0, len(target.Settings()))
-	for n, setting := range target.Settings() {
-		settings = append(settings, "("+strconv.Itoa(n)+", "+quoteLiteral(setting[0])+", "+quoteLiteral(setting[1])+")")
+	values := func(pairs [][2]string) string {
+		rows := make([]string, 0, len(pairs))
+		for _, setting := range pairs {
+			rows = append(rows, "("+quoteLiteral(setting[0])+", "+quoteLiteral(setting[1])+")")
+		}
+		return "(VALUES " + strings.Join(rows, ", ") + ")"
 	}
+	file := values(target.File())
 	// inline-sql: reads a managed database's catalog, not the platform database.
 	return `SELECT key || ':' || what FROM (SELECT CASE WHEN d.oid = 4 THEN 'template0' WHEN d.datname = pg_catalog.current_database() THEN 'application' ELSE d.datname END AS key, pg_catalog.concat_ws(',',
 	CASE WHEN pg_catalog.pg_encoding_to_char(d.encoding) <> ` + quoteLiteral(target.Encoding) + ` THEN 'encoding' END,
@@ -158,9 +183,17 @@ func upgradeLocaleSQL(target domain.PostgresInitdb) string {
 	CASE WHEN d.daticurules IS NOT NULL THEN 'ICU rules' END) AS what
 FROM pg_catalog.pg_database d
 WHERE d.oid = 4 OR d.datname IN (pg_catalog.current_database(), 'postgres', 'template1')
-UNION ALL SELECT 'settings', pg_catalog.string_agg(t.name, ',' ORDER BY t.n)
-FROM (VALUES ` + strings.Join(settings, ", ") + `) AS t(n, name, setting) LEFT JOIN pg_catalog.pg_settings s ON s.name = t.name
-WHERE s.setting IS DISTINCT FROM t.setting OR EXISTS (SELECT 1 FROM pg_catalog.pg_file_settings f WHERE pg_catalog.lower(f.name) = pg_catalog.lower(t.name) AND f.sourcefile IS DISTINCT FROM pg_catalog.current_setting('config_file'))) AS differ
+UNION ALL SELECT 'settings', pg_catalog.string_agg(DISTINCT c.name, ',') FROM (
+	SELECT t.name FROM ` + values(target.Settings()) + ` AS t(name, setting) LEFT JOIN pg_catalog.pg_settings s ON s.name = t.name
+	WHERE s.setting IS DISTINCT FROM t.setting
+	UNION ALL SELECT s.name FROM pg_catalog.pg_settings s LEFT JOIN ` + file + ` AS w(name, setting) ON pg_catalog.lower(w.name) = pg_catalog.lower(s.name)
+	WHERE s.source = 'configuration file' AND s.sourcefile = pg_catalog.current_setting('config_file') AND s.setting IS DISTINCT FROM w.setting
+	UNION ALL SELECT COALESCE(s.name, f.name) FROM pg_catalog.pg_file_settings f LEFT JOIN pg_catalog.pg_settings s ON pg_catalog.lower(s.name) = pg_catalog.lower(f.name)
+	WHERE f.sourcefile = pg_catalog.current_setting('config_file') AND NOT EXISTS (SELECT 1 FROM ` + file + ` AS w(name, setting) WHERE pg_catalog.lower(w.name) = pg_catalog.lower(f.name))) c
+UNION ALL SELECT 'altered', pg_catalog.string_agg(DISTINCT a.name, ',') FROM (
+	SELECT COALESCE(s.name, f.name) AS name FROM pg_catalog.pg_file_settings f LEFT JOIN pg_catalog.pg_settings s ON pg_catalog.lower(s.name) = pg_catalog.lower(f.name)
+	WHERE f.sourcefile IS DISTINCT FROM pg_catalog.current_setting('config_file')
+	UNION ALL SELECT s.name FROM pg_catalog.pg_settings s WHERE s.source = 'configuration file' AND s.sourcefile IS DISTINCT FROM pg_catalog.current_setting('config_file')) a) AS differ
 WHERE what <> ''
 ORDER BY key COLLATE "C"`
 }
@@ -168,8 +201,9 @@ ORDER BY key COLLATE "C"`
 // upgradeLocaleCheck refuses an upgrade whose new cluster, which target's initdb makes, would
 // silently give the application's database, postgres, template1 or template0 another encoding or
 // locale, so that databases made from them afterwards would differ too, or would give the server
-// another setting of target's record, which changes how values read, such as money, dates and
-// messages. It names each database and what differs, and each setting, never a value.
+// another setting, or lose one ALTER SYSTEM made, which can change how values read, such as money,
+// dates and messages, or how the application's SQL runs, such as search_path or statement_timeout.
+// It names each database and what differs, and each setting, never a value.
 func (e *Engine) upgradeLocaleCheck(ctx context.Context, db pgClient, a domain.Application, target domain.PostgresRelease) error {
 	raw, err := e.pgQuery(ctx, db, a, upgradeLocaleSQL(target.Initdb))
 	if err != nil {
@@ -185,10 +219,89 @@ func (e *Engine) upgradeLocaleCheck(ctx context.Context, db pgClient, a domain.A
 		if !known || what == "" {
 			return errors.New("cannot read the databases' encodings and locales")
 		}
+		if key == "settings" || key == "altered" {
+			// The names come from the source's files, so they are escaped and bounded.
+			differ = append(differ, called+" ("+listSome(unqualified(strings.Split(what, ",")), settingsRoom)+")")
+			continue
+		}
 		differ = append(differ, called+" ("+strings.ReplaceAll(what, ",", ", ")+")")
 	}
 	if len(differ) > 0 {
 		return errors.New("an encoding, locale or setting other than what PostgreSQL " + target.Name() + "'s initdb gives the new cluster requires a separate recipe: " + strings.Join(differ, "; "))
+	}
+	return nil
+}
+
+// clientAuthenticationSQL reads, as one JSON object, the pg_hba.conf the server would read now and
+// the rules it would parse from it, which only a superuser can see. The view parses the file
+// afresh, so an edit counts before the server reloads it, as it would for the isolated source, a
+// fresh start; a file it includes is read with it, and a line PostgreSQL can't parse is a row with
+// only its error, which no rule the image writes matches. The keys are the fields' json names,
+// which the decoder matches exactly.
+// inline-sql: reads a managed database's catalog, not the platform database.
+const clientAuthenticationSQL = `SELECT pg_catalog.json_build_object(
+	'hbaFile', pg_catalog.current_setting('hba_file'), 'hbaText', pg_catalog.pg_read_file(pg_catalog.current_setting('hba_file')),
+	'hba', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('type', COALESCE(type, ''), 'database', COALESCE(database::text, ''), 'user', COALESCE(user_name::text, ''), 'address', COALESCE(address, ''), 'netmask', COALESCE(netmask, ''), 'method', COALESCE(auth_method, ''), 'options', COALESCE(options::text, ''), 'file', COALESCE(file_name, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules))`
+
+// clientAuthentication is what clientAuthenticationSQL reads.
+type clientAuthentication struct {
+	HBAFile string `json:"hbaFile"`
+	HBAText string `json:"hbaText"`
+	HBA     []struct {
+		domain.PostgresHBARule `json:",inline"`
+		File                   string `json:"file"`
+	} `json:"hba"`
+}
+
+// clientAuthenticationDiffers is whether the server's pg_hba.conf, read as the superuser a
+// maintains the database as, gives rules other than want's. pg_hba_file_rules drops a token's
+// quotes, so a quoted "all", a database, user or host named all, reads as the keyword all; and it
+// shows what an included file or one a rule names with @ holds without saying so. So a pg_hba.conf
+// with a quoted token or an @ outside its comments, or one that includes another, differs too: the
+// image writes none of those. pg_ident.conf needs no check of its own: the server reads its user
+// name maps only for a rule with a map option, which none of want's has, and the new cluster has
+// the image's.
+func (e *Engine) clientAuthenticationDiffers(ctx context.Context, db pgClient, a domain.Application, want domain.PostgresInitdb) (bool, error) {
+	raw, err := e.pgQuery(ctx, db, a, clientAuthenticationSQL)
+	var read clientAuthentication
+	if err != nil || json.Unmarshal(raw, &read) != nil {
+		return false, errors.New("cannot read the client authentication rules")
+	}
+	hba := make([]domain.PostgresHBARule, len(read.HBA))
+	plain := plainAuthenticationFile(read.HBAText)
+	for i, rule := range read.HBA {
+		plain = plain && rule.File == read.HBAFile
+		hba[i] = rule.PostgresHBARule
+	}
+	return !plain || !slices.Equal(hba, want.HBA), nil
+}
+
+// plainAuthenticationFile is whether an authentication file has no double quote and no @ outside
+// its comments, which begin at a # outside quotes and end with the line.
+func plainAuthenticationFile(text string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if strings.ContainsAny(line, "\"@") {
+			return false
+		}
+	}
+	return true
+}
+
+// upgradeAuthenticationCheck refuses an upgrade whose new cluster would silently replace the
+// source's client authentication rules with the ones target's image writes. Before the owner model
+// the database user is a superuser and can change pg_hba.conf, such as to reject a network or
+// require a stronger method for a user. The new cluster is in the owner model, where the restore
+// holds the file to the image's and the database user can't change it, so the rules can't be made
+// again afterwards. Nor can they come along: a rule the superuser of old wrote that trusts a
+// network would let it in as the new cluster's superuser, which has no password.
+func (e *Engine) upgradeAuthenticationCheck(ctx context.Context, db pgClient, a domain.Application, target domain.PostgresRelease) error {
+	differs, err := e.clientAuthenticationDiffers(ctx, db, a, target.Initdb)
+	if err != nil {
+		return err
+	}
+	if differs {
+		return errors.New("client authentication rules other than what PostgreSQL " + target.Name() + "'s image gives the new cluster require a separate recipe: pg_hba.conf. The new cluster keeps only the image's rules, which ask every network client for a password, and its database user can't change them: put back the rules the image wrote and reload the server with SELECT pg_reload_conf() before upgrading")
 	}
 	return nil
 }

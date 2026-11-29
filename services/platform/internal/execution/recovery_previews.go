@@ -2,6 +2,7 @@ package execution
 
 import (
 	"maps"
+	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/portability"
 	"github.com/google/uuid"
@@ -71,6 +72,71 @@ func dropReleasedPreviewSecrets(a *portability.Archive) error {
 		}
 	}
 	a.Tables["secret_versions"] = kept
+	return nil
+}
+
+// endedBeforeWindowNote is what a request recovery ends this way says.
+const endedBeforeWindowNote = "Ended by recovery: the newest recovery checkpoint shows this preview ended before its window."
+
+// endPreviewsEndedBeforeWindow ends each open request that names a preview environment the newest
+// base leaves out although it was created before the base's selection cut. Such a preview had ended
+// by the capture (RecoveryHistory.SelectionCut), and its request with it. The base doesn't carry an
+// ended request whose last change is older than the cut, so a restored database from before the
+// end keeps the request open, holding its preview slot, its environment's key, its secret copies,
+// and its route claims and volumes. Ending it here lets recovery delete the copies, destroy the key
+// and release the claims and volumes as it does for any preview the merge ends
+// (dropReleasedPreviewSecrets, DeleteEndedPreviewSecretVersions, DestroyEndedEnvironmentKeys,
+// ReleaseEndedPreviewRouteClaims, ReleaseEndedPreviewVolumes), matching the merge's erasure of
+// those values (EraseRecoveredEndedSecretVersions). A request the base carries can't name such a
+// preview: a copy further along than the base's names an environment created after the capture.
+func endPreviewsEndedBeforeWindow(a portability.Archive, history *portability.RecoveryHistory) error {
+	if history == nil {
+		return nil
+	}
+	carried := map[uuid.UUID]bool{}
+	for _, e := range history.Environments {
+		carried[e.Environment] = true
+	}
+	cut := history.SelectionCut()
+	ended := map[uuid.UUID]bool{}
+	for _, row := range a.Tables["environments"] {
+		purpose, err := recoveryValue[string](row, "purpose")
+		if err != nil {
+			return err
+		}
+		id, err := recoveryValue[uuid.UUID](row, "id")
+		if err != nil {
+			return err
+		}
+		if purpose != "preview" || carried[id] {
+			continue
+		}
+		created, err := recoveryValue[time.Time](row, "created_at")
+		if err != nil {
+			return err
+		}
+		if created.Before(cut) {
+			ended[id] = true
+		}
+	}
+	for _, row := range a.Tables["preview_requests"] {
+		env, err := recoveryValue[*uuid.UUID](row, "environment_id")
+		if err != nil {
+			return err
+		}
+		state, err := recoveryValue[string](row, "state")
+		if err != nil {
+			return err
+		}
+		if env == nil || !ended[*env] || state == "deleted" {
+			continue
+		}
+		recoverySet(row, "state", "deleted")
+		recoverySet(row, "note", endedBeforeWindowNote)
+		// As every deletion clears them (previewState).
+		recoverySet(row, "released_by_revocation", false)
+		recoverySet(row, "cleanup_at", nil)
+	}
 	return nil
 }
 

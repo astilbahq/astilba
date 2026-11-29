@@ -367,8 +367,13 @@ func (q *Queries) InsertServer(ctx context.Context, arg InsertServerParams) (Ins
 const listServers = `-- name: ListServers :many
 SELECT id,name,role,last_seen,capabilities,preflight,revoked,rotation_requested,awaiting_transfer,preview_only,revoked_at,
     (NOT revoked AND credential_hash IS NOT NULL)::boolean AS updatable
-FROM servers WHERE workspace_id = $1 ORDER BY name,id LIMIT 100
+FROM servers WHERE workspace_id = $1 ORDER BY name,id LIMIT $2
 `
+
+type ListServersParams struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	MaxServers  int32     `json:"max_servers"`
+}
 
 type ListServersRow struct {
 	ID                uuid.UUID  `json:"id"`
@@ -387,9 +392,10 @@ type ListServersRow struct {
 
 // updatable is the condition AdvanceServerUpdateGeneration admits an update on, so the Servers page
 // offers an update only where RequestUpdate takes one. InsertServer and RenewServerEnrollment
-// return the same columns.
-func (q *Queries) ListServers(ctx context.Context, workspaceID uuid.UUID) ([]ListServersRow, error) {
-	rows, err := q.db.Query(ctx, listServers, workspaceID)
+// return the same columns. max_servers is domain.MaxServers, which no workspace passes, so the list is
+// whole.
+func (q *Queries) ListServers(ctx context.Context, arg ListServersParams) ([]ListServersRow, error) {
+	rows, err := q.db.Query(ctx, listServers, arg.WorkspaceID, arg.MaxServers)
 	if err != nil {
 		return nil, err
 	}

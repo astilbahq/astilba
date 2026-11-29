@@ -44,10 +44,9 @@ type Engine struct {
 	ImageLoadBytes        int64
 	ImageLoadReserveBytes int64
 	TroubleshootingIdle   time.Duration
-	// Stopping is cancelled once the agent is asked to stop, and cleanup that outlasts the
-	// work it follows keeps to a short grace from then; see writerResumeGrace. Nil for an
-	// engine that is never stopped while it works.
-	Stopping context.Context
+	// Stop is the agent's stop request, and the budget every cleanup shares from then; see
+	// cleanupContext. Nil for an engine that is never stopped while it works.
+	Stop *Stop
 	// NetworkPool is the owner's container network pool, checked by ValidateNetworkPool;
 	// DefaultNetworkPool when unset.
 	NetworkPool netip.Prefix
@@ -74,6 +73,9 @@ type Engine struct {
 	// pullLimit stands in for every limit on how long pulls take in tests, which can't wait as
 	// long as dockerPullTime and the commands' own, the limits when zero.
 	pullLimit time.Duration
+	// resumeLimit stands in for writerResumeTimeout in tests, which can't wait as long. It is
+	// the bound when zero.
+	resumeLimit time.Duration
 	// networkMu orders choosing a network's subnet with joining a managed network, so a
 	// subnet is never chosen inside a prefix this host is about to hold.
 	networkMu sync.Mutex
@@ -266,18 +268,41 @@ func (e *Engine) Execute(ctx context.Context, c api.ExecutionCommand) error {
 			return e.finish(c.Id, "failed", "An active upgrade blocks other host operations until recovery or cutover completes.")
 		}
 	}
-	if c.Kind == "upgrade" {
-		return e.executeUpgrade(ctx, c, r)
-	}
-
 	schedules, err := e.Journal.scheduleStates()
 	if err != nil {
 		return err
 	}
-	for _, s := range schedules {
-		if (len(s.Writers) > 0 || hasUncertainRun(s)) && !networkRestriction(c) {
-			return e.finish(c.Id, "needs_attention", "An interrupted local schedule requires inspection and resolve-run before another host operation.")
+	// A command can arrive before a tick finishes what a stop of the agent left, and one parked
+	// here holds the ticks, so it first does what a tick would, for every schedule, and is judged
+	// on what is left. An upgrade judges that for itself.
+	held := false
+	for i := range schedules {
+		// A network restriction runs whatever a schedule left, without waiting on Docker.
+		if networkRestriction(c) {
+			break
 		}
+		s := &schedules[i]
+		if e.settleUnremoved(s) {
+			if err = e.Journal.saveSchedule(*s); err != nil {
+				return err
+			}
+		}
+		// Writers it can't start, or whose settling it can't record, hold the host. A writer
+		// removed or started by hand since holds nothing.
+		unsettled := len(s.Writers) > 0 && e.settleWriters(ctx, s) != nil
+		held = held || unsettled || len(s.Writers) > 0 || hasUncertainRun(*s)
+	}
+	if held && e.stopping() {
+		// Judged at the agent's next start, which finishes what it can first.
+		return errStopping
+	}
+	if c.Kind == "upgrade" {
+		return e.executeUpgrade(ctx, c, r)
+	}
+	if held {
+		// A restore whose own refused run holds the host keeps that run's warning that its
+		// database may have been compromised.
+		return e.finish(c.Id, "needs_attention", keepCompromise(ownRunWarning(schedules, c), "An interrupted local schedule requires inspection and resolve-run before another host operation."))
 	}
 	if c.Kind == "update" {
 		if c.Release == nil || execution.Hash(c.Release) != c.PlanHash {

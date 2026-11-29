@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -147,6 +148,8 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 	if err != nil {
 		return err
 	}
+	// The writers are recorded only once the backup has all it records with them.
+	var writers []string
 	for _, v := range list.Items {
 		uses := false
 		for _, m := range v.Mounts {
@@ -175,16 +178,32 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 			return errors.New("undeclared volume user")
 		}
 		if v.State == "running" {
-			s.Writers = append(s.Writers, v.ID)
+			writers = append(writers, v.ID)
 		}
 	}
+	if len(writers) > 0 {
+		if s.WritersDocker, err = e.dockerIdentity(ctx); err != nil {
+			return err
+		}
+	}
+	s.Writers = writers
 	if err = e.Journal.saveSchedule(*s); err != nil {
 		return err
 	}
 	for _, id := range s.Writers {
+		// Once its stop is sent and until it returns, the writer may be stopping whatever
+		// becomes of this run; see resumeBackupWriters.
+		s.Unsettled = append(s.Unsettled, id)
+		if err = e.Journal.saveSchedule(*s); err != nil {
+			return err
+		}
 		if _, err = e.Docker.ContainerStop(ctx, id, client.ContainerStopOptions{}); err != nil {
 			return err
 		}
+	}
+	s.Unsettled = nil
+	if err = e.Journal.saveSchedule(*s); err != nil {
+		return err
 	}
 	// Re-inspect all containers after stopping; another mount or writer cannot be
 	// accepted merely because it was absent from the initial list.
@@ -207,57 +226,60 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 // taken more than thirty seconds. A writer that does not start fails the backup, though
 // its dump is complete, and stays stopped until the agent next resumes it; a host command
 // that arrives meanwhile needs attention. A backup command has ten minutes past its run's
-// own timeout for this.
+// own timeout for this. Once the agent is asked to stop, the resume shares its stop budget,
+// and the writers it hasn't started stay recorded for the agent's next start.
 const writerResumeTimeout = 5 * time.Minute
 
-// writerResumeGrace is what is left of the resume once the agent is asked to stop, from
-// then or from the resume's start if that is later: systemd kills an agent that has not
-// stopped within 40 seconds, and a run killed while it resumes is left uncertain, holding
-// the host's schedules until an operator resolves it. A run that ends with writers still
-// stopped keeps them recorded, and the agent's next tick of the schedules starts them.
-const writerResumeGrace = 15 * time.Second
-
-// resumeContext bounds resuming the writers of a run whose context is ctx by long, however
-// ctx ended, or once stopping is cancelled, by grace from then.
-func resumeContext(ctx, stopping context.Context, long, grace time.Duration) (context.Context, context.CancelFunc) {
-	resume, cancel := context.WithTimeout(context.WithoutCancel(ctx), long)
-	if stopping == nil {
-		return resume, cancel
-	}
-	unhook := context.AfterFunc(stopping, func() {
-		timer := time.AfterFunc(grace, cancel)
-		context.AfterFunc(resume, func() { timer.Stop() })
-	})
-	return resume, func() {
-		unhook()
-		cancel()
-	}
-}
+func (e *Engine) resumeTimeout() time.Duration { return cmp.Or(e.resumeLimit, writerResumeTimeout) }
 
 // resumeBackupWriters starts again each writer s stopped. One that cannot start keeps no
 // other stopped, and all stay recorded until every one runs, so resuming again starts
 // those still stopped.
+//
+// A writer whose stop the backup sent but never saw finish, Unsettled, may still be stopping:
+// Docker finishes a stop its client stopped waiting for. Found running, it is stopped again,
+// which waits out any stop under way and does nothing to a writer that has stopped meanwhile,
+// and then started, so it ends running whichever it was.
 func (e *Engine) resumeBackupWriters(ctx context.Context, s *scheduleState) error {
 	var failed error
+	unsettled := s.Unsettled[:0:0]
 	for _, id := range s.Writers {
 		c, err := e.Docker.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
-		if errdefs.IsNotFound(err) || (err == nil && !visualOwned(c.Container.Config.Labels, s.Installation.Policy.Plan)) {
+		switch {
+		case errdefs.IsNotFound(err):
+			err = errors.New("a stopped writer was removed")
+		case err == nil && !visualOwned(c.Container.Config.Labels, s.Installation.Policy.Plan):
 			err = errors.New("stopped writer identity changed")
 		}
-		if err == nil && !c.Container.State.Running {
+		running := err == nil && c.Container.State.Running
+		if running && slices.Contains(s.Unsettled, id) {
+			_, err = e.Docker.ContainerStop(ctx, id, client.ContainerStopOptions{})
+			running = false
+		}
+		if err == nil && !running {
 			_, err = e.Docker.ContainerStart(ctx, id, client.ContainerStartOptions{})
+		}
+		if err != nil && slices.Contains(s.Unsettled, id) {
+			unsettled = append(unsettled, id)
 		}
 		failed = errors.Join(failed, err)
 	}
 	if failed != nil {
+		// A writer started here is settled however the others went, so a later resume doesn't
+		// stop it again.
+		if len(unsettled) != len(s.Unsettled) {
+			s.Unsettled = unsettled
+			failed = errors.Join(failed, e.Journal.saveSchedule(*s))
+		}
 		return failed
 	}
-	s.Writers = nil
+	s.Writers, s.Unsettled, s.WritersDocker = nil, nil, dockerIdentity{}
 	return e.Journal.saveSchedule(*s)
 }
+
 func (e *Engine) dumpFiles(ctx context.Context, s *scheduleState, stage string, m *backup.Manifest) (err error) {
 	defer func() {
-		resume, cancel := resumeContext(ctx, e.Stopping, writerResumeTimeout, writerResumeGrace)
+		resume, cancel := e.cleanupContext(ctx, e.resumeTimeout())
 		defer cancel()
 		err = errors.Join(err, e.resumeBackupWriters(resume, s))
 	}()
@@ -297,7 +319,7 @@ func (e *Engine) dataContainer(ctx context.Context, p backup.Policy, volume, run
 		return "", func() {}, err
 	}
 	cleanup := func() {
-		clean, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		clean, cancel := e.cleanupContext(ctx, 10*time.Second)
 		defer cancel()
 		_, _ = e.Docker.ContainerRemove(clean, created.ID, client.ContainerRemoveOptions{Force: true})
 	}
@@ -376,10 +398,59 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 		return errors.New("unsupported extension version")
 	}
 
+	var settings struct {
+		Server map[string]string `json:"server"`
+		Role   map[string]string `json:"role"`
+	}
+	raw, err = e.pgQuery(ctx, db, a, serverSettingsSQL(a.Postgres.Username))
+	if err != nil || json.Unmarshal(raw, &settings) != nil {
+		return errors.New("cannot read the database's server settings")
+	}
+	m.ServerSettings = map[string]string{}
+	for _, setting := range (domain.PostgresInitdb{}).Settings() {
+		name := setting[0]
+		value, own := settings.Role[name]
+		if !own {
+			if value, ok := settings.Server[name]; ok {
+				m.ServerSettings[name] = value
+			}
+			continue
+		}
+		// A role's setting is kept as it was written. The user's sessions take it as SET would,
+		// whose result is the value as the server shows it, until the transaction ends. One this
+		// session can't take, such as a text search configuration the user's own search_path
+		// finds, or one since dropped, is recorded as written: no initdb gives that, so the
+		// restore's note names it.
+		// inline-sql: reads a managed database's setting, not the platform database.
+		if out, err := e.pgQuery(ctx, db, a, "SELECT pg_catalog.set_config("+quoteLiteral(name)+", "+quoteLiteral(value)+", true)"); err == nil {
+			value = strings.TrimSuffix(string(out), "\n")
+		}
+		m.ServerSettings[name] = value
+	}
 	m.Image = image
 	m.Database = a.Postgres.Database
 	m.Username = a.Postgres.Username
 	return nil
+}
+
+// serverSettingsSQL reads, for each setting of PostgresInitdb.Settings, which a restore's new
+// cluster takes from its own initdb, what the database's user's sessions start with that no dump
+// carries: as role, the user's own role setting, as it was written; and otherwise as server, the
+// server's value, as the maintenance user's session reads it. A value the database's setting, or
+// the user's setting in the database, gives is left out: the dump carries those, and the restore
+// names any it leaves out. The superuser's own role settings, which only it can set, would hide the
+// server's value from its session, which is then left out too. Setting names match in any case.
+func serverSettingsSQL(username string) string {
+	names := make([]string, 0, 7)
+	for _, setting := range (domain.PostgresInitdb{}).Settings() {
+		names = append(names, quoteLiteral(setting[0]))
+	}
+	in := strings.Join(names, ", ")
+	// inline-sql: reads a managed database's settings, not the platform database.
+	return `WITH own AS (SELECT s.setdatabase, pg_catalog.lower(pg_catalog.split_part(c, '=', 1)) AS name, pg_catalog.substr(c, pg_catalog.strpos(c, '=') + 1) AS value FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c WHERE s.setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ` + quoteLiteral(username) + `) AND s.setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())))
+SELECT pg_catalog.json_build_object(
+	'server', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, p.setting), '{}') FROM pg_catalog.pg_settings p WHERE p.name IN (` + in + `) AND p.source NOT IN ('database', 'database user', 'user') AND NOT EXISTS (SELECT FROM own WHERE own.setdatabase <> 0 AND own.name = pg_catalog.lower(p.name))),
+	'role', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, own.value), '{}') FROM own JOIN pg_catalog.pg_settings p ON own.name = pg_catalog.lower(p.name) WHERE own.setdatabase = 0 AND p.name IN (` + in + `) AND NOT EXISTS (SELECT FROM own d WHERE d.setdatabase <> 0 AND d.name = own.name)))`
 }
 
 // superuserObjectsSQL counts the objects in a database, other than an extension's, that only a

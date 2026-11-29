@@ -359,8 +359,7 @@ func eraseDerivedSecretVersions(ctx context.Context, q *db.Queries, a Archive) e
 	ended := db.EraseRecoveredEndedSecretVersionsParams{ErasedAt: a.CreatedAt, WorkspaceID: a.Workspace, Carried: []uuid.UUID{}}
 	var erasures []SecretErasure
 	if h := a.Recovery; h != nil {
-		// The cut is the one baseSelection chose the base's previews by.
-		cut := h.WindowStart.Add(-recoveryFallbackMargin)
+		cut := h.SelectionCut()
 		ended.Cut = &cut
 		for _, e := range h.Environments {
 			ended.Carried = append(ended.Carried, e.Environment)

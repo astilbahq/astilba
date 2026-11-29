@@ -3,13 +3,16 @@ package portability
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
+	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
 	"github.com/google/uuid"
 )
@@ -569,5 +572,39 @@ func withoutVersionTwentyOne(a Archive) {
 			rows = append(rows, row)
 		}
 		a.Tables[table] = rows
+	}
+}
+
+// A workspace has at most domain.MaxServers servers, and the reads that list them read no more, so
+// an archive with more is refused, naming the count, rather than leaving the rest out of the
+// servers list and the alert sweep.
+func TestArchiveRefusesMoreServersThanAWorkspaceHas(t *testing.T) {
+	raw, err := os.ReadFile("testdata/workspace-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := decodeArchive(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Version = ArchiveVersion
+	template := a.Tables["servers"][0]
+	for len(a.Tables["servers"]) < domain.MaxServers {
+		server := maps.Clone(template)
+		server["id"] = jsontext.Value(`"` + uuid.NewString() + `"`)
+		a.Tables["servers"] = append(a.Tables["servers"], server)
+	}
+	raw, _ = stablejson.Marshal(a)
+	if _, err = decodeArchive(raw); err != nil {
+		t.Fatal("an archive with as many servers as a workspace can have was refused", err)
+	}
+	server := maps.Clone(template)
+	server["id"] = jsontext.Value(`"` + uuid.NewString() + `"`)
+	a.Tables["servers"] = append(a.Tables["servers"], server)
+	raw, _ = stablejson.Marshal(a)
+	_, err = decodeArchive(raw)
+	var refusal *domain.Error
+	if !errors.As(err, &refusal) || errors.Is(err, ErrArchive) || refusal.Code != "invalid_input" || !slices.Equal(refusal.Fields, []string{"archive.servers"}) || !strings.Contains(refusal.Message, "101 servers") {
+		t.Fatal("an archive with more servers than a workspace can have was not refused as such", err)
 	}
 }

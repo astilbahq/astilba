@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -213,23 +214,21 @@ func removalRefusingDocker(t *testing.T) *client.Client {
 // refusingDocker is the test host's Docker, except that it refuses the requests refuse picks.
 func refusingDocker(t *testing.T, refuse func(*http.Request) bool) *client.Client {
 	t.Helper()
-	host, err := client.ParseHostURL(os.Getenv("PLAT_APP_DOCKER_HOST"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	daemon := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) { r.Out.URL.Scheme, r.Out.URL.Host = "http", "docker" },
-		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, host.Scheme, host.Host)
-		}},
-	}
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if refuse(r) {
-			http.Error(w, `{"message":"refused"}`, http.StatusInternalServerError)
-			return
-		}
-		daemon.ServeHTTP(w, r)
-	}))
+	return proxiedDocker(t, func(daemon http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if refuse(r) {
+				http.Error(w, `{"message":"refused"}`, http.StatusInternalServerError)
+				return
+			}
+			daemon.ServeHTTP(w, r)
+		})
+	})
+}
+
+// proxiedDocker is the test host's Docker behind the handler serve makes of it.
+func proxiedDocker(t *testing.T, serve func(daemon http.Handler) http.Handler) *client.Client {
+	t.Helper()
+	proxy := httptest.NewServer(serve(dockerDaemon(t)))
 	t.Cleanup(proxy.Close)
 	docker, err := client.New(client.WithHost("tcp://" + proxy.Listener.Addr().String()))
 	if err != nil {
@@ -237,4 +236,45 @@ func refusingDocker(t *testing.T, refuse func(*http.Request) bool) *client.Clien
 	}
 	t.Cleanup(func() { docker.Close() })
 	return docker
+}
+
+// proxiedDockerSocket is proxiedDocker on a Unix socket, as the agent's own Docker is, which the
+// agent needs to find how much space Docker has; see dockerRoot.
+func proxiedDockerSocket(t *testing.T, serve func(daemon http.Handler) http.Handler) *client.Client {
+	t.Helper()
+	// A socket's path is limited to about a hundred bytes, which a test's own directory can pass.
+	dir, err := os.MkdirTemp("", "docker-proxy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "docker.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httptest.Server{Listener: listener, Config: &http.Server{Handler: serve(dockerDaemon(t))}}
+	proxy.Start()
+	t.Cleanup(proxy.Close)
+	docker, err := client.New(client.WithHost("unix://" + socket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { docker.Close() })
+	return docker
+}
+
+// dockerDaemon passes each request it is given on to the disposable daemon.
+func dockerDaemon(t *testing.T) http.Handler {
+	t.Helper()
+	host, err := client.ParseHostURL(os.Getenv("PLAT_APP_DOCKER_HOST"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) { r.Out.URL.Scheme, r.Out.URL.Host = "http", "docker" },
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, host.Scheme, host.Host)
+		}},
+	}
 }
