@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -147,6 +148,8 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 	if err != nil {
 		return err
 	}
+	// The writers are recorded only once the backup has all it records with them.
+	var writers []string
 	for _, v := range list.Items {
 		uses := false
 		for _, m := range v.Mounts {
@@ -175,9 +178,15 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 			return errors.New("undeclared volume user")
 		}
 		if v.State == "running" {
-			s.Writers = append(s.Writers, v.ID)
+			writers = append(writers, v.ID)
 		}
 	}
+	if len(writers) > 0 {
+		if s.WritersDocker, err = e.dockerIdentity(ctx); err != nil {
+			return err
+		}
+	}
+	s.Writers = writers
 	if err = e.Journal.saveSchedule(*s); err != nil {
 		return err
 	}
@@ -221,6 +230,8 @@ func (e *Engine) quiesceFiles(ctx context.Context, s *scheduleState) error {
 // and the writers it hasn't started stay recorded for the agent's next start.
 const writerResumeTimeout = 5 * time.Minute
 
+func (e *Engine) resumeTimeout() time.Duration { return cmp.Or(e.resumeLimit, writerResumeTimeout) }
+
 // resumeBackupWriters starts again each writer s stopped. One that cannot start keeps no
 // other stopped, and all stay recorded until every one runs, so resuming again starts
 // those still stopped.
@@ -234,7 +245,10 @@ func (e *Engine) resumeBackupWriters(ctx context.Context, s *scheduleState) erro
 	unsettled := s.Unsettled[:0:0]
 	for _, id := range s.Writers {
 		c, err := e.Docker.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
-		if errdefs.IsNotFound(err) || (err == nil && !visualOwned(c.Container.Config.Labels, s.Installation.Policy.Plan)) {
+		switch {
+		case errdefs.IsNotFound(err):
+			err = errors.New("a stopped writer was removed")
+		case err == nil && !visualOwned(c.Container.Config.Labels, s.Installation.Policy.Plan):
 			err = errors.New("stopped writer identity changed")
 		}
 		running := err == nil && c.Container.State.Running
@@ -259,12 +273,13 @@ func (e *Engine) resumeBackupWriters(ctx context.Context, s *scheduleState) erro
 		}
 		return failed
 	}
-	s.Writers, s.Unsettled = nil, nil
+	s.Writers, s.Unsettled, s.WritersDocker = nil, nil, dockerIdentity{}
 	return e.Journal.saveSchedule(*s)
 }
+
 func (e *Engine) dumpFiles(ctx context.Context, s *scheduleState, stage string, m *backup.Manifest) (err error) {
 	defer func() {
-		resume, cancel := e.cleanupContext(ctx, writerResumeTimeout)
+		resume, cancel := e.cleanupContext(ctx, e.resumeTimeout())
 		defer cancel()
 		err = errors.Join(err, e.resumeBackupWriters(resume, s))
 	}()

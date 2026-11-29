@@ -6,13 +6,11 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
 	"github.com/astilbahq/astilba/services/platform/internal/deadline"
-	"github.com/astilbahq/astilba/services/platform/internal/execution"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
@@ -23,6 +21,9 @@ type scheduleState struct {
 	Runs         []backup.Run
 	Sequence     int64
 	Writers      []string
+	// WritersDocker is the Docker daemon that stopped Writers. Records made before agents kept
+	// it have none; see settleRemovedWriters.
+	WritersDocker dockerIdentity `json:",omitzero"`
 	// Unsettled are the Writers whose stop the agent sent without seeing it finish, so that
 	// Docker may still be stopping them; see resumeBackupWriters. Agents that don't know it
 	// start only a writer they find stopped, as they always have.
@@ -367,123 +368,6 @@ func (e *Engine) endBackup(parent, ctx context.Context, id uuid.UUID, action str
 	return e.finish(id, "succeeded", backupSucceededNote)
 }
 
-// TickSchedules is independent of management connectivity. It shares the host
-// execution lock with deployments and persists each run before external effects.
-func (e *Engine) TickSchedules(ctx context.Context) error { return e.tickSchedules(ctx, time.Now) }
-func (e *Engine) tickSchedules(ctx context.Context, clock func() time.Time) error {
-	// A schedule due while a command pulls its images runs on a later tick.
-	if !e.lockUnlessLent() {
-		return nil
-	}
-	defer e.mu.Unlock()
-	if held, err := e.Journal.recoveryHeld(); err != nil {
-		return err
-	} else if held {
-		return nil
-	}
-	if blocked, err := e.Journal.hasCrossHostBarrier(); err != nil {
-		return err
-	} else if blocked {
-		return nil
-	}
-	upgrades, err := e.Journal.upgrades()
-	if err != nil {
-		return err
-	}
-	for _, u := range upgrades {
-		if u.Status.Active() {
-			return nil
-		}
-	}
-
-	states, err := e.Journal.scheduleStates()
-	if err != nil {
-		return err
-	}
-	pending, err := e.Journal.Pending()
-	if err != nil {
-		return err
-	}
-	for _, r := range pending {
-		if !execution.Terminal(r.Report.State) {
-			return nil
-		}
-	}
-	blocked := false
-	for i := range states {
-		s := &states[i]
-		if e.settleUnremoved(s) {
-			if err = e.Journal.saveSchedule(*s); err != nil {
-				return err
-			}
-		}
-		if len(s.Writers) > 0 {
-			if err = e.resumeBackupWriters(ctx, s); err != nil {
-				return err
-			}
-		}
-		changed := settleUnstarted(s, clock().UTC())
-		for i := range s.Runs {
-			if s.Runs[i].State == "running" && (s.Unremoved == nil || s.Runs[i].ID != s.Unremoved.Run) {
-				s.Runs[i].State = "needs_attention"
-				s.Runs[i].Note = "The agent restarted during this run. Inspect its resources before authorizing another policy generation."
-				changed = true
-			}
-		}
-		if changed {
-			if err = e.Journal.saveSchedule(*s); err != nil {
-				return err
-			}
-		}
-		blocked = blocked || hasUncertainRun(*s)
-	}
-	if blocked {
-		return nil
-	}
-	sort.Slice(states, func(i, j int) bool { return states[i].Installation.Next.Before(states[j].Installation.Next) })
-	for _, s := range states {
-		now := clock().UTC()
-		p := s.Installation.Policy
-		if p.Coordinated {
-			continue
-		}
-		if p.RequiresQuiescence() {
-			active, err := e.Journal.unit(p.Plan.UnitID)
-			if err != nil {
-				return err
-			}
-			if active.Plan.Specification.HasRemotePlacement() {
-				continue
-			}
-		}
-		if !p.Enabled || hasUncertainRun(s) || s.Installation.Next.IsZero() || now.Before(s.Installation.Next) {
-			continue
-		}
-		at, future, dueErr := p.Schedule.Due(s.Installation.Next, now)
-		if dueErr != nil {
-			return dueErr
-		}
-		s.Installation.Next = future
-		if p.Method == "container-job" && now.Sub(at) > time.Minute {
-			end := now
-			if err = trimRunHistory(&s, 127); err != nil {
-				return err
-			}
-			s.Runs = append(s.Runs, backup.Run{ID: backup.RunID(p, at), PolicyID: p.ID, Generation: p.Generation, ScheduledAt: at, StartedAt: now, FinishedAt: &end, State: "skipped", Note: "Missed container job skipped; no external effects were replayed."})
-			if err = e.Journal.saveSchedule(s); err != nil {
-				return err
-			}
-			continue
-		}
-		if err = e.runScheduled(ctx, &s, at, backup.RunID(p, at), "", uuid.Nil); err != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if hasUncertainRun(s) {
-			return nil
-		}
-	}
-	return nil
-}
 func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Time, id uuid.UUID, snapshot string, target uuid.UUID) error {
 	// A run the agent stopped before its first effect is failed before another can take its mark.
 	settleUnstarted(s, time.Now().UTC())
