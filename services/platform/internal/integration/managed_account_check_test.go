@@ -292,10 +292,12 @@ func TestAnUnreportedClaimLapsesAfterItsLease(t *testing.T) {
 	// Its last report is stamped later than the claim, as it is once the clock has stepped back.
 	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '11 minutes',check_claim=check_claim+1,reported_at=now()+interval '1 hour' WHERE id=$1`, k.account.Id)
 	lapsed := reported()
-	runJob(t, k.f, accountCheck{})
-	if reported().Equal(lapsed) {
-		t.Fatal("a lapsed claim wasn't checked again")
-	}
+	// Another pass, such as the one the workers run at start, may claim the account before this
+	// one, which then finds nothing due and finishes while that check is still under way.
+	waitFor(t, "a lapsed claim wasn't checked again", 30*time.Second, func() bool {
+		runJob(t, k.f, accountCheck{})
+		return !reported().Equal(lapsed)
+	})
 	if got := storageAccountNow(t, k.b, k.base); got.Checking || got.CheckError != nil {
 		t.Fatalf("the account checked again shows %+v", got)
 	}
@@ -466,6 +468,10 @@ func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	k := newKeysFixture(t)
 	k.idle(t)
 	ctx := context.Background()
+	// The claims below are made by hand, so no pass may claim the account between them.
+	if err := k.f.execution.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
 	q := k.f.st.Queries
 	id := k.account.Id
 	exec := func(sql string) {
