@@ -417,7 +417,7 @@ func (e *Engine) resetClusterFiles(ctx context.Context, p backup.Policy, run, ta
 		return err
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cleanup, cancel := e.cleanupContext(ctx, 30*time.Second)
 		defer cancel()
 		_, _ = e.Docker.ContainerRemove(cleanup, created.ID, client.ContainerRemoveOptions{Force: true})
 	}()

@@ -24,7 +24,8 @@ import (
 func routeProbeName(server string) string { return "astilba-route-probe-" + server }
 
 // routeProbeCleanup bounds creating and removing a probe container outside its round, and
-// waiting for Docker to finish removing one.
+// waiting for Docker to finish removing one. Once the agent is asked to stop, they share its
+// stop budget instead, and the server's next round removes a probe they leave.
 const routeProbeCleanup = 30 * time.Second
 
 // routeProbeScript sends each probe in turn as the proxy does, once and reading no body,
@@ -73,8 +74,7 @@ func (e *Engine) runProbes(ctx context.Context, probes []string, mode string) (f
 		return nil, nil, err
 	}
 	server := cfg.ServerID.String()
-	cleanup := context.WithoutCancel(ctx)
-	if err = e.removeRouteProbe(ctx, cleanup, server); err != nil {
+	if err = e.removeRouteProbe(ctx, server); err != nil {
 		return nil, nil, err
 	}
 	// The create below outlasts ctx, so a round that ctx ended while it removed a leftover
@@ -87,7 +87,7 @@ func (e *Engine) runProbes(ctx context.Context, probes []string, mode string) (f
 	// never takes one that never started, so a round that ctx ended mid-create would leave
 	// its probe behind. The create outlasts ctx so that the round learns what to remove. One
 	// that outlasts even its bound is removed by the server's next round.
-	create, stopCreate := context.WithTimeout(cleanup, routeProbeCleanup)
+	create, stopCreate := e.cleanupContext(ctx, routeProbeCleanup)
 	created, err := e.Docker.ContainerCreate(create, client.ContainerCreateOptions{
 		Name: routeProbeName(server),
 		Config: &container.Config{
@@ -112,7 +112,7 @@ func (e *Engine) runProbes(ctx context.Context, probes []string, mode string) (f
 		return nil, nil, err
 	}
 	defer func() {
-		remove, cancel := context.WithTimeout(cleanup, routeProbeCleanup)
+		remove, cancel := e.cleanupContext(ctx, routeProbeCleanup)
 		defer cancel()
 		if removeErr := e.removeProbe(remove, created.ID); removeErr != nil && err == nil {
 			err = removeErr
@@ -188,7 +188,7 @@ func (e *Engine) runProbes(ctx context.Context, probes []string, mode string) (f
 
 // removeRouteProbe removes the probe container an interrupted round of server left, if it
 // is one. A container under its name that is not server's probe stays, and no round runs.
-func (e *Engine) removeRouteProbe(ctx, cleanup context.Context, server string) error {
+func (e *Engine) removeRouteProbe(ctx context.Context, server string) error {
 	v, err := e.Docker.ContainerInspect(ctx, routeProbeName(server), client.ContainerInspectOptions{})
 	if errdefs.IsNotFound(err) {
 		return nil
@@ -199,7 +199,7 @@ func (e *Engine) removeRouteProbe(ctx, cleanup context.Context, server string) e
 	if v.Container.Config.Labels[labelServer] != server || v.Container.Config.Labels[labelKind] != "route-probe-v1" {
 		return errors.New("route probe ownership conflict")
 	}
-	remove, cancel := context.WithTimeout(cleanup, routeProbeCleanup)
+	remove, cancel := e.cleanupContext(ctx, routeProbeCleanup)
 	defer cancel()
 	return e.removeProbe(remove, v.Container.ID)
 }

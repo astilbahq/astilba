@@ -213,6 +213,20 @@ func removalRefusingDocker(t *testing.T) *client.Client {
 // refusingDocker is the test host's Docker, except that it refuses the requests refuse picks.
 func refusingDocker(t *testing.T, refuse func(*http.Request) bool) *client.Client {
 	t.Helper()
+	return proxiedDocker(t, func(daemon http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if refuse(r) {
+				http.Error(w, `{"message":"refused"}`, http.StatusInternalServerError)
+				return
+			}
+			daemon.ServeHTTP(w, r)
+		})
+	})
+}
+
+// proxiedDocker is the test host's Docker behind the handler serve makes of it.
+func proxiedDocker(t *testing.T, serve func(daemon http.Handler) http.Handler) *client.Client {
+	t.Helper()
 	host, err := client.ParseHostURL(os.Getenv("PLAT_APP_DOCKER_HOST"))
 	if err != nil {
 		t.Fatal(err)
@@ -223,13 +237,7 @@ func refusingDocker(t *testing.T, refuse func(*http.Request) bool) *client.Clien
 			return (&net.Dialer{}).DialContext(ctx, host.Scheme, host.Host)
 		}},
 	}
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if refuse(r) {
-			http.Error(w, `{"message":"refused"}`, http.StatusInternalServerError)
-			return
-		}
-		daemon.ServeHTTP(w, r)
-	}))
+	proxy := httptest.NewServer(serve(daemon))
 	t.Cleanup(proxy.Close)
 	docker, err := client.New(client.WithHost("tcp://" + proxy.Listener.Addr().String()))
 	if err != nil {

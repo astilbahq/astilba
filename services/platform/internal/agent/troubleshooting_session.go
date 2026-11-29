@@ -297,7 +297,7 @@ func (e *Engine) runShell(ctx context.Context, conn *websocket.Conn, offer api.A
 	}
 	// Cleanup uses its own context: it must run when the agent is stopping too.
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cleanup, cancel := e.cleanupContext(context.Background(), 30*time.Second)
 		defer cancel()
 		if _, err := e.endShell(cleanup, record); err != nil {
 			slog.Error("terminal session cleanup failed", "session", offer.SessionId, "error", err)

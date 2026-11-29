@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,6 +119,59 @@ func TestResolveRunSettlesARestoreLeftToInspect(t *testing.T) {
 	}
 	r, err = j.Record(c.Id)
 	if err != nil || r.Report.State != "failed" || r.Report.Note != resolvedRunNote {
+		t.Fatalf("ended %s: %s %v", r.Report.State, r.Report.Note, err)
+	}
+}
+
+// PLAT-630. A restore that failed after its first effect, and that the agent stopped while removing
+// its containers, is settled at the agent's next start with the cause it failed for, not the one an
+// interrupted restore has: a refused database warns that its server may have been compromised.
+func TestRestoreStoppedWhileRemovingItsContainersKeepsItsCause(t *testing.T) {
+	j, plan := testVisualJournal(t)
+	var gone atomic.Bool
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/containers/json") {
+			if gone.Load() {
+				_, _ = w.Write([]byte(`[]`))
+			} else {
+				_, _ = w.Write([]byte(`[{"Id":"left","Names":["/left"],"State":"exited"}]`))
+			}
+			return
+		}
+		w.WriteHeader(404)
+		_, _ = w.Write([]byte(`{"message":"absent"}`))
+	}))
+	defer daemon.Close()
+	docker, err := client.New(client.WithHost(daemon.URL), client.WithAPIVersion("1.54"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer docker.Close()
+	asked, stop := context.WithCancel(context.Background())
+	stop()
+	e := &Engine{Journal: j, Docker: docker, Stop: NewStop(asked, time.Minute)}
+	c, v := recoveryCommand(t, plan, nil)
+	if _, err = j.Accept(c); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.checkpoint(c.Id, recoveryEffect); err != nil {
+		t.Fatal(err)
+	}
+	const cause = "The restored database was refused, so the server it was backed up from may have been compromised."
+	if err = e.settleRecovery(c.Id, v.Installation.Policy, v.RunID, cause); !errors.Is(err, errStopping) {
+		t.Fatal("a restore the agent stopped while removing its containers ended with ", err)
+	}
+	if r, err := j.Record(c.Id); err != nil || r.Report.State != "running" {
+		t.Fatalf("the stopped restore was settled as %s: %s %v", r.Report.State, r.Report.Note, err)
+	}
+	// The agent starts again, and its containers are gone.
+	gone.Store(true)
+	e.Stop = NewStop(context.Background(), StopBudget)
+	if err = e.Execute(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := j.Record(c.Id); err != nil || r.Report.State != "failed" || !strings.HasPrefix(r.Report.Note, cause) {
 		t.Fatalf("ended %s: %s %v", r.Report.State, r.Report.Note, err)
 	}
 }

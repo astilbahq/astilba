@@ -481,7 +481,12 @@ func (e *Engine) crossHostProbe(ctx context.Context, c api.ExecutionCommand, p d
 	if err != nil {
 		return err
 	}
-	defer e.Docker.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+	defer func() {
+		// The command's next execution removes a probe this leaves.
+		cleanup, cancel := e.cleanupContext(ctx, probeCleanup)
+		defer cancel()
+		_, _ = e.Docker.ContainerRemove(cleanup, created.ID, client.ContainerRemoveOptions{Force: true})
+	}()
 	if _, err = e.Docker.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return err
 	}
