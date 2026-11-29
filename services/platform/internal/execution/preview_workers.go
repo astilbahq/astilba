@@ -309,8 +309,9 @@ func (w *previewWorker) work(ctx context.Context, git *gitAnswers, copyKeys *pas
 	return tx.Commit(ctx)
 }
 func (s *Service) previewState(ctx context.Context, tx pgx.Tx, id uuid.UUID, state, note string, delay time.Duration) error {
-	// A deletion ends whatever replaced a preview released by revocation.
-	_, err := tx.Exec(ctx, "UPDATE preview_requests SET state=$2,note=$3,released_by_revocation=released_by_revocation AND $2<>'deleted',updated_at=now(),next_check_at=now()+$4::interval WHERE id=$1", id, state, note, delay.String())
+	// Deleting an open request ends whatever replaced a preview released by revocation. A request
+	// already deleted keeps its release, which a request revocation released marks until it comes back.
+	_, err := tx.Exec(ctx, "UPDATE preview_requests SET state=$2,note=$3,released_by_revocation=released_by_revocation AND ($2<>'deleted' OR state='deleted'),updated_at=now(),next_check_at=now()+$4::interval WHERE id=$1", id, state, note, delay.String())
 	return err
 }
 func (s *Service) cancelPreviewEnvironment(ctx context.Context, tx pgx.Tx, ws uuid.UUID, env *uuid.UUID) error {

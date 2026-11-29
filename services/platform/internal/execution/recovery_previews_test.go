@@ -8,25 +8,39 @@ import (
 )
 
 func previewRequestRow(id uuid.UUID, generation int64, env *uuid.UUID, state string) portability.Row {
-	return appliedTestRow(map[string]any{"id": id, "generation": generation, "environment_id": env, "state": state})
+	return appliedTestRow(map[string]any{"id": id, "generation": generation, "environment_id": env, "state": state, "released_by_revocation": false})
+}
+
+// revocationReleasedRow is a request revoking its preview's host released.
+func revocationReleasedRow(id uuid.UUID, generation int64, env *uuid.UUID) portability.Row {
+	row := previewRequestRow(id, generation, env, "deleted")
+	recoverySet(row, "note", revokedPreviewNote)
+	recoverySet(row, "released_by_revocation", true)
+	return row
 }
 
 // A request's generation advances when it is allocated an environment, which it holds until it is
 // deleted and gives up only when it comes back, so the copy further along wins whichever side has it.
+// Of two copies holding it deleted, one its host's revocation released wins, so its note telling the
+// owner to rotate the preview's secrets survives a cleanup the revoked host confirmed.
 func TestRecoveryKeepsThePreviewRequestFurtherAlong(t *testing.T) {
 	id, e, f := uuid.New(), uuid.New(), uuid.New()
 	for name, change := range map[string]struct {
 		prior, incoming portability.Row
 		takesIncoming   bool
 	}{
-		"deleted in the checkpoint":     {previewRequestRow(id, 1, &e, "ready"), previewRequestRow(id, 1, &e, "deleted"), true},
-		"deleted in the database":       {previewRequestRow(id, 1, &e, "deleted"), previewRequestRow(id, 1, &e, "ready"), false},
-		"reopened in the checkpoint":    {previewRequestRow(id, 1, &e, "ready"), previewRequestRow(id, 1, nil, "pending"), true},
-		"reopened in the database":      {previewRequestRow(id, 1, nil, "pending"), previewRequestRow(id, 1, &e, "deleted"), false},
-		"reallocated in the checkpoint": {previewRequestRow(id, 1, &e, "deleted"), previewRequestRow(id, 2, &f, "ready"), true},
-		"reallocated in the database":   {previewRequestRow(id, 2, &f, "ready"), previewRequestRow(id, 1, &e, "deleted"), false},
-		"open on both sides":            {previewRequestRow(id, 1, &e, "blocked"), previewRequestRow(id, 1, &e, "ready"), false},
-		"never allocated":               {previewRequestRow(id, 0, nil, "pending"), previewRequestRow(id, 0, nil, "deleted"), false},
+		"deleted in the checkpoint":                {previewRequestRow(id, 1, &e, "ready"), previewRequestRow(id, 1, &e, "deleted"), true},
+		"deleted in the database":                  {previewRequestRow(id, 1, &e, "deleted"), previewRequestRow(id, 1, &e, "ready"), false},
+		"reopened in the checkpoint":               {previewRequestRow(id, 1, &e, "ready"), previewRequestRow(id, 1, nil, "pending"), true},
+		"reopened in the database":                 {previewRequestRow(id, 1, nil, "pending"), previewRequestRow(id, 1, &e, "deleted"), false},
+		"reallocated in the checkpoint":            {previewRequestRow(id, 1, &e, "deleted"), previewRequestRow(id, 2, &f, "ready"), true},
+		"reallocated in the database":              {previewRequestRow(id, 2, &f, "ready"), previewRequestRow(id, 1, &e, "deleted"), false},
+		"open on both sides":                       {previewRequestRow(id, 1, &e, "blocked"), previewRequestRow(id, 1, &e, "ready"), false},
+		"never allocated":                          {previewRequestRow(id, 0, nil, "pending"), previewRequestRow(id, 0, nil, "deleted"), false},
+		"released by revocation in the checkpoint": {previewRequestRow(id, 1, &e, "deleted"), revocationReleasedRow(id, 1, &e), true},
+		"released by revocation in the database":   {revocationReleasedRow(id, 1, &e), previewRequestRow(id, 1, &e, "deleted"), false},
+		"released by revocation on both sides":     {revocationReleasedRow(id, 1, &e), revocationReleasedRow(id, 1, &e), false},
+		"revocation released an older generation":  {previewRequestRow(id, 2, &f, "deleted"), revocationReleasedRow(id, 1, &e), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			selected, err := recoveryPreviewRequestKnowledge(change.prior, change.incoming)
