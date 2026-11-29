@@ -420,6 +420,22 @@ func TestAKeyBroughtDueDuringAClaimKeepsItsTurn(t *testing.T) {
 
 // claimKeyInstall claims as the key sweep does, in q's transaction: the readiest turn, then its
 // workspace's key due longest.
+// holdDestination holds a destination as a write does, until the returned func is called, so a
+// re-mint look skips it and leaves its wakes.
+func holdDestination(t *testing.T, k *keysFixture, destination uuid.UUID) func() {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `SELECT FROM backup_destinations WHERE id=$1 FOR UPDATE`, destination); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	return func() { tx.Rollback(ctx) }
+}
+
 func claimKeyInstall(ctx context.Context, q *db.Queries) (uuid.UUID, *uuid.UUID, error) {
 	ws, err := q.TakeKeyInstallTurn(ctx, []uuid.UUID{})
 	if err != nil {
@@ -586,8 +602,9 @@ func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
 	}
 	k.run(t, keySweep{})
 	parked(90)
-	// However often its writes wake it, the destination keeps only its earliest wake. The writes
-	// are made directly, since the API's would queue passes that could look at it first.
+	// However often its writes wake it, the destination keeps only its earliest wake. A write
+	// holds the destination meanwhile, so a pass that runs looks past it and leaves its wakes.
+	held := holdDestination(t, k, d.Id)
 	for _, days := range []int{31, 30, 31, 30} {
 		k.exec(t, `UPDATE backup_storage_accounts SET key_rotation_days=$2 WHERE workspace_id=$1`, k.ws, days)
 	}
@@ -596,6 +613,7 @@ func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
 	if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*),bool_and(wake_at <= clock_timestamp()) FROM backup_remint_wakes WHERE destination_id=$1`, d.Id).Scan(&wakes, &woken); err != nil || wakes != 1 || !woken {
 		t.Fatalf("the destination has %d wakes, woken %v, want one now: %v", wakes, woken, err)
 	}
+	held()
 	k.run(t, keySweep{})
 	parked(30)
 	k.b.call("PUT", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/key-rotation", map[string]int{"keyRotationDays": 60}, 200, nil)
@@ -619,9 +637,11 @@ func TestAnOpenRevocationDoesntHoldUpTheExpiredMintLatch(t *testing.T) {
 		FROM backup_storage_keys k WHERE k.id=$1 RETURNING id`, d.Keys[0].Id).Scan(&expired); err != nil {
 		t.Fatal(err)
 	}
-	// The destination isn't woken, so only the latch's and the revocation's wakes can wake it.
+	// The destination isn't woken, so only the latch's and the revocation's wakes can wake it, and a
+	// write holds it, so a pass that runs looks past it and leaves them.
 	k.exec(t, `DELETE FROM backup_remint_wakes WHERE destination_id=$1`, d.Id)
 	k.exec(t, `UPDATE backup_remint_turns SET ready_at=clock_timestamp() + interval '1 day' WHERE workspace_id=$1`, k.ws)
+	defer holdDestination(t, k, d.Id)()
 	revocation, err := k.f.st.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
