@@ -1,0 +1,81 @@
+package execution
+
+import (
+	"context"
+
+	db "github.com/astilbahq/astilba/services/platform/db/generated"
+	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+)
+
+// Some jobs run as one at a time, and work asks for them to run now rather than at their next
+// periodic pass: the key sweep, the account check and a destination's re-mint. River's uniqueness
+// must count running jobs, so a job asked for while the same job runs is taken for that one. A
+// request that commits after the running job's last read would then wait for the next pass, and
+// the owner's action would seem to do nothing.
+//
+// So work records a request, in its own transaction, as well as inserting the job. A job takes the
+// requests for it as it starts, since the work it then does answers them. It completes in a
+// transaction that first marks it completed, then asks for itself again if a request has come in
+// since. River inserts a job that is already there by locking that job's row, and holds the lock
+// until the request's transaction ends, so marking the job completed waits for any request taken
+// for it: once it can, that request has committed and the read after it sees it. A request that
+// comes after the job is marked completed finds no unique job to be taken for and inserts its own.
+//
+// A job that fails isn't asked for again here: it either retries, which answers the requests
+// taken for it, or, as a re-mint does, leaves them to the next claim.
+
+// requestedJob is a job that work asks for. requestSubject names what one job of its kind is for,
+// so that requests for one destination's re-mint don't keep another's asked for, or is "" for a
+// kind that runs as one.
+type requestedJob interface {
+	river.JobArgs
+	requestSubject() string
+}
+
+// requestJob asks for args' job to run now, in tx, inserting it with opts.
+func (s *Service) requestJob(ctx context.Context, tx pgx.Tx, args requestedJob, opts *river.InsertOpts) error {
+	if s.Queue == nil {
+		return nil
+	}
+	if err := db.New(tx).InsertJobRequest(ctx, db.InsertJobRequestParams{Kind: args.Kind(), Subject: args.requestSubject()}); err != nil {
+		return err
+	}
+	_, err := s.Queue.InsertTx(ctx, tx, args, opts)
+	return err
+}
+
+// runRequested runs work as job, which was inserted with opts, and completes it, asking for it
+// again if it was asked for while work ran.
+func runRequested[T requestedJob](ctx context.Context, s *Service, job *river.Job[T], opts *river.InsertOpts, work func(context.Context) error) error {
+	request := db.TakeJobRequestsParams{Kind: job.Args.Kind(), Subject: job.Args.requestSubject()}
+	if err := s.Store.Queries.TakeJobRequests(ctx, request); err != nil {
+		return err
+	}
+	if err := work(ctx); err != nil {
+		return err
+	}
+	// The work is done, so its outcome is kept even once the job's time is up.
+	done := context.WithoutCancel(ctx)
+	tx, err := s.Store.Pool.BeginTx(done, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(done)
+	// Marking the job completed comes first: it waits for any request taken for the job, and
+	// each statement after it reads what has committed by then.
+	if _, err = river.JobCompleteTx[*riverpgxv5.Driver](done, tx, job); err != nil {
+		return err
+	}
+	asked, err := db.New(tx).JobRequested(done, db.JobRequestedParams(request))
+	if err != nil {
+		return err
+	}
+	if asked {
+		if _, err = s.Queue.InsertTx(done, tx, job.Args, opts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(done)
+}

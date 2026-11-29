@@ -885,6 +885,35 @@ func (q *Queries) LatchServerBackupStorageKeys(ctx context.Context, arg LatchSer
 	return items, nil
 }
 
+const latchSupersededServerKey = `-- name: LatchSupersededServerKey :execrows
+UPDATE backup_storage_keys k SET state='revoking',last_error='superseded',next_attempt_at=clock_timestamp()
+WHERE k.workspace_id = $1 AND k.id = $2 AND k.purpose = 'server' AND k.state = 'active'
+    AND EXISTS(SELECT 1 FROM (SELECT n.id,n.installs FROM backup_storage_keys n
+            WHERE n.workspace_id = k.workspace_id AND n.destination_id = k.destination_id AND n.purpose = 'server' AND n.state = 'active'
+            ORDER BY n.activated_at DESC,n.id DESC LIMIT 1) n
+        WHERE n.id <> k.id
+            AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
+                JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid
+                JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
+                WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'))
+`
+
+type LatchSupersededServerKeyParams struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// A key SupersededServerKeys listed, latched as superseded only if it still is by that rule, read
+// again in the key's workspace's turn. The listing is read outside it, so meanwhile the newest key
+// may have been latched, or a policy restored that hasn't installed it, and the key stays active.
+func (q *Queries) LatchSupersededServerKey(ctx context.Context, arg LatchSupersededServerKeyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, latchSupersededServerKey, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const listBackupStorageAccounts = `-- name: ListBackupStorageAccounts :many
 SELECT id,name,aws_account,admin_arn,boundary,generation,peers,key_rotation_days,reported_at,check_error,report,created_at,
     (checked_at IS NULL OR ((reported_at IS NULL OR reported_at < checked_at) AND checked_at > clock_timestamp() - interval '10 minutes'))::bool AS checking
@@ -967,14 +996,14 @@ func (q *Queries) ManagedBackupDestination(ctx context.Context, arg ManagedBacku
 }
 
 const pendingKeyInstalls = `-- name: PendingKeyInstalls :many
-SELECT k.workspace_id,k.id AS key_id,k.install_attempts,p.id AS policy_id,p.environment_id,(p.configuration->>'generation')::bigint AS generation
+SELECT k.workspace_id,k.id AS key_id,k.install_attempts,p.id AS policy_id,p.environment_id,(i->>'generation')::bigint AS generation
 FROM backup_storage_keys k
-JOIN backup_policies p ON p.workspace_id = k.workspace_id
-    AND k.installs @> jsonb_build_array(jsonb_build_object('policy', p.id::text, 'generation', (p.configuration->>'generation')::bigint))
+CROSS JOIN LATERAL jsonb_array_elements(k.installs) i
+JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid AND p.configuration->'generation' = i->'generation'
 JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state = 'active'
 WHERE k.purpose = 'server' AND k.state = 'active' AND jsonb_array_length(k.installs) > 0
     AND (k.install_next_at IS NULL OR k.install_next_at <= clock_timestamp())
-    AND COALESCE((p.status->>'generation')::bigint,0) < (p.configuration->>'generation')::bigint
+    AND COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation'
 ORDER BY k.install_next_at NULLS FIRST,k.id,p.id
 LIMIT 20
 `
@@ -992,6 +1021,10 @@ type PendingKeyInstallsRow struct {
 // that their server hasn't installed yet, still at the generation the re-mint wrote, for keys whose
 // installs are due. A later owner's save installs the key too, so it ends the wait. Each pass moves
 // the keys it looks at on, so keys whose installs keep failing can't hold the head of the scan.
+// The generations are read from the key's installs, which import checks, and a policy's own are
+// compared with them as JSON rather than cast, a reported one that isn't a number counting as none,
+// so a malformed policy in one workspace leaves only itself out or pending instead of failing the
+// statement for every workspace.
 func (q *Queries) PendingKeyInstalls(ctx context.Context) ([]PendingKeyInstallsRow, error) {
 	rows, err := q.db.Query(ctx, pendingKeyInstalls)
 	if err != nil {
@@ -1397,7 +1430,7 @@ WHERE k.purpose = 'server' AND k.state = 'active' AND n.id <> k.id
     AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(n.installs) i
         JOIN backup_policies p ON p.workspace_id = k.workspace_id AND p.id = (i->>'policy')::uuid
         JOIN environments e ON e.workspace_id = p.workspace_id AND e.id = p.environment_id AND e.state IN ('active','retiring')
-        WHERE COALESCE((p.status->>'generation')::bigint,0) < (i->>'generation')::bigint)
+        WHERE COALESCE(CASE WHEN jsonb_typeof(p.status->'generation') = 'number' THEN p.status->'generation' END,'0'::jsonb) < i->'generation')
 ORDER BY k.workspace_id,k.id
 LIMIT 1000
 `
@@ -1411,7 +1444,10 @@ type SupersededServerKeysRow struct {
 // their holder. The holder reports every policy generation the newest key's installs carry, or the
 // policy is gone or in an environment whose retirement removed its schedules from the host
 // (retired, purging or purged), so it uses no key. A retired environment restored later installs
-// its policy at that generation, which carries the newest key.
+// its policy at that generation, which carries the newest key. A policy's reported generation is
+// compared as JSON rather than cast, and one that isn't a number counts as none reported, so a
+// malformed one leaves only its own key active instead of failing the statement for every
+// workspace. LatchSupersededServerKey reads the same rule again.
 func (q *Queries) SupersededServerKeys(ctx context.Context) ([]SupersededServerKeysRow, error) {
 	rows, err := q.db.Query(ctx, supersededServerKeys)
 	if err != nil {
