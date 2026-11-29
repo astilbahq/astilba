@@ -25,11 +25,11 @@ import (
 
 // restoreSnapshot restores a snapshot from this server's own policy catalogue into a new volume,
 // once the snapshot's manifest matches the one its upload recorded.
-// It returns the database settings it left out of the restored database.
-func (e *Engine) restoreSnapshot(ctx context.Context, s *scheduleState, r *backup.Run) ([]clusterSetting, error) {
+// It returns what the restore's note says the restored database lacks.
+func (e *Engine) restoreSnapshot(ctx context.Context, s *scheduleState, r *backup.Run) (string, error) {
 	in := &s.Installation
 	if in.Policy.Method == "container-job" || !backup.SnapshotID(r.Snapshot) || r.TargetID == uuid.Nil {
-		return nil, errors.New("invalid restore")
+		return "", errors.New("invalid restore")
 	}
 	var original *backup.Run
 	for i := range s.Runs {
@@ -40,52 +40,52 @@ func (e *Engine) restoreSnapshot(ctx context.Context, s *scheduleState, r *backu
 		}
 	}
 	if original == nil {
-		return nil, errors.New("snapshot not in successful policy catalogue")
+		return "", errors.New("snapshot not in successful policy catalogue")
 	}
 	m := *original.Manifest
 	if m.Recipe != backup.Recipe || m.PolicyID != in.Policy.ID || m.ResourceID != in.Policy.ResourceID || m.Method != in.Policy.Method || m.Bytes <= 0 || m.Bytes > 1<<40 || !backup.SnapshotID(m.SHA256) {
-		return nil, errors.New("invalid backup manifest")
+		return "", errors.New("invalid backup manifest")
 	}
 	// A backup the database's release cannot restore, such as one from another major, is refused
 	// with its reason before anything on the host is touched.
 	if m.Method == "postgres-logical" {
 		if _, err := backup.RestoreRelease(in.Policy, m); err != nil {
-			return nil, restoreRefusal(err.Error())
+			return "", restoreRefusal(err.Error())
 		}
 	}
 	if err := e.checkRestoreOwnership(ctx, in.Policy); err != nil {
-		return nil, err
+		return "", err
 	}
 	credential := ""
 	if m.Method == "postgres-logical" {
 		var err error
 		if credential, err = e.databaseCredential(ctx, in.Policy); err != nil {
-			return nil, restoreRefusal("this server's database is not running as the deployment describes")
+			return "", restoreRefusal("this server's database is not running as the deployment describes")
 		}
 	}
 	if err := e.beginEffects(ctx, s, r); err != nil {
-		return nil, err
+		return "", err
 	}
 	if err := e.prepareRepository(ctx, in, false); err != nil {
-		return nil, err
+		return "", err
 	}
 	stored, archive, err := e.snapshotManifest(ctx, *in, r.Snapshot)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if backup.Hash(stored) != original.ManifestHash {
-		return nil, errors.New("snapshot manifest differs from the uploaded record")
+		return "", errors.New("snapshot manifest differs from the uploaded record")
 	}
-	cleared, release, err := e.restoreArchive(ctx, *in, r.ID, r.TargetID, r.Snapshot, archive, stored, credential, func() error { return nil })
+	note, release, err := e.restoreArchive(ctx, *in, r.ID, r.TargetID, r.Snapshot, archive, stored, credential, func() error { return nil })
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	r.Manifest = &stored
 	r.ManifestHash = backup.Hash(stored)
 	r.RestoreImage = release.Image
 	r.RestoreRoles = restoredRoles(release)
 	r.Verified = true
-	return cleared, nil
+	return note, nil
 }
 
 // restoreRefusal is a check that stopped a restore before it created anything. Its text says which.
@@ -163,66 +163,68 @@ func (e *Engine) snapshotManifest(ctx context.Context, in backup.Installation, s
 // is called once it matches m, just before the volume is created, which is the restore's first
 // effect outside the journal and its staging directory. The restored data is read back and compared
 // with the archive before it returns. A logical restore runs in the database's own release, which
-// it returns, and the target is recorded as written by that release.
-func (e *Engine) restoreArchive(ctx context.Context, in backup.Installation, run, target uuid.UUID, snapshot, archive string, m backup.Manifest, credential string, begin func() error) ([]clusterSetting, domain.PostgresRelease, error) {
+// it returns, and the target is recorded as written by that release. It also returns what the
+// restore's note says the restored database lacks: database settings its user can't choose, and the
+// settings this server gives other values than the backed-up database's user had.
+func (e *Engine) restoreArchive(ctx context.Context, in backup.Installation, run, target uuid.UUID, snapshot, archive string, m backup.Manifest, credential string, begin func() error) (string, domain.PostgresRelease, error) {
 	// Reserve headroom for the downloaded archive and expanded database, retaining
 	// both old and new volumes. Refuse unknown capacity rather than assuming room.
 	if freeBytes(e.Journal.dir) < m.Bytes*2+256<<20 || dockerFreeBytes(ctx, e.Docker) < m.Bytes*4+256<<20 {
-		return nil, domain.PostgresRelease{}, restoreRefusal("insufficient restore capacity")
+		return "", domain.PostgresRelease{}, restoreRefusal("insufficient restore capacity")
 	}
 	var release domain.PostgresRelease
 	if m.Method == "postgres-logical" {
 		if _, err := postgresRecipe(in.Policy, m); err != nil {
-			return nil, domain.PostgresRelease{}, restoreRefusal("the snapshot's database is not the one this deployment runs")
+			return "", domain.PostgresRelease{}, restoreRefusal("the snapshot's database is not the one this deployment runs")
 		}
 		var err error
 		if release, err = backup.RestoreRelease(in.Policy, m); err != nil {
-			return nil, domain.PostgresRelease{}, restoreRefusal(err.Error())
+			return "", domain.PostgresRelease{}, restoreRefusal(err.Error())
 		}
 		if _, err = restoreRoles(m); err != nil {
-			return nil, domain.PostgresRelease{}, err
+			return "", domain.PostgresRelease{}, err
 		}
 		if credential == "" {
-			return nil, domain.PostgresRelease{}, restoreRefusal("this server's database is not running as the deployment describes")
+			return "", domain.PostgresRelease{}, restoreRefusal("this server's database is not running as the deployment describes")
 		}
 	}
 	// A volume the deployment declares would be adopted by it, unreviewed, if a restore created it.
 	if slices.ContainsFunc(in.Policy.Plan.Specification.Volumes, func(v domain.Volume) bool { return v.ID == target }) {
-		return nil, domain.PostgresRelease{}, restoreRefusal("restore target must be a new volume")
+		return "", domain.PostgresRelease{}, restoreRefusal("restore target must be a new volume")
 	}
 	if _, err := e.Docker.VolumeInspect(ctx, deployment.VolumeName(target), client.VolumeInspectOptions{}); !errdefs.IsNotFound(err) {
-		return nil, domain.PostgresRelease{}, restoreRefusal("restore target must be absent")
+		return "", domain.PostgresRelease{}, restoreRefusal("restore target must be absent")
 	}
 	stage, err := e.Journal.scratchDir(scratchRestoreStage)
 	if err != nil {
-		return nil, domain.PostgresRelease{}, err
+		return "", domain.PostgresRelease{}, err
 	}
 	defer os.RemoveAll(stage)
 	file := filepath.Join(stage, archiveName(m.Method))
 	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return nil, domain.PostgresRelease{}, err
+		return "", domain.PostgresRelease{}, err
 	}
 	capped := &cappedWriter{w: f, left: m.Bytes}
 	err = errors.Join(e.resticTo(ctx, in, stage, capped, "dump", snapshot, archive), f.Close())
 	if capped.over {
-		return nil, domain.PostgresRelease{}, restoreRefusal("snapshot archive is larger than its manifest says")
+		return "", domain.PostgresRelease{}, restoreRefusal("snapshot archive is larger than its manifest says")
 	}
 	if err != nil {
-		return nil, domain.PostgresRelease{}, err
+		return "", domain.PostgresRelease{}, err
 	}
 	checked := m
 	if err = checksumFile(file, &checked); err != nil || checked.Bytes != m.Bytes || checked.SHA256 != m.SHA256 {
-		return nil, domain.PostgresRelease{}, restoreRefusal("snapshot archive does not match its manifest")
+		return "", domain.PostgresRelease{}, restoreRefusal("snapshot archive does not match its manifest")
 	}
 	if err = begin(); err != nil {
-		return nil, domain.PostgresRelease{}, err
+		return "", domain.PostgresRelease{}, err
 	}
 	if _, err = e.Docker.VolumeCreate(ctx, client.VolumeCreateOptions{Name: deployment.VolumeName(target), Driver: "local", Labels: restoreTargetLabels(in.Policy.Plan, target, release)}); err != nil {
-		return nil, domain.PostgresRelease{}, err
+		return "", domain.PostgresRelease{}, err
 	}
 	if _, err = e.volumePath(ctx, in.Policy, target); err != nil {
-		return nil, domain.PostgresRelease{}, err
+		return "", domain.PostgresRelease{}, err
 	}
 	var restored restoredPostgres
 	if m.Method == "postgres-logical" {
@@ -231,14 +233,14 @@ func (e *Engine) restoreArchive(ctx context.Context, in backup.Installation, run
 		err = e.restoreFiles(ctx, in.Policy, run, target, stage, stage)
 	}
 	if err != nil || ctx.Err() != nil {
-		return nil, domain.PostgresRelease{}, errors.Join(errors.New("fresh restore failed"), err, ctx.Err())
+		return "", domain.PostgresRelease{}, errors.Join(errors.New("fresh restore failed"), err, ctx.Err())
 	}
 	if release.Image != "" {
 		if err = e.Journal.saveRestoredPostgres(target, release, restored.verifier); err != nil {
-			return nil, domain.PostgresRelease{}, err
+			return "", domain.PostgresRelease{}, err
 		}
 	}
-	return restored.left, release, nil
+	return clearedNote(restored.left) + serverSettingsNote(changedServerSettings(m, release)), release, nil
 }
 
 // cappedWriter writes to w until it has been offered more than left bytes, then fails.

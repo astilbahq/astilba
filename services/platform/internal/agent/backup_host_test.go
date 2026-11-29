@@ -196,6 +196,41 @@ func nativeBackupJourney(t *testing.T, e *Engine, p deployment.Plan, password st
 			t.Error(err)
 		}
 	}()
+	// The server's own lc_monetary, which a restore's new cluster takes from its initdb instead, is
+	// named in the restore's note (PLAT-634). The database's role setting above would make a plain
+	// session the database's user, so these run with the agent's own options, as its superuser.
+	superuser := pgClient{container: c.ID, env: []string{pgOptions()}}
+	defer func() {
+		for _, statement := range []string{"ALTER SYSTEM RESET lc_monetary", "SELECT pg_reload_conf()"} {
+			if _, err := e.pgQuery(ctx, superuser, a, statement); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for _, statement := range []string{"ALTER SYSTEM SET lc_monetary = 'C'", "SELECT pg_reload_conf()"} {
+		if _, err = e.pgQuery(ctx, superuser, a, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The server takes a reload a moment after it's asked to.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		out, err := e.pgQuery(ctx, superuser, a, "SHOW lc_monetary")
+		if err == nil && strings.TrimSpace(string(out)) == "C" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server didn't take lc_monetary: %q %v", out, err)
+		}
+	}
+	// So is the lc_time the database's user sets for its own sessions, which no dump carries.
+	defer func() {
+		if _, err := e.pgQuery(ctx, superuser, a, "ALTER ROLE "+quoteIdentifier(a.Postgres.Username)+" RESET lc_time"); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err = e.pgQuery(ctx, pgClient{container: c.ID}, a, asDatabaseUserSQL(a, "ALTER ROLE "+quoteIdentifier(a.Postgres.Username)+" SET lc_time = 'C'")); err != nil {
+		t.Fatal(err)
+	}
 	in := backup.Installation{Policy: policy, Destination: backup.Destination{ID: policy.DestinationID, Name: "External recovery fixture", Kind: "filesystem", Root: root}, Access: backup.Access{Password: "native-repository-password-canary"}}
 	if r := deliver(command(backup.Command{Action: "install", Installation: in, RunID: uuid.New(), TargetID: uuid.New()})); r.State != "succeeded" {
 		t.Fatalf("install ended %s: %s", r.State, r.Note)
@@ -246,6 +281,9 @@ func nativeBackupJourney(t *testing.T, e *Engine, p deployment.Plan, password st
 	restored := s.Runs[len(s.Runs)-1]
 	if !restored.Verified || restored.State != "succeeded" || restored.TargetID != target || restored.RestoreRoles != domain.PostgresOwner {
 		t.Fatalf("restore not verified in the owner model: %+v", restored)
+	}
+	if !strings.HasSuffix(restored.Note, serverSettingsNote([]string{"lc_monetary", "lc_time"})) {
+		t.Fatalf("the restore's note doesn't name the server's lc_monetary and the user's lc_time: %q", restored.Note)
 	}
 	if _, err = e.volumePath(ctx, policy, target); err != nil {
 		t.Fatal(err)

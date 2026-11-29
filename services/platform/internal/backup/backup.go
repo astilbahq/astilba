@@ -162,6 +162,14 @@ type Manifest struct {
 	// written before they were recorded leave them out. Only a snapshot's own manifest holds them:
 	// management doesn't use them, and a controller from before them refuses a report with them.
 	DumpSettings map[string]string `json:"dumpSettings,omitempty"`
+	// ServerSettings are the backed-up server's value of each setting of
+	// domain.PostgresInitdb.Settings, which a restore's new cluster takes from its own initdb
+	// instead, or the database user's own role setting, which no dump carries either, as the
+	// server reads it or, where the agent's session can't, as it was written, less any the
+	// database's setting or the user's setting in the database gives: the dump carries those. Manifests written before they were recorded leave them
+	// out. As
+	// with DumpSettings, only a snapshot's own manifest holds them.
+	ServerSettings map[string]string `json:"serverSettings,omitempty"`
 }
 
 // Extensions are the only extensions a database the recipe backs up may hold.

@@ -283,8 +283,8 @@ func (e *Engine) prepareUpgrade(ctx context.Context, c api.ExecutionCommand, s *
 	if err = e.upgradeDump(ctx, *s, created.ID, a, stage, &m); err != nil {
 		return err
 	}
-	raw, _ := stablejson.Marshal(m)
-	if err = os.WriteFile(filepath.Join(stage, "manifest.json"), raw, 0600); err != nil {
+	raw, err := writeManifest(stage, m)
+	if err != nil {
 		return err
 	}
 	out, err := e.restic(ctx, s.Command.Installation, stage, "backup", "--quiet", "--host", policy.ID.String(), "--tag", "upgrade="+p.ID.String(), ".")

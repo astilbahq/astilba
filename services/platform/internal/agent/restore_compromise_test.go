@@ -115,7 +115,7 @@ func TestScheduledRestoreEndedJustAfterARefusalWarns(t *testing.T) {
 			stoppingEngine(e, stopping)
 			s, r := refusedRestoreRun(t, e, plan)
 			c := restoreCommand(t, e, s, r)
-			err := e.endRun(ctx, runCtx, &s, 0, r, r.Snapshot, nil, refusal)
+			err := e.endRun(ctx, runCtx, &s, 0, r, r.Snapshot, "", refusal)
 			if !errors.As(err, new(clusterRefusal)) {
 				t.Fatal("the refused run ended with ", err)
 			}
@@ -199,7 +199,7 @@ func TestRefusedRestoreKeepsItsWarningThroughItsCleanup(t *testing.T) {
 			if stopped {
 				ctx = cancelled()
 			}
-			err := e.endRun(ctx, ctx, &s, 0, r, r.Snapshot, nil, refusal)
+			err := e.endRun(ctx, ctx, &s, 0, r, r.Snapshot, "", refusal)
 			if !errors.As(err, new(clusterRefusal)) {
 				t.Fatal("the refused run ended with ", err)
 			}

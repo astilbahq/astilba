@@ -203,9 +203,10 @@ func (e *Engine) checkRestoredCluster(ctx context.Context, id string, m backup.M
 	return nil
 }
 
-// clearedNoteLimit keeps the note clearedNote adds within a report's 1024 bytes, after the longest
-// note it ends, however long the names it holds are.
-const clearedNoteLimit = 512
+// clearedNoteLimit and serverSettingsNoteLimit keep the notes clearedNote and serverSettingsNote
+// add within a report's 1024 bytes, after the longest note they end, recoveredNote, however long
+// the names they hold are.
+const clearedNoteLimit, serverSettingsNoteLimit = 400, 320
 
 // clearedNote tells an owner which of a backup's database settings the restored database doesn't
 // have.
@@ -237,6 +238,43 @@ func clearedNote(settings []clusterSetting) string {
 		named += name
 	}
 	return prefix + named + suffix
+}
+
+// changedServerSettings names, in the order Settings lists them, the settings m records the
+// backed-up database's user had, from its server or its own role setting, other than the one
+// release's initdb gives the restored cluster.
+// A dump carries only the database's own settings, so the restored database reads the new server's
+// value. A manifest from before backups recorded the server's settings names none.
+func changedServerSettings(m backup.Manifest, release domain.PostgresRelease) []string {
+	var changed []string
+	for _, setting := range release.Initdb.Settings() {
+		if value, ok := m.ServerSettings[setting[0]]; ok && value != setting[1] {
+			changed = append(changed, setting[0])
+		}
+	}
+	return changed
+}
+
+// serverSettingsNote tells an owner which settings the restored database's server gives other values
+// than the backed-up database's user had, from its server or its own role setting, and how the
+// database can have the old ones again. It names settings, never their values.
+func serverSettingsNote(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	named := names[0]
+	if len(names) > 1 {
+		named = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
+	other, them, values := "other values of", "them", "values"
+	if len(names) == 1 {
+		other, them, values = "another", "it", "value"
+	}
+	note := " The backed-up database's user had " + other + " " + named + " than this server gives the restored database: set " + them + " with ALTER DATABASE ... SET where the application needs the old " + values
+	if slices.Contains(names, "lc_messages") {
+		note += "; lc_messages needs the superuser"
+	}
+	return note + "."
 }
 
 // settingName is name as the server matches it to a setting: ASCII letters in any case.

@@ -401,24 +401,25 @@ func (e *Engine) runScheduled(ctx context.Context, s *scheduleState, at time.Tim
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var err error
-	var cleared []clusterSetting
+	var restored string
 	if snapshot != "" {
 		// The run recorded above protects its snapshot: see protectRestoreSources.
-		cleared, err = e.restoreSnapshot(runCtx, s, &r)
+		restored, err = e.restoreSnapshot(runCtx, s, &r)
 	} else if s.Installation.Policy.Method == "container-job" {
 		err = e.runContainerJob(runCtx, s, &r)
 	} else {
 		err = e.backupSnapshot(runCtx, s, &r)
 	}
-	return e.endRun(ctx, runCtx, s, index, r, snapshot, cleared, err)
+	return e.endRun(ctx, runCtx, s, index, r, snapshot, restored, err)
 }
 
 // endRun settles run r, s.Runs[index], whose work ended with err, and whose command's context was
 // ctx and its own runCtx, either of which may have ended since. A restore's run restored
-// snapshot. A restore that refused its database warns that the database may have been
-// compromised, whatever else ended its run: the refusal is the run's outcome even when a cancel,
-// the run's time limit or the agent stopping lands just after it.
-func (e *Engine) endRun(ctx, runCtx context.Context, s *scheduleState, index int, r backup.Run, snapshot string, cleared []clusterSetting, err error) error {
+// snapshot, and restored ends its note: what the restore says the restored database lacks. A
+// restore that refused its database warns that the database may have been compromised, whatever
+// else ended its run: the refusal is the run's outcome even when a cancel, the run's time limit or
+// the agent stopping lands just after it.
+func (e *Engine) endRun(ctx, runCtx context.Context, s *scheduleState, index int, r backup.Run, snapshot, restored string, err error) error {
 	compromised := errors.As(err, new(clusterRefusal))
 	if err != nil && ctx.Err() != nil && settleUnstarted(s, time.Now().UTC()) {
 		// A run stopped before its first effect changed nothing.
@@ -432,7 +433,7 @@ func (e *Engine) endRun(ctx, runCtx context.Context, s *scheduleState, index int
 		r.Note = "Container job finished; exit result recorded."
 	}
 	if r.Verified {
-		r.Note = "Fresh restore matched its manifest. A restored database's dump ran only as its own database user, and its cluster was checked. Existing services and data remain in use until a separate reviewed deployment." + clearedNote(cleared)
+		r.Note = "Fresh restore matched its manifest. A restored database's dump ran only as its own database user, and its cluster was checked. Existing services and data remain in use until a separate reviewed deployment." + restored
 	}
 	// A run that failed before its first effect changed nothing, whatever the method.
 	effects := s.BeforeEffects != r.ID

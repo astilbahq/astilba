@@ -36,9 +36,9 @@ type PostgresRelease struct {
 // PostgresInitdb is what a release's initdb gives a cluster the agent creates, which has only the
 // image's own environment and no initdb arguments: the encoding and locale of each database it
 // makes, the settings it writes to postgresql.conf from that environment that change what a client
-// reads, and the other settings it writes there. A cluster initdb made with other variables, such as
-// LANG, LC_MONETARY or TZ, or one whose databases or settings a superuser changed later, differs
-// from it. TestNativePostgresReleases checks each release's record against a cluster its image
+// reads, the other settings it writes there, and the client authentication rules it and the image's
+// entrypoint write. A cluster initdb made with other variables, such as LANG, LC_MONETARY or TZ, or
+// one whose databases, settings or authentication rules a superuser changed later, differs from it. TestNativePostgresReleases checks each release's record against a cluster its image
 // makes.
 type PostgresInitdb struct {
 	// Encoding is the encoding's name, such as UTF8.
@@ -59,6 +59,22 @@ type PostgresInitdb struct {
 	// max_connections and shared_buffers, log_timezone, and listen_addresses, which the image's
 	// sample file sets.
 	Server [][2]string
+	// HBA is the client authentication rules pg_hba.conf gives a new cluster, in order: what initdb
+	// writes, then the line the image's entrypoint adds for network clients. None has a map
+	// option, so the server reads no user name map from pg_ident.conf.
+	HBA []PostgresHBARule
+}
+
+// PostgresHBARule is a pg_hba.conf rule as pg_hba_file_rules shows it, with arrays as PostgreSQL
+// prints them and an absent value empty.
+type PostgresHBARule struct {
+	Type     string `json:"type"`
+	Database string `json:"database"`
+	User     string `json:"user"`
+	Address  string `json:"address"`
+	Netmask  string `json:"netmask"`
+	Method   string `json:"method"`
+	Options  string `json:"options"`
 }
 
 // Settings lists the record's postgresql.conf settings that change what a client reads, as
@@ -74,10 +90,19 @@ func (i PostgresInitdb) File() [][2]string {
 
 // alpineInitdb is what the alpine3.23 images give a cluster: their LANG is en_US.utf8, and they set
 // no other locale variable or TZ and have no system time zone. extra is what a major's initdb writes
-// beyond the others', such as PostgreSQL 18's autovacuum_worker_slots.
+// beyond the others', such as PostgreSQL 18's autovacuum_worker_slots. initdb, given no
+// authentication method, trusts local and loopback clients, which only the agent's helpers in the
+// database's network namespace are, and the entrypoint asks every other client for a password.
 func alpineInitdb(extra ...[2]string) PostgresInitdb {
 	server := [][2]string{{"listen_addresses", "*"}, {"max_connections", "100"}, {"shared_buffers", "16384"}, {"dynamic_shared_memory_type", "posix"}, {"max_wal_size", "1024"}, {"min_wal_size", "80"}, {"log_timezone", "UTC"}}
-	return PostgresInitdb{Encoding: "UTF8", LocaleProvider: "c", Collate: "en_US.utf8", Ctype: "en_US.utf8", Messages: "en_US.utf8", Monetary: "en_US.utf8", Numeric: "en_US.utf8", Time: "en_US.utf8", DateStyle: "ISO, MDY", TextSearch: "pg_catalog.english", TimeZone: "UTC", Server: append(server, extra...)}
+	var hba []PostgresHBARule
+	for _, database := range []string{"{all}", "{replication}"} {
+		hba = append(hba, PostgresHBARule{Type: "local", Database: database, User: "{all}", Method: "trust"},
+			PostgresHBARule{Type: "host", Database: database, User: "{all}", Address: "127.0.0.1", Netmask: "255.255.255.255", Method: "trust"},
+			PostgresHBARule{Type: "host", Database: database, User: "{all}", Address: "::1", Netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", Method: "trust"})
+	}
+	hba = append(hba, PostgresHBARule{Type: "host", Database: "{all}", User: "{all}", Address: "all", Method: "scram-sha-256"})
+	return PostgresInitdb{Encoding: "UTF8", LocaleProvider: "c", Collate: "en_US.utf8", Ctype: "en_US.utf8", Messages: "en_US.utf8", Monetary: "en_US.utf8", Numeric: "en_US.utf8", Time: "en_US.utf8", DateStyle: "ISO, MDY", TextSearch: "pg_catalog.english", TimeZone: "UTC", Server: append(server, extra...), HBA: hba}
 }
 
 var alpine17Initdb, alpine18Initdb = alpineInitdb(), alpineInitdb([2]string{"autovacuum_worker_slots", "16"})
