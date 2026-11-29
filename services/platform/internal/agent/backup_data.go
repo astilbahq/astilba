@@ -383,10 +383,28 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 		return errors.New("unsupported extension version")
 	}
 
-	// The database user's own sessions read them, with the helper's options, which set none of them.
-	raw, err = e.dataOutput(ctx, db, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", a.Postgres.Username, "-d", a.Postgres.Database, "-c", serverSettingsSQL)
-	if err != nil || json.Unmarshal(raw, &m.ServerSettings) != nil {
-		return errors.New("cannot read the database's server settings in a session as its user")
+	var settings struct{ Server, Role map[string]string }
+	raw, err = e.pgQuery(ctx, db, a, serverSettingsSQL(a.Postgres.Username))
+	if err != nil || json.Unmarshal(raw, &settings) != nil {
+		return errors.New("cannot read the database's server settings")
+	}
+	m.ServerSettings = map[string]string{}
+	for _, setting := range (domain.PostgresInitdb{}).Settings() {
+		name := setting[0]
+		value, own := settings.Role[name]
+		if !own {
+			if value, ok := settings.Server[name]; ok {
+				m.ServerSettings[name] = value
+			}
+			continue
+		}
+		// A role's setting is kept as it was written. The user's sessions take it as SET would,
+		// whose result is the value as the server shows it, until the transaction ends.
+		out, err := e.pgQuery(ctx, db, a, "SELECT pg_catalog.set_config("+quoteLiteral(name)+", "+quoteLiteral(value)+", true)")
+		if err != nil {
+			return errors.New("cannot read the database user's own " + name + " setting as the server takes it: if it's no longer valid, reset it with ALTER ROLE " + quoteIdentifier(a.Postgres.Username) + " RESET " + name)
+		}
+		m.ServerSettings[name] = strings.TrimSuffix(string(out), "\n")
 	}
 	m.Image = image
 	m.Database = a.Postgres.Database
@@ -394,19 +412,25 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 	return nil
 }
 
-// serverSettingsSQL reads the value of each setting of PostgresInitdb.Settings, which a restore's
-// new cluster takes from its own initdb, that a session of the database's user reads from the
-// server or from the user's own role setting, which no dump carries either. A value the
-// database's setting, or the user's setting in the database, gives is left out: the dump carries
-// those, and the restore names any it leaves out.
-var serverSettingsSQL = func() string {
+// serverSettingsSQL reads, for each setting of PostgresInitdb.Settings, which a restore's new
+// cluster takes from its own initdb, what the database's user's sessions start with that no dump
+// carries: as Role, the user's own role setting, as it was written; and otherwise as Server, the
+// server's value, as the maintenance user's session reads it. A value the database's setting, or
+// the user's setting in the database, gives is left out: the dump carries those, and the restore
+// names any it leaves out. The superuser's own role settings, which only it can set, would hide the
+// server's value from its session, which is then left out too. Setting names match in any case.
+func serverSettingsSQL(username string) string {
 	names := make([]string, 0, 7)
 	for _, setting := range (domain.PostgresInitdb{}).Settings() {
 		names = append(names, quoteLiteral(setting[0]))
 	}
+	in := strings.Join(names, ", ")
 	// inline-sql: reads a managed database's settings, not the platform database.
-	return "SELECT COALESCE(pg_catalog.json_object_agg(name, setting), '{}') FROM pg_catalog.pg_settings WHERE name IN (" + strings.Join(names, ", ") + ") AND source NOT IN ('database', 'database user')"
-}()
+	return `WITH own AS (SELECT s.setdatabase, pg_catalog.lower(pg_catalog.split_part(c, '=', 1)) AS name, pg_catalog.substr(c, pg_catalog.strpos(c, '=') + 1) AS value FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c WHERE s.setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ` + quoteLiteral(username) + `) AND s.setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())))
+SELECT pg_catalog.json_build_object(
+	'Server', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, p.setting), '{}') FROM pg_catalog.pg_settings p WHERE p.name IN (` + in + `) AND p.source NOT IN ('database', 'database user', 'user') AND NOT EXISTS (SELECT FROM own WHERE own.setdatabase <> 0 AND own.name = pg_catalog.lower(p.name))),
+	'Role', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, own.value), '{}') FROM own JOIN pg_catalog.pg_settings p ON own.name = pg_catalog.lower(p.name) WHERE own.setdatabase = 0 AND p.name IN (` + in + `) AND NOT EXISTS (SELECT FROM own d WHERE d.setdatabase <> 0 AND d.name = own.name)))`
+}
 
 // superuserObjectsSQL counts the objects in a database, other than an extension's, that only a
 // superuser can create: event triggers, aggregates whose state is internal, operator classes and families, casts without a function or

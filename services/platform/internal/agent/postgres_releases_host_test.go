@@ -105,13 +105,13 @@ func nativePostgresInitdbRecords(t *testing.T, e *Engine, base deployment.Plan) 
 				}
 				// Its client authentication rules are the record's, read as the preflight reads them.
 				admin := domain.Application{Postgres: &domain.Postgres{Roles: domain.PostgresOwner, Database: "postgres"}}
-				differ, err := e.readClientAuthentication(ctx, pgClient{container: id}, admin, i)
+				differs, err := e.clientAuthenticationDiffers(ctx, pgClient{container: id}, admin, i)
 				if err != nil {
 					return err
 				}
-				if len(differ) > 0 {
+				if differs {
 					raw, _ := e.pgQuery(ctx, pgClient{container: id}, admin, clientAuthenticationSQL)
-					return fmt.Errorf("the rules in its %s aren't its record's: %s", strings.Join(differ, " and "), raw)
+					return fmt.Errorf("the rules in its pg_hba.conf aren't its record's: %s", raw)
 				}
 				return nil
 			})

@@ -233,16 +233,15 @@ func (e *Engine) upgradeLocaleCheck(ctx context.Context, db pgClient, a domain.A
 }
 
 // clientAuthenticationSQL reads, as one JSON object, the pg_hba.conf the server would read now and
-// the rules it would parse from it, and how many user name maps it would parse from pg_ident.conf,
-// which only a superuser can see. The views parse the files afresh, so an edit counts before the
-// server reloads it, as it would for the isolated source, a fresh start; a file one of them includes
-// is read with it, and a line PostgreSQL can't parse is a row with only its error, which no rule
-// the image writes matches. The keys are the fields' names, which the decoder matches exactly.
+// the rules it would parse from it, which only a superuser can see. The view parses the file
+// afresh, so an edit counts before the server reloads it, as it would for the isolated source, a
+// fresh start; a file it includes is read with it, and a line PostgreSQL can't parse is a row with
+// only its error, which no rule the image writes matches. The keys are the fields' names, which the
+// decoder matches exactly.
 // inline-sql: reads a managed database's catalog, not the platform database.
 const clientAuthenticationSQL = `SELECT pg_catalog.json_build_object(
 	'HBAFile', pg_catalog.current_setting('hba_file'), 'HBAText', pg_catalog.pg_read_file(pg_catalog.current_setting('hba_file')),
-	'HBA', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Type', COALESCE(type, ''), 'Database', COALESCE(database::text, ''), 'User', COALESCE(user_name::text, ''), 'Address', COALESCE(address, ''), 'Netmask', COALESCE(netmask, ''), 'Method', COALESCE(auth_method, ''), 'Options', COALESCE(options::text, ''), 'File', COALESCE(file_name, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules),
-	'Maps', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_ident_file_mappings))`
+	'HBA', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Type', COALESCE(type, ''), 'Database', COALESCE(database::text, ''), 'User', COALESCE(user_name::text, ''), 'Address', COALESCE(address, ''), 'Netmask', COALESCE(netmask, ''), 'Method', COALESCE(auth_method, ''), 'Options', COALESCE(options::text, ''), 'File', COALESCE(file_name, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules))`
 
 // clientAuthentication is what clientAuthenticationSQL reads.
 type clientAuthentication struct {
@@ -251,36 +250,29 @@ type clientAuthentication struct {
 		domain.PostgresHBARule `json:",inline"`
 		File                   string
 	}
-	Maps int
 }
 
-// readClientAuthentication reads the server's client authentication rules, as the superuser a
-// maintains the database as, and names each file whose rules aren't want's. pg_hba_file_rules
-// drops a token's quotes, so a quoted "all", a database, user or host named all, reads as the
-// keyword all; and it shows what an included file or one a rule names with @ holds without saying
-// so. So a pg_hba.conf with a quoted token or an @ outside its comments, or one that includes
-// another, is named too: the image writes none of those. The image writes no user name maps, so a
-// pg_ident.conf the server parses any from is named; a record with maps would need the same care.
-func (e *Engine) readClientAuthentication(ctx context.Context, db pgClient, a domain.Application, want domain.PostgresInitdb) ([]string, error) {
+// clientAuthenticationDiffers is whether the server's pg_hba.conf, read as the superuser a
+// maintains the database as, gives rules other than want's. pg_hba_file_rules drops a token's
+// quotes, so a quoted "all", a database, user or host named all, reads as the keyword all; and it
+// shows what an included file or one a rule names with @ holds without saying so. So a pg_hba.conf
+// with a quoted token or an @ outside its comments, or one that includes another, differs too: the
+// image writes none of those. pg_ident.conf needs no check of its own: the server reads its user
+// name maps only for a rule with a map option, which none of want's has, and the new cluster has
+// the image's.
+func (e *Engine) clientAuthenticationDiffers(ctx context.Context, db pgClient, a domain.Application, want domain.PostgresInitdb) (bool, error) {
 	raw, err := e.pgQuery(ctx, db, a, clientAuthenticationSQL)
 	var read clientAuthentication
 	if err != nil || json.Unmarshal(raw, &read) != nil {
-		return nil, errors.New("cannot read the client authentication rules")
+		return false, errors.New("cannot read the client authentication rules")
 	}
-	var differ []string
 	hba := make([]domain.PostgresHBARule, len(read.HBA))
 	plain := plainAuthenticationFile(read.HBAText)
 	for i, rule := range read.HBA {
 		plain = plain && rule.File == read.HBAFile
 		hba[i] = rule.PostgresHBARule
 	}
-	if !plain || !slices.Equal(hba, want.HBA) {
-		differ = append(differ, "pg_hba.conf")
-	}
-	if read.Maps != 0 {
-		differ = append(differ, "pg_ident.conf")
-	}
-	return differ, nil
+	return !plain || !slices.Equal(hba, want.HBA), nil
 }
 
 // plainAuthenticationFile is whether an authentication file has no double quote and no @ outside
@@ -297,19 +289,18 @@ func plainAuthenticationFile(text string) bool {
 
 // upgradeAuthenticationCheck refuses an upgrade whose new cluster would silently replace the
 // source's client authentication rules with the ones target's image writes. Before the owner model
-// the database user is a superuser and can change pg_hba.conf and pg_ident.conf, such as to reject
-// a network or require a stronger method for a user. The new cluster is in the owner model, where
-// the restore holds these files to the image's and the database user can't change them, so the
-// rules can't be made again afterwards. Nor can they come along: a rule the superuser of old wrote
-// that trusts a network would let it in as the new cluster's superuser, which has no password. The
-// refusal names each file.
+// the database user is a superuser and can change pg_hba.conf, such as to reject a network or
+// require a stronger method for a user. The new cluster is in the owner model, where the restore
+// holds the file to the image's and the database user can't change it, so the rules can't be made
+// again afterwards. Nor can they come along: a rule the superuser of old wrote that trusts a
+// network would let it in as the new cluster's superuser, which has no password.
 func (e *Engine) upgradeAuthenticationCheck(ctx context.Context, db pgClient, a domain.Application, target domain.PostgresRelease) error {
-	differ, err := e.readClientAuthentication(ctx, db, a, target.Initdb)
+	differs, err := e.clientAuthenticationDiffers(ctx, db, a, target.Initdb)
 	if err != nil {
 		return err
 	}
-	if len(differ) > 0 {
-		return errors.New("client authentication rules other than what PostgreSQL " + target.Name() + "'s image gives the new cluster require a separate recipe: " + strings.Join(differ, " and ") + ". The new cluster keeps only the image's rules, which ask every network client for a password, and its database user can't change them: put back the rules the image wrote and reload the server with SELECT pg_reload_conf() before upgrading")
+	if differs {
+		return errors.New("client authentication rules other than what PostgreSQL " + target.Name() + "'s image gives the new cluster require a separate recipe: pg_hba.conf. The new cluster keeps only the image's rules, which ask every network client for a password, and its database user can't change them: put back the rules the image wrote and reload the server with SELECT pg_reload_conf() before upgrading")
 	}
 	return nil
 }

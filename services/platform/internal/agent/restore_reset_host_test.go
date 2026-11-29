@@ -261,6 +261,17 @@ INSERT INTO public.stamped VALUES ('2026-06-01 12:00:00+00', 'stamped');`)
 		if changed := changedServerSettings(m, release); len(m.ServerSettings) != 7 || changed != nil {
 			t.Fatalf("a cluster as the image made it recorded %v and would name %v", m.ServerSettings, changed)
 		}
+		// The user's role setting is recorded as the server reads it, not as it was written, and one
+		// the server no longer takes fails the backup, naming it.
+		if _, _, m, err = backUp(t, current, "ALTER ROLE app SET DateStyle = 'iso, mdy';"); err != nil {
+			t.Fatal(err)
+		}
+		if changed := changedServerSettings(m, release); m.ServerSettings["DateStyle"] != release.Initdb.DateStyle || changed != nil {
+			t.Fatalf("a role's DateStyle as the image's, written otherwise, recorded %v and would name %v", m.ServerSettings, changed)
+		}
+		if _, _, _, err = backUp(t, current, "ALTER ROLE app SET default_text_search_config = 'public.missing';"); err == nil || err.Error() != "cannot read the database user's own default_text_search_config setting as the server takes it: if it's no longer valid, reset it with ALTER ROLE app RESET default_text_search_config" {
+			t.Fatalf("a backup whose user's text search configuration is missing wasn't refused for it: %v", err)
+		}
 	})
 
 	// What only a superuser may do fails as the database user, so the restore fails.

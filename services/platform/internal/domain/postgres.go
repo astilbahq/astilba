@@ -60,8 +60,8 @@ type PostgresInitdb struct {
 	// sample file sets.
 	Server [][2]string
 	// HBA is the client authentication rules pg_hba.conf gives a new cluster, in order: what initdb
-	// writes, then the line the image's entrypoint adds for network clients. Every image's
-	// pg_ident.conf has no user name maps.
+	// writes, then the line the image's entrypoint adds for network clients. None has a map
+	// option, so the server reads no user name map from pg_ident.conf.
 	HBA []PostgresHBARule
 }
 
