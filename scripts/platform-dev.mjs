@@ -96,7 +96,7 @@ const stateFile = join(directory, "state.json");
 const keyring = join(directory, "keyring.json");
 const binary = join(directory, "astilba");
 const image =
-  "postgres:18.7-alpine3.23@sha256:e6014245dccbc0f28b07dac8e3f793c94a18420f78690e9db547957514a524f1";
+  "postgres:18.7-alpine3.23@sha256:339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5";
 const label = "com.astilba.dev-owner";
 const email = "owner@example.test";
 const password = "correct horse battery staple";

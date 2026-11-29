@@ -9,9 +9,9 @@ import (
 
 // Postgres17Image and PostgresImage are the current pins of each supported major. A new
 // managed database runs one of them.
-const Postgres17Image = "postgres:17.12-alpine3.23@sha256:a7a82c6bf77e2a6414ea07c8709f8c51911bfb92cb6c49156d63ac2a8b8effbc"
+const Postgres17Image = "postgres:17.12-alpine3.23@sha256:57a828ad76b719bbed499fc30f71754bbe37d78c8c4c990a1a2096380b8d7ca5"
 
-const PostgresImage = "postgres:18.7-alpine3.23@sha256:e6014245dccbc0f28b07dac8e3f793c94a18420f78690e9db547957514a524f1"
+const PostgresImage = "postgres:18.7-alpine3.23@sha256:339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5"
 
 // PostgresRelease is one PostgreSQL image Astilba has pinned for managed databases.
 //
@@ -19,6 +19,11 @@ const PostgresImage = "postgres:18.7-alpine3.23@sha256:e6014245dccbc0f28b07dac8e
 // upgrade plans name the exact image they were made with, so every release they can name
 // stays known: an earlier release of a major is retired, not forgotten. The rules below say
 // what a retired release's data may still do.
+//
+// Upstream sometimes rebuilds a tag from the same PostgreSQL sources, such as for a newer gosu or
+// another architecture. Pinning that rebuild adds a release of the same version after the build
+// it replaces, which is then an earlier build: retired like an earlier version, though its data
+// is the same version's and opens as such.
 type PostgresRelease struct {
 	Image string
 	// Version is the server's server_version_num, such as 180004 for 18.4.
@@ -185,15 +190,19 @@ func ExclusionIndexes(query string) string {
 	return ""
 }
 
-// postgresReleases lists every pinned release, oldest first within each major.
+// postgresReleases lists every pinned release, oldest first within each major: by version, then a
+// version's builds in the order they were pinned.
 var postgresReleases = []PostgresRelease{
 	{Image: "postgres:17.10-alpine3.23@sha256:8189a1f6e40904781fc9e2612687877791d21679866db58b1de996b31fc312e4", Version: 170010, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
+	{Image: "postgres:17.12-alpine3.23@sha256:a7a82c6bf77e2a6414ea07c8709f8c51911bfb92cb6c49156d63ac2a8b8effbc", Version: 170012, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
 	{Image: Postgres17Image, Version: 170012, Line: "alpine3.23", Mount: "/var/lib/postgresql/data", DataDirectory: "/var/lib/postgresql/data", Initdb: alpine17Initdb},
 	{Image: "postgres:18.4-alpine3.23@sha256:996d0920e4ff9df1fc19dacb904492f3c1ec0ec1cc338f0ad7123be7731c5f5e", Version: 180004, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
+	{Image: "postgres:18.7-alpine3.23@sha256:e6014245dccbc0f28b07dac8e3f793c94a18420f78690e9db547957514a524f1", Version: 180007, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
 	{Image: PostgresImage, Version: 180007, Line: "alpine3.23", Mount: "/var/lib/postgresql", DataDirectory: "/var/lib/postgresql/18/docker", Initdb: alpine18Initdb},
 }
 
-// PostgresReleases returns every known release, oldest first within each major.
+// PostgresReleases returns every known release, oldest first within each major, as
+// postgresReleases lists them.
 func PostgresReleases() []PostgresRelease { return slices.Clone(postgresReleases) }
 
 // PostgresReleaseOf returns the release an exact pinned image reference names.
@@ -206,11 +215,12 @@ func PostgresReleaseOf(image string) (PostgresRelease, bool) {
 	return PostgresRelease{}, false
 }
 
-// CurrentPostgres returns the release a new database of the major runs.
+// CurrentPostgres returns the release a new database of the major runs: the latest build of its
+// newest version, which postgresReleases lists last.
 func CurrentPostgres(major int) (PostgresRelease, bool) {
 	var current PostgresRelease
 	for _, r := range postgresReleases {
-		if r.Major() == major && r.Version > current.Version {
+		if r.Major() == major && r.Version >= current.Version {
 			current = r
 		}
 	}
@@ -219,14 +229,32 @@ func CurrentPostgres(major int) (PostgresRelease, bool) {
 
 func (r PostgresRelease) Major() int { return r.Version / 10000 }
 
-// Name is the version people read, such as "18.4".
-func (r PostgresRelease) Name() string { return fmt.Sprintf("%d.%d", r.Major(), r.Version%10000) }
+// Name is the release people read: its version, such as "18.4", or "18.7 (earlier build)" for a
+// build a later pin of the same version replaced.
+func (r PostgresRelease) Name() string {
+	if r.rebuilt() {
+		return r.VersionName() + " (earlier build)"
+	}
+	return r.VersionName()
+}
 
-// Retired reports whether a newer release of the same major replaces this one. Data made by
-// a retired release stays usable, but nothing new starts on it.
+// VersionName is the PostgreSQL version the release runs, such as "18.4", whichever its build.
+func (r PostgresRelease) VersionName() string {
+	return fmt.Sprintf("%d.%d", r.Major(), r.Version%10000)
+}
+
+// rebuilt reports whether a later pin rebuilt the release's version.
+func (r PostgresRelease) rebuilt() bool {
+	i := slices.IndexFunc(postgresReleases, func(p PostgresRelease) bool { return p.Image == r.Image })
+	return i >= 0 && slices.ContainsFunc(postgresReleases[i+1:], func(p PostgresRelease) bool { return p.Version == r.Version })
+}
+
+// Retired reports whether another release of the same major replaces this one: a newer version,
+// or a later build of its own. Data made by a retired release stays usable, but nothing new
+// starts on it.
 func (r PostgresRelease) Retired() bool {
 	current, _ := CurrentPostgres(r.Major())
-	return current.Version != r.Version
+	return current.Image != r.Image
 }
 
 // RestoresArchiveFrom says whether a logical archive dumped from the source release can be
@@ -238,7 +266,7 @@ func (r PostgresRelease) RestoresArchiveFrom(source PostgresRelease) error {
 		return fmt.Errorf("this backup was taken on PostgreSQL %s, and the database now runs PostgreSQL %s. A backup restores only into the major version that made it; restore it into a PostgreSQL %d database instead", source.Name(), r.Name(), source.Major())
 	}
 	if source.Version > r.Version {
-		return fmt.Errorf("this backup was taken on PostgreSQL %s, which is newer than the PostgreSQL %s the database runs. Update the database to PostgreSQL %s or later before restoring it", source.Name(), r.Name(), source.Name())
+		return fmt.Errorf("this backup was taken on PostgreSQL %s, which is newer than the PostgreSQL %s the database runs. Update the database to PostgreSQL %s or later before restoring it", source.Name(), r.Name(), source.VersionName())
 	}
 	return nil
 }
@@ -246,11 +274,11 @@ func (r PostgresRelease) RestoresArchiveFrom(source PostgresRelease) error {
 // OpensDataFrom says whether this release may serve a data directory the source release wrote,
 // either by replacing it in place or by opening a restore target it filled. PostgreSQL keeps one
 // on-disk format within a major, and the same line keeps index order. A release never moves
-// backwards, so a minor's fixes and checks are not undone.
+// backwards, so a minor's fixes and checks are not undone. Builds of one version on one line run
+// the same server and sorting libraries, so each opens the others' data; which build a database
+// may move to is the rule for retired releases, not for data.
 func (r PostgresRelease) OpensDataFrom(source PostgresRelease) error {
 	switch {
-	case source.Version == r.Version:
-		return nil
 	case source.Major() != r.Major():
 		return r.MajorChange(source.Name())
 	case source.Line != r.Line:

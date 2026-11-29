@@ -186,14 +186,14 @@ export const EmptyReadOnlyCanvas: Story = {
   },
 };
 
-// A database still on a retired release offers the in-place update to its major's current one.
-const retired = postgresReleases.find((r) => r.major === 18 && !r.current)!;
+// A database still on a retired release offers the in-place update to its major's current one,
+// as one on an earlier build of the current version does.
 const current = postgresReleases.find((r) => r.major === 18 && r.current)!;
 const databaseVolume = {
   id: "00000000-0000-4000-8000-000000000401",
   name: "database-data",
 };
-export const CanvasRetiredPostgres: Story = {
+const retiredPostgres = (retired: Schema["PostgresRelease"]): Story => ({
   parameters: scenario(
     session,
     http.get(draftPath, () =>
@@ -254,4 +254,10 @@ export const CanvasRetiredPostgres: Story = {
       properties.queryByRole("button", { name: /Stage update/ }),
     ).toBeNull();
   },
-};
+});
+export const CanvasRetiredPostgres = retiredPostgres(
+  postgresReleases.find((r) => r.major === 18 && !r.current)!,
+);
+export const CanvasEarlierPostgresBuild = retiredPostgres(
+  postgresReleases.find((r) => r.name === `${current.name} (earlier build)`)!,
+);

@@ -11,8 +11,8 @@ Creating a plan changes no running service. Starting it stops every service in t
 
 | Component | Supported input |
 | --- | --- |
-| Source | Any PostgreSQL 17 release in [the release table](#postgresql-releases): today 17.10 (retired) and 17.12 |
-| Target and migration client | The current PostgreSQL 18 release when the plan is made, today `postgres:18.7-alpine3.23@sha256:e6014245dccbc0f28b07dac8e3f793c94a18420f78690e9db547957514a524f1`. The plan records it, so a later pin does not change a plan already reviewed or under way. Plans made before plans recorded their target restore into 18.4 |
+| Source | Any PostgreSQL 17 release in [the release table](#postgresql-releases): today 17.10 and an earlier build of 17.12, both retired, and 17.12 |
+| Target and migration client | The current PostgreSQL 18 release when the plan is made, today `postgres:18.7-alpine3.23@sha256:339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5`. The plan records it, so a later pin does not change a plan already reviewed or under way. Plans made before plans recorded their target restore into 18.4 |
 | Source storage | Owned local Docker volume at `/var/lib/postgresql/data` |
 | Target storage | Fresh owned local Docker volume at `/var/lib/postgresql`, with data at `/var/lib/postgresql/18/docker` |
 | Configuration | One managed database in a visual deployment; Compose remains manual |
@@ -56,12 +56,14 @@ The native fixture exercises data, ownership, constraints and hstore, plus resta
 
 [`domain/postgres.go`](../services/platform/internal/domain/postgres.go) lists every PostgreSQL image Astilba has pinned for managed databases: its exact digest, server version, Alpine line, mount and data directory. A new database runs its major's current release, the newest row. An earlier row is **retired**: databases, backups, restore targets and upgrade plans made under it still name its exact image, so it stays known. Nothing new starts on a retired release, and a draft can keep one only for a database that already runs it. A preview's database is new storage, so it takes the current release.
 
+Upstream sometimes rebuilds a tag from the same PostgreSQL sources, for example for a newer `gosu` or another architecture. Once the rebuild clears the release-age gate, it can be pinned as a later **build** of the same version, listed after the build it replaces. The earlier build is then retired and named apart, as **18.7 (earlier build)**. It runs the same server on the same Alpine line, so either build opens the other's data, a backup from one restores in the other, and the update between them rebuilds no indexes. The 17.12 and 18.7 rebuilds pinned in November 2026 changed only `gosu`, from 1.19 to 1.20, and added riscv64 images.
+
 | Major | Current | Retired |
 | --- | --- | --- |
-| 17 | 17.12 | 17.10 |
-| 18 | 18.7 | 18.4 |
+| 17 | 17.12 | 17.10, 17.12 (earlier build) |
+| 18 | 18.7 | 18.4, 18.7 (earlier build) |
 
-The dashboard reads this table from `GET /api/v1/workspaces/{workspaceId}/postgres-releases`. A database on a retired release shows **Stage update to PostgreSQL 18.7** in its properties; deploy the staged revision after reviewing its plan. A database is never moved without that review.
+The dashboard reads this table from `GET /api/v1/workspaces/{workspaceId}/postgres-releases`. A database on a retired release, an earlier build included, shows **Stage update to PostgreSQL 18.7** in its properties; deploy the staged revision after reviewing its plan. A database is never moved without that review.
 
 Three rules decide what data a release may use:
 

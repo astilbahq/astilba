@@ -35,11 +35,12 @@ func TestVerifiedHistoricalRestoreRequiresMatchingPhysicalPostgresLayout(t *test
 // restores named their release were filled by the archive's own image.
 func TestRestoreFollowsTheDatabaseReleaseWithinItsMajor(t *testing.T) {
 	var retired18, retired17 domain.PostgresRelease
+	// The oldest of each major, an earlier version rather than an earlier build of the current one.
 	for _, r := range domain.PostgresReleases() {
-		if r.Retired() && r.Major() == 18 {
+		if r.Retired() && r.Major() == 18 && retired18.Image == "" {
 			retired18 = r
 		}
-		if r.Retired() && r.Major() == 17 {
+		if r.Retired() && r.Major() == 17 && retired17.Image == "" {
 			retired17 = r
 		}
 	}

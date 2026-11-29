@@ -78,6 +78,13 @@ export const postgresReleases: Schema["PostgresRelease"][] = [
     mount: "/var/lib/postgresql/data",
   },
   {
+    image: `postgres:17.12-alpine3.23${placeholderDigest("5")}`,
+    name: "17.12 (earlier build)",
+    major: 17,
+    current: false,
+    mount: "/var/lib/postgresql/data",
+  },
+  {
     image: `postgres:17.12-alpine3.23${placeholderDigest("2")}`,
     name: "17.12",
     major: 17,
@@ -87,6 +94,13 @@ export const postgresReleases: Schema["PostgresRelease"][] = [
   {
     image: `postgres:18.4-alpine3.23${placeholderDigest("3")}`,
     name: "18.4",
+    major: 18,
+    current: false,
+    mount: "/var/lib/postgresql",
+  },
+  {
+    image: `postgres:18.7-alpine3.23${placeholderDigest("6")}`,
+    name: "18.7 (earlier build)",
     major: 18,
     current: false,
     mount: "/var/lib/postgresql",

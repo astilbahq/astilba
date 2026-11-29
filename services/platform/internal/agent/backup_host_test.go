@@ -30,8 +30,9 @@ import (
 func nativePostgresMetadataRestore(t *testing.T, e *Engine, base deployment.Plan) {
 	t.Helper()
 	retired := map[int]string{}
+	// The oldest of each major, an earlier version rather than an earlier build of the current one.
 	for _, r := range domain.PostgresReleases() {
-		if r.Retired() {
+		if r.Retired() && retired[r.Major()] == "" {
 			retired[r.Major()] = r.Image
 		}
 	}

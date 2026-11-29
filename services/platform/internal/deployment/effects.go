@@ -78,7 +78,7 @@ func Effects(spec, previous domain.Specification, hostChanges bool) []string {
 		to, _ := domain.PostgresReleaseOf(*a.Source.Image)
 		line := "Update " + a.Name + " from PostgreSQL " + from.Name() + " to " + to.Name() + " in place: the database restarts on its existing data."
 		if len(to.ReindexSince(from)) > 0 {
-			line += " Then rebuild the indexes the " + to.Name() + " release notes name, concurrently, while it serves."
+			line += " Then rebuild the indexes the " + to.VersionName() + " release notes name, concurrently, while it serves."
 		}
 		out = append(out, line)
 	}
