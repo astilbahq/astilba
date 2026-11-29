@@ -1,10 +1,11 @@
 -- name: ListServers :many
 -- updatable is the condition AdvanceServerUpdateGeneration admits an update on, so the Servers page
 -- offers an update only where RequestUpdate takes one. InsertServer and RenewServerEnrollment
--- return the same columns.
+-- return the same columns. max_servers is domain.MaxServers, which no workspace passes, so the list is
+-- whole.
 SELECT id,name,role,last_seen,capabilities,preflight,revoked,rotation_requested,awaiting_transfer,preview_only,revoked_at,
     (NOT revoked AND credential_hash IS NOT NULL)::boolean AS updatable
-FROM servers WHERE workspace_id = @workspace_id ORDER BY name,id LIMIT 100;
+FROM servers WHERE workspace_id = @workspace_id ORDER BY name,id LIMIT @max_servers;
 
 -- name: CountServers :one
 SELECT count(*) FROM servers WHERE workspace_id = @workspace_id;

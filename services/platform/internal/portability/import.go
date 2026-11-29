@@ -107,6 +107,12 @@ func decodeArchiveMode(raw []byte, recovery bool) (Archive, error) {
 		}
 	}
 	if !recovery {
+		// Servers past the cap would be missing from the reads that list a workspace's servers, so a
+		// server going silent or revoked would never alert. A recovery checkpoint holds the
+		// workspace's own servers, which never passed it.
+		if n := len(archive.Tables["servers"]); n > domain.MaxServers {
+			return archive, domain.TooManyServers(n)
+		}
 		if e = checkReleasedRoutes(archive); e != nil {
 			return archive, e
 		}

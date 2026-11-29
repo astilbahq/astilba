@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/astilbahq/astilba/services/platform/internal/domain"
 )
 
 const GracePeriod = 30 * 24 * time.Hour
@@ -27,7 +29,7 @@ type Config struct {
 }
 
 func (c Config) Validate() error {
-	if c.CohortLimit < 1 || c.CohortLimit > 1000 || c.ServerLimit < 1 || c.ServerLimit > 100 || len(c.Support) > 1000 || strings.TrimSpace(c.Support) == "" {
+	if c.CohortLimit < 1 || c.CohortLimit > 1000 || c.ServerLimit < 1 || c.ServerLimit > domain.MaxServers || len(c.Support) > 1000 || strings.TrimSpace(c.Support) == "" {
 		return errors.New("hosted cohort/server limits and support details must be configured")
 	}
 	if (c.SecretKey != "" || c.PriceID != "" || c.WebhookSecret != "") && (c.SecretKey == "" || c.PriceID == "" || c.WebhookSecret == "") {
