@@ -4,15 +4,18 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys/awsfake"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -166,7 +169,8 @@ func TestOwnersAskingForTheCheckAndSweepAtOnceDontDeadlock(t *testing.T) {
 
 // A check that fails in management, here because the account's sealed credential can't be
 // opened, shows why on the account rather than checking for ten minutes, and raises its alert.
-// The pass still checks the other accounts, and the job tries the account again within moments.
+// The pass still checks the other accounts before it fails, and the job tries the account again
+// within moments.
 func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
 	k := newKeysFixture(t)
 	// Another workspace's account, which the same pass checks.
@@ -184,9 +188,37 @@ func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
 	broken := slices.Clone(sealed)
 	broken[len(broken)-1] ^= 1
 	k.exec(t, `UPDATE backup_storage_accounts SET encrypted_credential=$2 WHERE id=$1`, k.account.Id, broken)
-	asked := time.Now()
-	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE id=$1`, second.Id)
+	// The other account is due, behind the one asked for.
+	var before time.Time
+	if err := k.f.st.Pool.QueryRow(ctx, `UPDATE backup_storage_accounts SET checked_at=now()-interval '2 days' WHERE id=$1 RETURNING reported_at`, second.Id).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
 	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	var job int64
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM river_job WHERE kind=$1 ORDER BY id DESC LIMIT 1`, accountCheck{}.Kind()).Scan(&job); err != nil {
+		t.Fatal(err)
+	}
+	// The pass checks the other account, leaves the failed one alone, and fails: by the time its
+	// failure is recorded, the other account has reported.
+	waitFor(t, "the pass didn't end in failure", 30*time.Second, func() bool {
+		var failures int
+		var reported bool
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT coalesce(array_length(errors,1),0),(SELECT reported_at>$3 FROM backup_storage_accounts WHERE id=$2) FROM river_job WHERE id=$1`, job, second.Id, before).Scan(&failures, &reported); err != nil {
+			t.Fatal(err)
+		}
+		if failures > 0 && !reported {
+			t.Fatal("the pass failed before checking the other account")
+		}
+		return failures > 0
+	})
+	// The pass tried the failed account once, rather than again each time it was released.
+	var message string
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT errors[1]->>'error' FROM river_job WHERE id=$1`, job).Scan(&message); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(message, k.account.Id.String()); n != 1 {
+		t.Fatalf("the pass tried the failed account %d times: %s", n, message)
+	}
 	accounts := func() map[uuid.UUID]api.BackupStorageAccount {
 		out := map[uuid.UUID]api.BackupStorageAccount{}
 		for _, base := range []string{k.base, otherBase} {
@@ -204,10 +236,9 @@ func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
 		failed := got[k.account.Id]
 		return !failed.Checking && failed.CheckError != nil && *failed.CheckError == "management_failed"
 	})
-	waitFor(t, "the other account wasn't checked in the same pass", 30*time.Second, func() bool {
-		checked := accounts()[second.Id]
-		return !checked.Checking && checked.CheckError == nil && checked.CheckedAt != nil && checked.CheckedAt.After(asked)
-	})
+	if checked := got[second.Id]; checked.Checking || checked.CheckError != nil {
+		t.Fatalf("the other account shows %+v", checked)
+	}
 	alertSweep(t, k.f, k.ws)
 	if !accountAlerting(t, k.b, k.base, k.account.Id) {
 		t.Fatal("a check that failed in management raised no alert")
@@ -215,7 +246,7 @@ func TestACheckThatFailsInManagementIsShownAndTriedAgain(t *testing.T) {
 
 	// Once management can open the credential again, the job's retry checks the account.
 	k.exec(t, `UPDATE backup_storage_accounts SET encrypted_credential=$2 WHERE id=$1`, k.account.Id, sealed)
-	waitFor(t, "the failed check wasn't tried again", 30*time.Second, func() bool {
+	waitFor(t, "the failed check wasn't tried again", 90*time.Second, func() bool {
 		a := accounts()[k.account.Id]
 		return !a.Checking && a.CheckError == nil
 	})
@@ -337,5 +368,152 @@ func TestACheckOvertakenByANewerOneRecordsNothing(t *testing.T) {
 	alertSweep(t, p.f, p.ws)
 	if !p.firing(t, remade.Id) || p.firing(t, old.Id) {
 		t.Fatalf("the user made again alerts %v, the old one %v", p.firing(t, remade.Id), p.firing(t, old.Id))
+	}
+}
+
+// An owner asking for a check while one runs doesn't stop that one recording: the check that
+// answers the request runs after it. Otherwise asking for checks often enough would keep every
+// check from reporting, and the account would keep showing what it found before.
+func TestACheckAskedForAgainWhileItRunsStillReports(t *testing.T) {
+	p := newPeerUsers(t)
+	ctx := context.Background()
+	tags := map[string]string{"astilba:installation": p.peer.String()}
+	p.aws.CreateUser("astilba-a-"+uuid.NewString(), p.path, p.boundary, tags, "")
+	p.check(t)
+	p.idle(t)
+	fresh := "astilba-b-" + uuid.NewString()
+	p.aws.CreateUser(fresh, p.path, p.boundary, tags, "")
+
+	// The first check stalls on its first user's keys, and the one asked for during it on its own.
+	first, second := newCallGate(t), newCallGate(t)
+	var calls atomic.Int32
+	p.aws.Before(func(action string) {
+		if action != "ListAccessKeys" {
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			first.stall()
+		case 3:
+			second.stall()
+		}
+	})
+	t.Cleanup(func() { p.aws.Before(nil) })
+	reportedAt := func() time.Time {
+		t.Helper()
+		var at time.Time
+		if err := p.f.st.Pool.QueryRow(ctx, `SELECT reported_at FROM backup_storage_accounts WHERE id=$1`, p.managedAccount.account.Id).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	before := reportedAt()
+	p.b.call("POST", p.account+"/check", nil, 204, nil)
+	first.reached(t)
+	p.b.call("POST", p.account+"/check", nil, 204, nil)
+	first.open()
+	// The job runs again for the request once the first check has recorded.
+	second.reached(t)
+	if !reportedAt().After(before) {
+		t.Fatal("the check running when a check was asked for again recorded nothing")
+	}
+	if got := p.view(t); !got.Checking || found(t, got, fresh).UserName != fresh {
+		t.Fatalf("after the first check the account shows %+v", got)
+	}
+	second.open()
+	if got := storageAccount(t, p.b, p.base); got.CheckError != nil || found(t, got, fresh).UserName != fresh {
+		t.Fatalf("the check asked for again shows %+v", got)
+	}
+}
+
+// callGate holds a call until it is opened, and says when one has reached it.
+type callGate struct {
+	arrived, release chan struct{}
+	arrive, opened   sync.Once
+}
+
+func newCallGate(t *testing.T) *callGate {
+	g := &callGate{arrived: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(g.open)
+	return g
+}
+
+func (g *callGate) stall() {
+	g.arrive.Do(func() { close(g.arrived) })
+	<-g.release
+}
+
+func (g *callGate) open() { g.opened.Do(func() { close(g.release) }) }
+
+func (g *callGate) reached(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.arrived:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stalled call never came")
+	}
+}
+
+// A check gives its claim back only while no later claim has replaced it. A stopped check is asked
+// for again; a failure is recorded and leaves the account due behind those due for longer, or
+// asked for if the owner asked since.
+func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
+	k := newKeysFixture(t)
+	k.idle(t)
+	ctx := context.Background()
+	q := k.f.st.Queries
+	id := k.account.Id
+	set := func(sql string) time.Time {
+		t.Helper()
+		var at time.Time
+		if err := k.f.st.Pool.QueryRow(ctx, `UPDATE backup_storage_accounts SET `+sql+` WHERE id=$1 RETURNING coalesce(checked_at,'epoch')`, id).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	release := func(claimed time.Time, code string) {
+		t.Helper()
+		arg := db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: k.ws, ID: id, Claimed: claimed}
+		if code != "" {
+			arg.CheckError = pgtype.Text{String: code, Valid: true}
+		}
+		if err := q.ReleaseBackupStorageAccountCheck(ctx, arg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type state struct {
+		asked, due bool
+		code       *string
+	}
+	read := func() state {
+		t.Helper()
+		var s state
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT checked_at IS NULL,coalesce(checked_at < now()-interval '1 day',false),check_error FROM backup_storage_accounts WHERE id=$1`, id).Scan(&s.asked, &s.due, &s.code); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	claimed := set(`checked_at=clock_timestamp(),check_error=NULL`)
+	release(claimed, "")
+	if s := read(); !s.asked || s.code != nil {
+		t.Fatalf("a stopped check left %+v", s)
+	}
+	claimed = set(`checked_at=clock_timestamp()`)
+	release(claimed, "management_failed")
+	if s := read(); s.asked || !s.due || s.code == nil || *s.code != "management_failed" {
+		t.Fatalf("a failed check left %+v", s)
+	}
+	claimed = set(`checked_at=clock_timestamp(),check_error=NULL`)
+	set(`checked_at=NULL`)
+	release(claimed, "management_failed")
+	if s := read(); !s.asked || s.code == nil {
+		t.Fatalf("a check failed after the owner asked again left %+v", s)
+	}
+	claimed = set(`checked_at=clock_timestamp()-interval '1 second',check_error=NULL`)
+	set(`checked_at=clock_timestamp()`)
+	release(claimed, "management_failed")
+	if s := read(); s.asked || s.due || s.code != nil {
+		t.Fatalf("a claim a later one replaced was given back: %+v", s)
 	}
 }

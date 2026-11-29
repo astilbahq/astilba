@@ -21,10 +21,11 @@ import (
 // one batch (see requestJobs): two inserts in a row are two batches, each ordered only within
 // itself.
 //
-// River's completer also updates a batch of finished jobs in one statement, in its own order, so
-// two unique jobs failing in the same flush can still deadlock with a transaction asking for both.
-// PostgreSQL ends one side: River retries its own, and the owner's action fails and can be made
-// again.
+// River also locks several jobs in one statement in its own order in two places: its completer,
+// updating a batch of finished jobs, and its scheduler, making due retryable and scheduled jobs
+// available. So two unique jobs that fail in the same flush, or come due for a retry in the same
+// tick, can still deadlock with a transaction asking for both. PostgreSQL ends one side: River
+// retries its own, and the owner's action fails and can be made again.
 type uniqueOrder struct {
 	river.JobInsertMiddlewareDefaults
 }

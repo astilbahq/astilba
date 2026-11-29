@@ -57,8 +57,8 @@ func (w *accountCheckWorker) Work(ctx context.Context, job *river.Job[accountChe
 	return runRequested(ctx, w.service, job, &keySweepNow, w.service.runAccountChecks)
 }
 
-// NextRetry has a pass that failed in management retried within a minute: the accounts it
-// released are due again, and an owner's request joins the job while it waits.
+// NextRetry has a pass that failed in management retried within a minute of its end: the accounts
+// it released are due again, and an owner's request joins the job while it waits.
 func (w *accountCheckWorker) NextRetry(job *river.Job[accountCheckArgs]) time.Time {
 	return time.Now().Add(min(time.Duration(1)<<min(job.Attempt, 6)*time.Second, time.Minute))
 }
@@ -98,13 +98,10 @@ func (s *Service) queueAccountCheckAndKeySweep(ctx context.Context, tx pgx.Tx) e
 
 // checkAccount checks a claimed account and records what it found. A provider failure is
 // recorded on the account, which raises backup_account. A failure in management gives the claim
-// back, recorded on the account too, and is returned; a check stopped with its job gives the claim
-// back and records nothing.
+// back, recorded on the account too, and is returned; a check stopped with its job is asked for
+// again and records nothing.
 func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStorageAccountCheckRow) error {
-	if claim.CheckedAt == nil {
-		return errors.New("an account check was claimed without a time")
-	}
-	err := s.checkClaimed(ctx, claim.WorkspaceID, claim.ID, *claim.CheckedAt)
+	err := s.checkClaimed(ctx, claim.WorkspaceID, claim.ID, claim.Claimed)
 	if err == nil {
 		return nil
 	}
@@ -116,14 +113,15 @@ func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStora
 	release, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRelease)
 	defer cancel()
 	return errors.Join(err, s.Store.WorkspaceWriteTransaction(release, claim.WorkspaceID, func(tx pgx.Tx) error {
-		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, Claimed: *claim.CheckedAt, CheckError: code})
+		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, Claimed: claim.Claimed, CheckError: code})
 	}))
 }
 
-// checkClaimed checks an account claimed at claimed. Its result is recorded only while that claim
-// stands: a check asked for since was asked for after what this one read, and a check that read
-// IAM before a user was made again under its name would show that user with the old one's
-// acknowledgement. Whichever check answers the request reports instead.
+// checkClaimed checks an account claimed at claimed. Its result is recorded unless a later claim
+// has replaced this one: that check read IAM after this one did, and this one's older listing,
+// recorded after it, could show a user made again under its name as the old one, with the owner's
+// acknowledgement of it. A request since doesn't stop it recording, so asking for checks can't
+// keep every check from reporting; the check that answers the request reports after it.
 func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claimed time.Time) error {
 	account, err := s.Store.Queries.BackupStorageAccount(ctx, db.BackupStorageAccountParams{WorkspaceID: ws, ID: id})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -140,7 +138,7 @@ func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claimed ti
 	return s.Store.WorkspaceWriteTransaction(context.WithoutCancel(ctx), ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		// The account is locked first, as the owner's changes to it lock it before asking for
-		// jobs, and nothing is settled for a claim that no longer stands.
+		// jobs, and nothing is settled for a claim a later one replaced.
 		if _, err := q.HoldBackupStorageAccountClaim(ctx, db.HoldBackupStorageAccountClaimParams{WorkspaceID: ws, ID: id, Claimed: claimed}); errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		} else if err != nil {
