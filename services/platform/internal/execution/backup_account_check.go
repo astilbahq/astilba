@@ -19,7 +19,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 )
 
 // The account check compares each storage account's users under its workspace's path with the
@@ -58,7 +57,7 @@ const (
 
 // accountCheckNow queues at most one pass that hasn't finished. A pass that fails isn't retried:
 // what it couldn't do is left due on the accounts, and the periodic pass a minute on does it.
-var accountCheckNow = river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled}}}
+var accountCheckNow = river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: requestedStates}}
 
 // accountCheckManagement is recorded on an account whose check failed in management rather than
 // at AWS. The log says why.
@@ -71,10 +70,11 @@ func (w *accountCheckWorker) Work(ctx context.Context, job *river.Job[accountChe
 }
 
 // NextRetry retries within a minute a pass the previous release queued, which may make more than
-// one attempt, so it doesn't hold the job's place for River's default backoff of hours. A pass this
-// release queues makes one.
-func (w *accountCheckWorker) NextRetry(*river.Job[accountCheckArgs]) time.Time {
-	return time.Now().Add(time.Minute)
+// one attempt, so it doesn't hold the job's place for River's default backoff of hours; while it
+// waits, a request runs a pass of its own (see requestedStates). A pass this release queues makes
+// one attempt (accountCheckNow): each account's failure is retried from the account.
+func (w *accountCheckWorker) NextRetry(job *river.Job[accountCheckArgs]) time.Time {
+	return time.Now().Add(min(time.Duration(1)<<min(job.Attempt, 6)*time.Second, time.Minute))
 }
 
 // SetAccountCheckCooldown changes how often one account may be checked, for tests that check an

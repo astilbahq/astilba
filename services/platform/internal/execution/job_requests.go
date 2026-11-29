@@ -7,13 +7,14 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
 )
 
 // Some jobs run as one at a time, and work asks for them to run now rather than at their next
-// periodic pass: the key sweep, the account check and a destination's re-mint. River's uniqueness
-// must count running jobs, so a job asked for while the same job runs is taken for that one. A
-// request that commits after the running job's last read would then wait for the next pass, and
-// the owner's action would seem to do nothing.
+// periodic pass: the key sweep, the account check, a destination's re-mint and the key job.
+// River's uniqueness must count running jobs, so a job asked for while the same job runs is taken
+// for that one. A request that commits after the running job's last read would then wait for the
+// next pass, and the owner's action would seem to do nothing.
 //
 // So work records a request, in its own transaction, as well as inserting the job. A job takes the
 // requests for it as it starts, since the work it then does answers them. It completes in a
@@ -23,8 +24,16 @@ import (
 // for it: once it can, that request has committed and the read after it sees it. A request that
 // comes after the job is marked completed finds no unique job to be taken for and inserts its own.
 //
-// A job that fails isn't asked for again here: it either retries, which answers the requests
-// taken for it, or, as a re-mint does, leaves them to the next claim.
+// A job that snoozes or fails isn't asked for again here: it either runs again, which answers the
+// requests taken for it, or, as a re-mint does, leaves them to the next claim.
+
+// requestedStates are the states in which a requested job takes a new request for itself. A job
+// waiting out a retry's backoff doesn't, so a request then runs a new job now, rather than at the
+// end of a backoff that can last hours. When the waiting job's backoff ends, River discards it if
+// the new job is still waiting or running, and otherwise runs it once more, which does no harm to
+// a job that only does what is due when it runs. Each run that fails and waits to retry is one
+// that later requests don't join, so a job asked for this way retries soon or not at all.
+var requestedStates = []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled}
 
 // requestedJob is a job that work asks for. requestSubject names what one job of its kind is for,
 // so that requests for one destination's re-mint don't keep another's asked for, or is "" for a
@@ -37,6 +46,15 @@ type requestedJob interface {
 // requestJob asks for args' job to run now, in tx, inserting it with opts.
 func (s *Service) requestJob(ctx context.Context, tx pgx.Tx, args requestedJob, opts *river.InsertOpts) error {
 	return s.requestJobs(ctx, tx, jobRequest{args, opts})
+}
+
+// requestJobAlone asks for args' job to run now, in a transaction of its own, for work that has
+// no transaction to ask in.
+func (s *Service) requestJobAlone(ctx context.Context, args requestedJob, opts *river.InsertOpts) error {
+	if s.Queue == nil {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, s.Store.Pool, func(tx pgx.Tx) error { return s.requestJob(ctx, tx, args, opts) })
 }
 
 // jobRequest is a job that work asks for, with the options it is inserted with. A requestedJob

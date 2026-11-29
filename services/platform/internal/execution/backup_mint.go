@@ -15,7 +15,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 )
 
 // A minted key reaches the agent as an owner-supplied one does: as the destination's access.
@@ -151,9 +150,15 @@ func (keySweepArgs) Kind() string { return "platform_backup_key_sweep_v1" }
 
 func (keySweepArgs) requestSubject() string { return "" }
 
+// InsertOpts has a pass that fails end there: the next minute's pass, or one asked for sooner, does
+// what it would have done. A retry would wait as a pass that later requests don't join (see
+// requestedStates), so a sweep that kept failing would leave a retrying pass every minute, each
+// running passes of its own.
+func (keySweepArgs) InsertOpts() river.InsertOpts { return river.InsertOpts{MaxAttempts: 1} }
+
 // keySweepNow queues at most one pass that hasn't finished. A pass asked for while one runs is
 // taken for that one, which runs again once it has finished (see requestJob).
-var keySweepNow = river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled, rivertype.JobStateRetryable}}}
+var keySweepNow = river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: requestedStates}}
 
 // queueKeySweep has the key sweep run now, in tx, rather than at its next minute. A key latched
 // while minting waits for its deadline to pass anyway, which a later pass picks up.

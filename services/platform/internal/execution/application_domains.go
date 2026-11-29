@@ -47,6 +47,14 @@ func (w *domainWorker) Work(ctx context.Context, job *river.Job[domainArgs]) err
 // domainNow queues at most one unfinished DNS job for a server's generation.
 var domainNow = river.InsertOpts{MaxAttempts: 10, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled}}}
 
+// enqueueDomain asks for a's records to be reconciled. It records no job request (see requestJob),
+// since a job asked for while one runs can't be left waiting long. An owner's change, such as
+// approving a domain or a revocation withdrawing it, moves the domain's generation on, which is
+// in the job's unique args, so its job never joins one running for the generation before. A job
+// asked for at the same generation, as by SweepDomains or zone adoption, checks again what that
+// generation already asks for: one that joins a running job past its reads is asked for again by
+// SweepDomains once the records were observed 15 minutes ago. NextRetry keeps a failed job's
+// retry within a minute.
 func (s *Service) enqueueDomain(ctx context.Context, tx pgx.Tx, a domainArgs) error {
 	_, e := s.Queue.InsertTx(ctx, tx, a, &domainNow)
 	return e
