@@ -68,7 +68,13 @@ type PostgresInitdb struct {
 // PostgresHBARule is a pg_hba.conf rule as pg_hba_file_rules shows it, with arrays as PostgreSQL
 // prints them and an absent value empty.
 type PostgresHBARule struct {
-	Type, Database, User, Address, Netmask, Method, Options string
+	Type     string `json:"type"`
+	Database string `json:"database"`
+	User     string `json:"user"`
+	Address  string `json:"address"`
+	Netmask  string `json:"netmask"`
+	Method   string `json:"method"`
+	Options  string `json:"options"`
 }
 
 // Settings lists the record's postgresql.conf settings that change what a client reads, as

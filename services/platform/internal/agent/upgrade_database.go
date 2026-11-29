@@ -236,20 +236,21 @@ func (e *Engine) upgradeLocaleCheck(ctx context.Context, db pgClient, a domain.A
 // the rules it would parse from it, which only a superuser can see. The view parses the file
 // afresh, so an edit counts before the server reloads it, as it would for the isolated source, a
 // fresh start; a file it includes is read with it, and a line PostgreSQL can't parse is a row with
-// only its error, which no rule the image writes matches. The keys are the fields' names, which the
-// decoder matches exactly.
+// only its error, which no rule the image writes matches. The keys are the fields' json names,
+// which the decoder matches exactly.
 // inline-sql: reads a managed database's catalog, not the platform database.
 const clientAuthenticationSQL = `SELECT pg_catalog.json_build_object(
-	'HBAFile', pg_catalog.current_setting('hba_file'), 'HBAText', pg_catalog.pg_read_file(pg_catalog.current_setting('hba_file')),
-	'HBA', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('Type', COALESCE(type, ''), 'Database', COALESCE(database::text, ''), 'User', COALESCE(user_name::text, ''), 'Address', COALESCE(address, ''), 'Netmask', COALESCE(netmask, ''), 'Method', COALESCE(auth_method, ''), 'Options', COALESCE(options::text, ''), 'File', COALESCE(file_name, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules))`
+	'hbaFile', pg_catalog.current_setting('hba_file'), 'hbaText', pg_catalog.pg_read_file(pg_catalog.current_setting('hba_file')),
+	'hba', (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.json_build_object('type', COALESCE(type, ''), 'database', COALESCE(database::text, ''), 'user', COALESCE(user_name::text, ''), 'address', COALESCE(address, ''), 'netmask', COALESCE(netmask, ''), 'method', COALESCE(auth_method, ''), 'options', COALESCE(options::text, ''), 'file', COALESCE(file_name, '')) ORDER BY rule_number NULLS LAST, file_name, line_number), '[]') FROM pg_catalog.pg_hba_file_rules))`
 
 // clientAuthentication is what clientAuthenticationSQL reads.
 type clientAuthentication struct {
-	HBAFile, HBAText string
-	HBA              []struct {
+	HBAFile string `json:"hbaFile"`
+	HBAText string `json:"hbaText"`
+	HBA     []struct {
 		domain.PostgresHBARule `json:",inline"`
-		File                   string
-	}
+		File                   string `json:"file"`
+	} `json:"hba"`
 }
 
 // clientAuthenticationDiffers is whether the server's pg_hba.conf, read as the superuser a

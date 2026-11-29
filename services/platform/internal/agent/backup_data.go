@@ -398,7 +398,10 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 		return errors.New("unsupported extension version")
 	}
 
-	var settings struct{ Server, Role map[string]string }
+	var settings struct {
+		Server map[string]string `json:"server"`
+		Role   map[string]string `json:"role"`
+	}
 	raw, err = e.pgQuery(ctx, db, a, serverSettingsSQL(a.Postgres.Username))
 	if err != nil || json.Unmarshal(raw, &settings) != nil {
 		return errors.New("cannot read the database's server settings")
@@ -432,7 +435,7 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 
 // serverSettingsSQL reads, for each setting of PostgresInitdb.Settings, which a restore's new
 // cluster takes from its own initdb, what the database's user's sessions start with that no dump
-// carries: as Role, the user's own role setting, as it was written; and otherwise as Server, the
+// carries: as role, the user's own role setting, as it was written; and otherwise as server, the
 // server's value, as the maintenance user's session reads it. A value the database's setting, or
 // the user's setting in the database, gives is left out: the dump carries those, and the restore
 // names any it leaves out. The superuser's own role settings, which only it can set, would hide the
@@ -446,8 +449,8 @@ func serverSettingsSQL(username string) string {
 	// inline-sql: reads a managed database's settings, not the platform database.
 	return `WITH own AS (SELECT s.setdatabase, pg_catalog.lower(pg_catalog.split_part(c, '=', 1)) AS name, pg_catalog.substr(c, pg_catalog.strpos(c, '=') + 1) AS value FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c WHERE s.setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ` + quoteLiteral(username) + `) AND s.setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())))
 SELECT pg_catalog.json_build_object(
-	'Server', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, p.setting), '{}') FROM pg_catalog.pg_settings p WHERE p.name IN (` + in + `) AND p.source NOT IN ('database', 'database user', 'user') AND NOT EXISTS (SELECT FROM own WHERE own.setdatabase <> 0 AND own.name = pg_catalog.lower(p.name))),
-	'Role', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, own.value), '{}') FROM own JOIN pg_catalog.pg_settings p ON own.name = pg_catalog.lower(p.name) WHERE own.setdatabase = 0 AND p.name IN (` + in + `) AND NOT EXISTS (SELECT FROM own d WHERE d.setdatabase <> 0 AND d.name = own.name)))`
+	'server', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, p.setting), '{}') FROM pg_catalog.pg_settings p WHERE p.name IN (` + in + `) AND p.source NOT IN ('database', 'database user', 'user') AND NOT EXISTS (SELECT FROM own WHERE own.setdatabase <> 0 AND own.name = pg_catalog.lower(p.name))),
+	'role', (SELECT COALESCE(pg_catalog.json_object_agg(p.name, own.value), '{}') FROM own JOIN pg_catalog.pg_settings p ON own.name = pg_catalog.lower(p.name) WHERE own.setdatabase = 0 AND p.name IN (` + in + `) AND NOT EXISTS (SELECT FROM own d WHERE d.setdatabase <> 0 AND d.name = own.name)))`
 }
 
 // superuserObjectsSQL counts the objects in a database, other than an extension's, that only a
