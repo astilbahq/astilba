@@ -221,6 +221,12 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 			return errors.New("distributed writer recovery requires coordinated maintenance")
 		}
 	}
+	// No run starts while writers are recorded, so those recorded are the last run's: only
+	// resolving that run drops one on the operator's word.
+	stopper := len(s.Writers) > 0 && len(s.Runs) > 0 && s.Runs[len(s.Runs)-1].ID == run
+	if err = e.settleRemovedWriters(ctx, &s, stopper); err != nil {
+		return err
+	}
 	if err = e.resumeBackupWriters(ctx, &s); err != nil {
 		return err
 	}
@@ -236,7 +242,8 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 	for i := range s.Runs {
 		if s.Runs[i].ID == run && (s.Runs[i].State == "running" || s.Runs[i].State == "needs_attention") {
 			s.Runs[i].State = "failed"
-			s.Runs[i].Note = "Local operator resolved the interrupted run after inspection; no successful recovery was inferred."
+			// The run keeps its record of writers Docker no longer had.
+			s.Runs[i].Note = joinNote("Local operator resolved the interrupted run after inspection; no successful recovery was inferred.", keptRemovedWriters(s.Runs[i].Note))
 			if s.BeforeEffects == run {
 				s.BeforeEffects = uuid.Nil
 			}
@@ -252,7 +259,11 @@ func (e *Engine) ResolveScheduledRun(ctx context.Context, policy, run uuid.UUID)
 			})
 		}
 	}
-	return e.settleRunCommands(policy, run)
+	// A run that ended with its writers still stopped is resolved once they are settled.
+	if err = e.settleRunCommands(policy, run); stopper && errors.Is(err, errRunNotAwaiting) {
+		return nil
+	}
+	return err
 }
 
 const resolvedRunNote = "Local operator resolved the command's interrupted run after inspection; no success was inferred."
@@ -276,13 +287,15 @@ func (e *Engine) resolveRecoveryRun(ctx context.Context, policy, run uuid.UUID) 
 	return e.settleRunCommands(policy, run)
 }
 
+var errRunNotAwaiting = errors.New("run is not awaiting local inspection")
+
 // settleRunCommands fails the commands of a run with no schedule entry awaiting inspection, once
 // nothing the run started is still running.
 func (e *Engine) settleRunCommands(policy, run uuid.UUID) error {
 	return e.Journal.db.Update(func(tx *bolt.Tx) error {
 		settled, err := e.Journal.failRunCommands(tx, policy, run, resolvedRunNote)
 		if err == nil && settled == 0 {
-			err = errors.New("run is not awaiting local inspection")
+			err = errRunNotAwaiting
 		}
 		return err
 	})
