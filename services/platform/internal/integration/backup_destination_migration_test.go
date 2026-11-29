@@ -34,7 +34,8 @@ func TestDestinationBindingMigrationBindsEachExistingDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = provider.ApplyVersion(ctx, destinationBindingMigration, false); err != nil {
+	// Later migrations depend on what this one adds, so the schema goes back to before it.
+	if _, err = provider.DownTo(ctx, destinationBindingMigration-1); err != nil {
 		t.Fatal(err)
 	}
 	destination := func(kind string) uuid.UUID {
@@ -60,7 +61,7 @@ func TestDestinationBindingMigrationBindsEachExistingDestination(t *testing.T) {
 	policy(first.Server.Id, jobOnly, "container-job")
 	policy(first.Server.Id, local, "quiesced-files")
 	policy(other.Server.Id, local, "quiesced-files")
-	if _, err = provider.ApplyVersion(ctx, destinationBindingMigration, true); err != nil {
+	if _, err = provider.Up(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = dbmigrate.Check(ctx, f.st.Pool.Config().ConnString()); err != nil {
