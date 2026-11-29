@@ -108,8 +108,22 @@ WHERE workspace_id = @workspace_id AND id = @id AND state IN ('minting','active'
 -- unscoped: a key still minting past its deadline was left by a mint that stopped before it could
 -- activate or latch the key, such as one cut off by a restart. No create call for it starts after
 -- the deadline, and ClaimDueBackupStorageKey still waits five minutes more before revoking it.
-UPDATE backup_storage_keys SET state='revoking',last_error=COALESCE(last_error,'timeout'),next_attempt_at=clock_timestamp()
-WHERE state = 'minting' AND mint_deadline <= clock_timestamp();
+-- Latching wakes the keys' destinations, which brings their workspaces' re-mint turns forward as
+-- the latch commits, so it takes those turns first, and its keys, skipping any a write holds: a
+-- workspace's write, however long, holds up only that workspace's expired keys, to a later pass.
+WITH expired AS MATERIALIZED (
+    SELECT k.id,k.workspace_id FROM backup_storage_keys k WHERE k.state = 'minting' AND k.mint_deadline <= clock_timestamp()
+), turns AS MATERIALIZED (
+    SELECT t.workspace_id FROM backup_remint_turns t WHERE t.workspace_id IN (SELECT workspace_id FROM expired)
+    ORDER BY t.workspace_id FOR UPDATE SKIP LOCKED
+), latched AS (
+    SELECT k.id FROM backup_storage_keys k JOIN expired e ON e.id = k.id
+    WHERE k.state = 'minting' AND (e.workspace_id IN (SELECT workspace_id FROM turns)
+        OR NOT EXISTS(SELECT FROM backup_remint_turns t WHERE t.workspace_id = e.workspace_id))
+    FOR UPDATE OF k SKIP LOCKED
+)
+UPDATE backup_storage_keys k SET state='revoking',last_error=COALESCE(k.last_error,'timeout'),next_attempt_at=clock_timestamp()
+FROM latched l WHERE k.id = l.id AND k.state = 'minting' AND k.mint_deadline <= clock_timestamp();
 
 -- name: LatchServerBackupStorageKeys :many
 -- A revoked server's keys, except those handed over at its current revocation.
@@ -294,8 +308,9 @@ SELECT workspace_id FROM backup_remint_turns WHERE workspace_id = @workspace_id 
 -- attempt on before the mint runs. Each of these is an index probe, whatever keys the destination
 -- ever had. A look answers the destination's wakes and parks it until it could next need a key by
 -- time alone: the end of its back-off or claim, or its active key's rotation; whatever else can
--- make it need one wakes it again. The turn moves to the workspace's next wake, but no earlier
--- than now, so each workspace with a destination woken has one looked at before any has a second.
+-- make it need one wakes it again. The turn moves to the workspace's next other wake, but no
+-- earlier than now, so each workspace with a destination woken has one looked at before any has a
+-- second; the look's own park, and its claim's next attempt, bring it forward as the look commits.
 -- looked is false when the destination woken is held by a write, which the next pass looks at.
 WITH wake AS (
     SELECT w.destination_id FROM backup_remint_wakes w
@@ -349,12 +364,10 @@ WITH wake AS (
     INSERT INTO backup_remint_wakes(workspace_id,destination_id,wake_at)
     SELECT @workspace_id,verdict.id,verdict.next FROM verdict WHERE NOT verdict.due AND verdict.next IS NOT NULL
 ), served AS (
-    UPDATE backup_remint_turns t SET ready_at = GREATEST(clock_timestamp(),LEAST(
+    UPDATE backup_remint_turns t SET ready_at = GREATEST(clock_timestamp(),
         COALESCE((SELECT w.wake_at FROM backup_remint_wakes w
             WHERE w.workspace_id = @workspace_id AND w.destination_id <> ALL(SELECT destination_id FROM cleared)
-            ORDER BY w.wake_at LIMIT 1),'infinity'::timestamptz),
-        COALESCE((SELECT verdict.next FROM verdict WHERE NOT verdict.due),'infinity'::timestamptz),
-        COALESCE((SELECT claimed.remint_next_at FROM claimed),'infinity'::timestamptz)))
+            ORDER BY w.wake_at LIMIT 1),'infinity'::timestamptz))
     WHERE t.workspace_id = @workspace_id
 )
 SELECT EXISTS(SELECT FROM cleared)::bool AS looked,claimed.id FROM (SELECT) one LEFT JOIN claimed ON true;

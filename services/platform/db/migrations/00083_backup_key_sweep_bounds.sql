@@ -209,6 +209,7 @@ DROP FUNCTION backup_remint_woken();
 DROP FUNCTION backup_remint_wake(uuid[],uuid[],timestamptz);
 DROP TABLE backup_remint_wakes;
 DROP TABLE backup_remint_turns;
+DROP INDEX backup_storage_keys_destination_activated;
 DROP INDEX backup_storage_keys_destination_minting;
 DROP TRIGGER backup_key_install_ready ON backup_storage_keys;
 DROP FUNCTION backup_key_install_ready();
