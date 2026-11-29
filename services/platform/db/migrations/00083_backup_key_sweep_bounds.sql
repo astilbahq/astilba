@@ -77,12 +77,12 @@ SELECT DISTINCT workspace_id,clock_timestamp() FROM backup_destinations WHERE ac
 -- Wakes managed destinations at wake_at. As the writing transaction commits, each wake brings its
 -- workspace's turn forward to then, or to now if that has passed, and a destination keeps only its
 -- earliest wake, so however often its writes wake it, a look answers one. The turn is the last row
--- a write locks, so a write, even one outside its workspace's write turn such as the sweep's latch
--- of every workspace's expired mints, never holds the turn while it waits on another row, nor
--- waits on a turn while it holds a row another write wants. A claim holding the turn makes the
--- write wait only for the claim; the write's wake, not yet committed, is outside the claim's look
--- and keeps the destination woken. Writes settle a workspace's wakes one at a time, in its turn,
--- and wakes are inserted, and so turns taken, in workspace order.
+-- a write locks, so a write never holds the turn while it waits on another row, nor waits on a
+-- turn while it holds a row another write wants; the one write that wakes several workspaces
+-- outside their write turns, the sweep's latch of expired mints, takes their turns and keys first,
+-- skipping any held. A claim holding the turn makes the write wait only for the claim; the write's
+-- wake, not yet committed, is outside the claim's look and keeps the destination woken. Writes
+-- settle a workspace's wakes one at a time, in its turn.
 -- +goose StatementBegin
 CREATE FUNCTION backup_remint_wake(workspaces uuid[],destinations uuid[],wake_at timestamptz) RETURNS void LANGUAGE sql AS $$
     INSERT INTO backup_remint_wakes(workspace_id,destination_id,wake_at)

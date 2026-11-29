@@ -418,8 +418,6 @@ func TestAKeyBroughtDueDuringAClaimKeepsItsTurn(t *testing.T) {
 	}
 }
 
-// claimKeyInstall claims as the key sweep does, in q's transaction: the readiest turn, then its
-// workspace's key due longest.
 // holdDestination holds a destination as a write does, until the returned func is called, so a
 // re-mint look skips it and leaves its wakes.
 func holdDestination(t *testing.T, k *keysFixture, destination uuid.UUID) func() {
@@ -436,6 +434,8 @@ func holdDestination(t *testing.T, k *keysFixture, destination uuid.UUID) func()
 	return func() { tx.Rollback(ctx) }
 }
 
+// claimKeyInstall claims as the key sweep does, in q's transaction: the readiest turn, then its
+// workspace's key due longest.
 func claimKeyInstall(ctx context.Context, q *db.Queries) (uuid.UUID, *uuid.UUID, error) {
 	ws, err := q.TakeKeyInstallTurn(ctx, []uuid.UUID{})
 	if err != nil {
@@ -732,6 +732,35 @@ func TestAHeldTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
 	}
 	if n := latch(); n != 1 || state(k.ws) != "revoking" {
 		t.Fatalf("once the turn was free the latch latched %d keys, the held one's %s", n, state(k.ws))
+	}
+
+	// A write holding an expired key itself, as a revocation of its server does, holds up only
+	// that key.
+	for ws, key := range map[uuid.UUID]uuid.UUID{k.ws: d.Keys[0].Id, o.ws: od.Keys[0].Id} {
+		var id uuid.UUID
+		if err := k.f.st.Pool.QueryRow(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,mint_deadline)
+			SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-expired-again-'||k.workspace_id,'minting',clock_timestamp() - interval '1 minute'
+			FROM backup_storage_keys k WHERE k.id=$1 RETURNING id`, key).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		expired[ws] = id
+	}
+	revocation, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revocation.Rollback(ctx)
+	if _, err = revocation.Exec(ctx, `SELECT FROM backup_storage_keys WHERE id=$1 FOR UPDATE`, expired[o.ws]); err != nil {
+		t.Fatal(err)
+	}
+	if n := latch(); n != 1 || state(k.ws) != "revoking" || state(o.ws) != "minting" {
+		t.Fatalf("with one workspace's key held the latch latched %d keys, the other's %s and the held one's %s", n, state(k.ws), state(o.ws))
+	}
+	if err = revocation.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := latch(); n != 1 || state(o.ws) != "revoking" {
+		t.Fatalf("once the key was free the latch latched %d keys, the held one's %s", n, state(o.ws))
 	}
 }
 

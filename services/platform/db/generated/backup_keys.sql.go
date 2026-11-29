@@ -1019,10 +1019,10 @@ func (q *Queries) LatchEndedRecoveryKeys(ctx context.Context) ([]LatchEndedRecov
 
 const latchExpiredMintingKeys = `-- name: LatchExpiredMintingKeys :execrows
 WITH expired AS MATERIALIZED (
-    SELECT k.id,k.workspace_id FROM backup_storage_keys k WHERE k.state = 'minting' AND k.mint_deadline <= clock_timestamp()
+    SELECT k.id,k.workspace_id FROM backup_storage_keys k WHERE k.state = 'minting' AND k.mint_deadline <= now()
 ), turns AS MATERIALIZED (
     SELECT t.workspace_id FROM backup_remint_turns t WHERE t.workspace_id IN (SELECT workspace_id FROM expired)
-    ORDER BY t.workspace_id FOR UPDATE SKIP LOCKED
+    FOR UPDATE SKIP LOCKED
 ), latched AS (
     SELECT k.id FROM backup_storage_keys k JOIN expired e ON e.id = k.id
     WHERE k.state = 'minting' AND (e.workspace_id IN (SELECT workspace_id FROM turns)
