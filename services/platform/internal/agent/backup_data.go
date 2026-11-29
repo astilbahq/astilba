@@ -399,12 +399,14 @@ func (e *Engine) postgresManifest(ctx context.Context, db pgClient, a domain.App
 			continue
 		}
 		// A role's setting is kept as it was written. The user's sessions take it as SET would,
-		// whose result is the value as the server shows it, until the transaction ends.
-		out, err := e.pgQuery(ctx, db, a, "SELECT pg_catalog.set_config("+quoteLiteral(name)+", "+quoteLiteral(value)+", true)")
-		if err != nil {
-			return errors.New("cannot read the database user's own " + name + " setting as the server takes it: if it's no longer valid, reset it with ALTER ROLE " + quoteIdentifier(a.Postgres.Username) + " RESET " + name)
+		// whose result is the value as the server shows it, until the transaction ends. One this
+		// session can't take, such as a text search configuration the user's own search_path
+		// finds, or one since dropped, is recorded as written: no initdb gives that, so the
+		// restore's note names it.
+		if out, err := e.pgQuery(ctx, db, a, "SELECT pg_catalog.set_config("+quoteLiteral(name)+", "+quoteLiteral(value)+", true)"); err == nil {
+			value = strings.TrimSuffix(string(out), "\n")
 		}
-		m.ServerSettings[name] = strings.TrimSuffix(string(out), "\n")
+		m.ServerSettings[name] = value
 	}
 	m.Image = image
 	m.Database = a.Postgres.Database
