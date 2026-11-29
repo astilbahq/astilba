@@ -129,8 +129,9 @@ func nativePostgresInPlaceUpdate(t *testing.T, e *Engine, base deployment.Plan, 
 	ctx := context.Background()
 	current, _ := domain.CurrentPostgres(major)
 	var retired domain.PostgresRelease
+	// The oldest, an earlier version rather than an earlier build of the current one.
 	for _, r := range domain.PostgresReleases() {
-		if r.Major() == major && r.Retired() {
+		if r.Major() == major && r.Retired() && retired.Image == "" {
 			retired = r
 		}
 	}

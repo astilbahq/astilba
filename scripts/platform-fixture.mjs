@@ -166,7 +166,7 @@ try {
     `com.astilba.p1-test=${owned}`,
     "--env-file",
     envfile,
-    "postgres:18.7-alpine3.23@sha256:e6014245dccbc0f28b07dac8e3f793c94a18420f78690e9db547957514a524f1",
+    "postgres:18.7-alpine3.23@sha256:339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5",
   ]);
   created = true;
   let ready = false;

@@ -4057,10 +4057,10 @@ export interface components {
         PostgresRelease: {
             /** @description Exact digest-pinned image reference. */
             image: string;
-            /** @description Version people read, such as 18.6. */
+            /** @description Release people read: its version, such as 18.6, or a version and "(earlier build)", such as 18.7 (earlier build), for a build a later pin of the same version replaced. */
             name: string;
             major: number;
-            /** @description Whether a new database of this major runs this release. */
+            /** @description Whether a new database of this major runs this release. Exactly one release of each major is current, the latest build of its newest version. */
             current: boolean;
             /** @description Where the image keeps its data volume. */
             mount: string;

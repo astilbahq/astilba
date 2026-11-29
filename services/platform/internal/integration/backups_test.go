@@ -139,8 +139,9 @@ func TestBackupScopeHydrationReportsAndCutover(t *testing.T) {
 	target := uuid.New()
 	// A backup an earlier 18 release took, restored by the database's own, later release.
 	var retired18 string
+	// The oldest, an earlier version rather than an earlier build of the current one.
 	for _, r := range domain.PostgresReleases() {
-		if r.Major() == 18 && r.Retired() {
+		if r.Major() == 18 && r.Retired() && retired18 == "" {
 			retired18 = r.Image
 		}
 	}

@@ -30,11 +30,12 @@ var (
 )
 
 // The table is what every check reads, so a wrong row strands data. Each row must name the
-// version, line and layout its pinned tag says, and the exported pins must be current.
+// version, line and layout its pinned tag says, a major's rows must run oldest first, so its
+// last is current, and the exported pins must be current.
 func TestPostgresReleaseTableDescribesItsPins(t *testing.T) {
 	pinned := regexp.MustCompile(`^postgres:([0-9]+)\.([0-9]+)-(alpine[0-9.]+)@sha256:[0-9a-f]{64}$`)
-	seen := map[string]bool{}
-	versions := map[int]bool{}
+	seen, names := map[string]bool{}, map[string]bool{}
+	newest, lines := map[int]int{}, map[int]string{}
 	layout := map[int][2]string{17: {"/var/lib/postgresql/data", "/var/lib/postgresql/data"}, 18: {"/var/lib/postgresql", "/var/lib/postgresql/18/docker"}}
 	for _, r := range PostgresReleases() {
 		m := pinned.FindStringSubmatch(r.Image)
@@ -43,16 +44,23 @@ func TestPostgresReleaseTableDescribesItsPins(t *testing.T) {
 		}
 		major, _ := strconv.Atoi(m[1])
 		minor, _ := strconv.Atoi(m[2])
-		if r.Version != major*10000+minor || r.Line != m[3] || r.Name() != m[1]+"."+m[2] {
-			t.Errorf("%s: version %d, line %s and name %s differ from its tag", r.Image, r.Version, r.Line, r.Name())
+		if r.Version != major*10000+minor || r.Line != m[3] || r.VersionName() != m[1]+"."+m[2] {
+			t.Errorf("%s: version %d, line %s and name %s differ from its tag", r.Image, r.Version, r.Line, r.VersionName())
 		}
 		if want, ok := layout[r.Major()]; !ok || r.Mount != want[0] || r.DataDirectory != want[1] {
 			t.Errorf("%s: layout %s, %s differs from its major's", r.Image, r.Mount, r.DataDirectory)
 		}
-		if seen[r.Image] || versions[r.Version] {
-			t.Errorf("%s is listed twice", r.Image)
+		if seen[r.Image] || names[r.Name()] {
+			t.Errorf("%s is listed twice, or its name %s is", r.Image, r.Name())
 		}
-		seen[r.Image], versions[r.Version] = true, true
+		if r.Version < newest[r.Major()] {
+			t.Errorf("%s is listed after a newer release of its major", r.Image)
+		}
+		// A later build is a rebuild of the same tag, so it keeps the version's line.
+		if line, ok := lines[r.Version]; ok && line != r.Line {
+			t.Errorf("%s is a build of %s on another line", r.Image, r.VersionName())
+		}
+		seen[r.Image], names[r.Name()], newest[r.Major()], lines[r.Version] = true, true, r.Version, r.Line
 		if got, ok := PostgresReleaseOf(r.Image); !ok || got.Image != r.Image || PostgresMount(r.Image) != r.Mount {
 			t.Errorf("%s does not resolve to itself", r.Image)
 		}
@@ -178,6 +186,72 @@ func TestPreviewDatabaseStartsOnTheCurrentRelease(t *testing.T) {
 		if got := *preview.Applications[0].Source.Image; got != c.want || *template.Applications[0].Source.Image != c.template {
 			t.Errorf("a preview of a %s database runs %s, want %s", c.template, got, c.want)
 		}
+	}
+}
+
+// PLAT-481. Pinning an upstream rebuild of a version adds a later build of it, which a new database
+// runs. The earlier build is retired and named apart, but its data is the version's: either build
+// opens the other's with no index rebuilt, and a backup from one restores in the other.
+func TestPostgresRebuildRetiresTheEarlierBuild(t *testing.T) {
+	rebuilt := pg187
+	rebuilt.Image = "postgres:18.7-alpine3.23@sha256:" + strings.Repeat("7", 64)
+	withReleases(t, []PostgresRelease{pg1710, pg1712, pg184, pg187, rebuilt})
+	if current, _ := CurrentPostgres(18); current.Image != rebuilt.Image || !pg187.Retired() || rebuilt.Retired() || !pg184.Retired() {
+		t.Fatal("the later build is not its major's only current release")
+	}
+	if pg187.Name() != "18.7 (earlier build)" || rebuilt.Name() != "18.7" || pg187.VersionName() != "18.7" || pg184.Name() != "18.4" {
+		t.Errorf("the builds are named %q and %q", pg187.Name(), rebuilt.Name())
+	}
+	for _, c := range [][2]PostgresRelease{{rebuilt, pg187}, {pg187, rebuilt}} {
+		serving, source := c[0], c[1]
+		if err := serving.OpensDataFrom(source); err != nil {
+			t.Errorf("%s does not open data %s wrote: %v", serving.Name(), source.Name(), err)
+		}
+		if err := serving.RestoresArchiveFrom(source); err != nil {
+			t.Errorf("%s does not restore a backup %s took: %v", serving.Name(), source.Name(), err)
+		}
+		if queries := serving.ReindexSince(source); len(queries) != 0 {
+			t.Errorf("%s rebuilds indexes after %s", serving.Name(), source.Name())
+		}
+	}
+	if err := pg184.RestoresArchiveFrom(pg187); err == nil || !strings.Contains(err.Error(), "taken on PostgreSQL 18.7 (earlier build)") || !strings.Contains(err.Error(), "Update the database to PostgreSQL 18.7 or later") {
+		t.Errorf("a backup from a newer build is refused with: %v", err)
+	}
+	// A rebuild on another line sorts with other libraries, whatever its version.
+	otherLine := pg187
+	otherLine.Image, otherLine.Line = "postgres:18.7-alpine3.24@sha256:"+strings.Repeat("8", 64), "alpine3.24"
+	if err := otherLine.OpensDataFrom(pg187); err == nil || !strings.Contains(err.Error(), "sorting libraries differ") {
+		t.Errorf("a build of another line opened the data: %v", err)
+	}
+	if FreshPostgresImage(pg187.Image) != rebuilt.Image {
+		t.Error("new storage started on the earlier build")
+	}
+	database, volume, secret := uuid.New(), uuid.New(), uuid.New()
+	spec := func(image string) Specification {
+		return Specification{Version: 1, Variables: []Variable{}, Volumes: []Volume{{ID: volume, Name: "Data"}}, Applications: []Application{{ID: database, Name: "Database", Kind: "postgres", Source: ApplicationSource{Kind: "image", Image: &image}, Postgres: &Postgres{Database: "app", Username: "app", PasswordSecretVersionID: secret}, Mounts: []VolumeMount{{VolumeID: volume, Target: PostgresMount(image)}}}}}
+	}
+	for _, c := range []struct {
+		next, applied string
+		refused       bool
+	}{
+		{next: pg187.Image, refused: true},
+		{next: pg187.Image, applied: pg187.Image},
+		{next: rebuilt.Image, applied: pg187.Image},
+		{next: pg187.Image, applied: rebuilt.Image, refused: true},
+	} {
+		applied := Specification{}
+		if c.applied != "" {
+			applied = spec(c.applied)
+		}
+		err := ValidateNewDraft(spec(c.next), applied)
+		if (err != nil) != c.refused || err != nil && !strings.Contains(err.Error(), "PostgreSQL 18.7 (earlier build) is retired, so Database cannot start on it. Choose PostgreSQL 18.7 for it.") {
+			t.Errorf("%s over %q: %v", c.next, c.applied, err)
+		}
+	}
+	// A later version retires both builds, which keep their names.
+	withReleases(t, []PostgresRelease{pg184, pg187, rebuilt, pg188})
+	if !pg187.Retired() || !rebuilt.Retired() || pg187.Name() != "18.7 (earlier build)" || rebuilt.Name() != "18.7" {
+		t.Error("a later version changed how the builds are retired or named")
 	}
 }
 

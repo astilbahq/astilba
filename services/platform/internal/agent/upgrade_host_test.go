@@ -168,8 +168,9 @@ func (h *nativeUpgradeHost) undisturbed(t *testing.T) {
 func retiredPostgres17(t *testing.T) domain.PostgresRelease {
 	t.Helper()
 	var retired domain.PostgresRelease
+	// The oldest, an earlier version rather than an earlier build of the current one.
 	for _, r := range domain.PostgresReleases() {
-		if r.Major() == 17 && r.Retired() {
+		if r.Major() == 17 && r.Retired() && retired.Image == "" {
 			retired = r
 		}
 	}

@@ -48,6 +48,24 @@ func TestPostgresVersionChangeAllowsOnlyAForwardUpdateInPlace(t *testing.T) {
 	if got := PostgresUpdates(spec(retired18.Image, volume), spec(current18.Image, volume)); got[database].Image != retired18.Image || len(got) != 1 {
 		t.Errorf("updates: %v", got)
 	}
+	// PLAT-481. A later build of a version replaces an earlier one in place with nothing to
+	// rebuild, and the plan names the build it leaves.
+	var earlier, later domain.PostgresRelease
+	releases := domain.PostgresReleases()
+	for i, r := range releases {
+		for _, next := range releases[i+1:] {
+			if next.Version == r.Version && later.Image == "" {
+				earlier, later = r, next
+			}
+		}
+	}
+	if later.Image == "" {
+		t.Fatal("no version has two builds")
+	}
+	effects = strings.Join(Effects(spec(later.Image, volume), spec(earlier.Image, volume), false), "\n")
+	if !strings.Contains(effects, "Update Database from PostgreSQL "+later.VersionName()+" (earlier build) to "+later.Name()+" in place: the database restarts on its existing data.") || strings.Contains(effects, "rebuild the indexes") {
+		t.Errorf("the plan does not describe the move to the later build: %s", effects)
+	}
 }
 
 func releaseOf(t *testing.T, name string) domain.PostgresRelease {

@@ -244,8 +244,9 @@ func TestStoppingDuringTheRebuildLeavesItToResume(t *testing.T) {
 	}
 	e := &Engine{Docker: docker, Journal: journal}
 	var retired domain.PostgresRelease
+	// The oldest, an earlier version whose update rebuilds indexes.
 	for _, r := range domain.PostgresReleases() {
-		if r.Major() == 18 && r.Retired() {
+		if r.Major() == 18 && r.Retired() && retired.Image == "" {
 			retired = r
 		}
 	}
@@ -273,6 +274,44 @@ func TestStoppingDuringTheRebuildLeavesItToResume(t *testing.T) {
 	}
 	if record, _, _ := journal.postgresData(volume); record.Image != retired.Image || record.Served != image {
 		t.Fatalf("a stopped rebuild advanced the record: %+v", record)
+	}
+}
+
+// PLAT-481. Builds of one version hold the same data. A database moving from an earlier build to
+// a later one starts on its data with nothing rebuilt, and the volume then records the later
+// build.
+func TestAnotherBuildOfTheVersionOpensItsDataWithoutARebuild(t *testing.T) {
+	journal, base := testVisualJournal(t)
+	docker, err := client.New(client.WithHost("unix:///nonexistent/astilba-test.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Docker: docker, Journal: journal}
+	var earlier, later domain.PostgresRelease
+	releases := domain.PostgresReleases()
+	for i, r := range releases {
+		for _, next := range releases[i+1:] {
+			if next.Version == r.Version && later.Image == "" {
+				earlier, later = r, next
+			}
+		}
+	}
+	if later.Image == "" {
+		t.Fatal("no version has two builds")
+	}
+	volume, image := uuid.New(), later.Image
+	a := domain.Application{ID: uuid.New(), Name: "Database", Kind: "postgres", Source: domain.ApplicationSource{Kind: "image", Image: &image}, Postgres: &domain.Postgres{Database: "app", Username: "app"}, Mounts: []domain.VolumeMount{{VolumeID: volume, Target: later.Mount}}}
+	p := base
+	p.Specification.Applications = []domain.Application{a}
+	if err = journal.savePostgresData(volume, postgresData{Image: earlier.Image}); err != nil {
+		t.Fatal(err)
+	}
+	steps := 0
+	if note, err := e.reindexPostgres(context.Background(), p.WithHash(), func() error { steps++; return nil }); err != nil || note != "" || steps != 0 {
+		t.Fatalf("moving to another build ran a rebuild: %q, %v, %d steps", note, err, steps)
+	}
+	if record, _, _ := journal.postgresData(volume); record != (postgresData{Image: later.Image}) {
+		t.Fatalf("the volume records %+v, not the later build", record)
 	}
 }
 

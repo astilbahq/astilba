@@ -8182,9 +8182,9 @@
       required: [image, name, major, current, mount]
       properties:
         image: {type: string, description: Exact digest-pinned image reference.}
-        name: {type: string, description: 'Version people read, such as 18.6.'}
+        name: {type: string, description: 'Release people read: its version, such as 18.6, or a version and "(earlier build)", such as 18.7 (earlier build), for a build a later pin of the same version replaced.'}
         major: {type: integer}
-        current: {type: boolean, description: Whether a new database of this major runs this release.}
+        current: {type: boolean, description: 'Whether a new database of this major runs this release. Exactly one release of each major is current, the latest build of its newest version.'}
         mount: {type: string, description: Where the image keeps its data volume.}
     CatalogRecipe:
       type: object
