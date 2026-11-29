@@ -88,7 +88,8 @@ func TestOlderArchivesImportAccountsRotatingEvery90Days(t *testing.T) {
 
 // The key sweep and installs read every workspace's key installs in one statement, and a re-mint
 // reads its destination's policy generations, so an archive is refused unless its installs are the
-// list activation writes and each policy's configured and reported generations are counters.
+// list activation writes and each policy's configured and reported generations are counters. Nor
+// may it hold a key still minting, which the sweep latches across workspaces.
 func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 	raw, err := os.ReadFile("testdata/workspace-v1.json")
 	if err != nil {
@@ -145,6 +146,12 @@ func TestImportsRefuseInstallsAndGenerationsTheSweepCantRead(t *testing.T) {
 		}
 	}
 	setValue(key, "installs", installs)
+	// An export never holds a key still minting, which the sweep latches across workspaces.
+	setValue(key, "state", "minting")
+	if decodes() {
+		t.Error("a key still minting was accepted")
+	}
+	setValue(key, "state", nil)
 	for _, bad := range []any{"x", 1.5, MaxCounter + 1} {
 		setValue(policy, "status", map[string]any{"generation": bad})
 		if decodes() {

@@ -1027,6 +1027,7 @@ WITH expired AS MATERIALIZED (
     SELECT k.id FROM backup_storage_keys k JOIN expired e ON e.id = k.id
     WHERE k.state = 'minting' AND (e.workspace_id IN (SELECT workspace_id FROM turns)
         OR NOT EXISTS(SELECT FROM backup_remint_turns t WHERE t.workspace_id = e.workspace_id))
+    ORDER BY k.mint_deadline,k.id LIMIT 1000
     FOR UPDATE OF k SKIP LOCKED
 )
 UPDATE backup_storage_keys k SET state='revoking',last_error=COALESCE(k.last_error,'timeout'),next_attempt_at=clock_timestamp()
@@ -1039,6 +1040,8 @@ FROM latched l WHERE k.id = l.id AND k.state = 'minting' AND k.mint_deadline <= 
 // Latching wakes the keys' destinations, which brings their workspaces' re-mint turns forward as
 // the latch commits, so it takes those turns first, and its keys, skipping any a write holds: a
 // workspace's write, however long, holds up only that workspace's expired keys, to a later pass.
+// Only a mint cut off by a restart leaves one, and an import can't bring one in, so there are few;
+// a statement still latches at most 1,000, the oldest first, and the next pass goes on.
 func (q *Queries) LatchExpiredMintingKeys(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, latchExpiredMintingKeys)
 	if err != nil {
