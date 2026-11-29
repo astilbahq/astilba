@@ -364,6 +364,24 @@ func (q *Queries) ReleaseRevokedHostPreviews(ctx context.Context, arg ReleaseRev
 	return items, nil
 }
 
+const replanPreview = `-- name: ReplanPreview :exec
+UPDATE preview_requests SET plan_id = NULL, state = 'deploying', note = $1, updated_at = now(), next_check_at = now()
+WHERE workspace_id = $2 AND id = $3
+`
+
+type ReplanPreviewParams struct {
+	Note        string    `json:"note"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// Drops a preview's resolved plan, which a pin bump made unappliable, so the next pass promotes its
+// build again.
+func (q *Queries) ReplanPreview(ctx context.Context, arg ReplanPreviewParams) error {
+	_, err := q.db.Exec(ctx, replanPreview, arg.Note, arg.WorkspaceID, arg.ID)
+	return err
+}
+
 const withdrawRevokedHostPreviewApprovals = `-- name: WithdrawRevokedHostPreviewApprovals :exec
 UPDATE preview_policies SET generation=generation+1,note = $1
 WHERE workspace_id = $2 AND server_id = $3

@@ -556,14 +556,7 @@ func (s *Service) reconcilePreview(ctx context.Context, tx pgx.Tx, git *gitAnswe
 	var deployed *uuid.UUID
 	err = tx.QueryRow(ctx, "SELECT id FROM execution_operations WHERE visual_plan_id=$1", *r.Plan).Scan(&deployed)
 	if errors.Is(err, pgx.ErrNoRows) {
-		op, e := s.applyVisualPlan(ctx, tx, p.Workspace, p.Project, *r.View.EnvironmentId, *r.Plan, uuid.New())
-		if e != nil {
-			return e
-		}
-		if _, err = tx.Exec(ctx, "UPDATE preview_requests SET operation_id=$2 WHERE id=$1", id, op.Id); err != nil {
-			return err
-		}
-		return s.previewState(ctx, tx, id, "deploying", "Deploying the verified preview.", time.Minute)
+		return s.deployPreview(ctx, tx, p, r)
 	}
 	if err != nil {
 		return err

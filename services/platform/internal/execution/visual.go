@@ -119,6 +119,13 @@ func (s *Service) createVisualPlan(ctx context.Context, tx pgx.Tx, keys valueKey
 		if err = domain.ValidateNewCompose(v.Spec); err != nil {
 			return err
 		}
+		previous, err := appliedSpecification(ctx, tx, ws, env, v.Applied)
+		if err != nil {
+			return err
+		}
+		if err = domain.RefuseRetiredPostgres(v.Spec, previous); err != nil {
+			return err
+		}
 		var imported *uuid.UUID
 		err = tx.QueryRow(ctx, "SELECT imported_revision_id FROM git_sources WHERE workspace_id=$1 AND environment_id=$2", ws, env).Scan(&imported)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -193,16 +200,6 @@ func (s *Service) createVisualPlan(ctx context.Context, tx pgx.Tx, keys valueKey
 		}
 		if err := s.validateVisualSecrets(ctx, tx, keys, ws, env, v.Spec); err != nil {
 			return err
-		}
-		previous := domain.Specification{}
-		if v.Applied != nil {
-			var raw []byte
-			if err := tx.QueryRow(ctx, "SELECT specification FROM specification_revisions WHERE workspace_id=$1 AND environment_id=$2 AND id=$3", ws, env, v.Applied).Scan(&raw); err != nil {
-				return err
-			}
-			if json.Unmarshal(raw, &previous) != nil {
-				return errors.New("invalid applied specification")
-			}
 		}
 		if err = deployment.PostgresVersionChange(previous, v.Spec); err != nil {
 			return &domain.Error{Code: "invalid_input", Message: err.Error() + ".", Fields: []string{"applications.postgres.upgrade"}}
@@ -363,6 +360,24 @@ func (s *Service) VisualPlan(ctx context.Context, p store.Principal, ws, pid, en
 	})
 	return out, err
 }
+
+// appliedSpecification reads the applied revision's specification, or an empty one when nothing
+// is applied.
+func appliedSpecification(ctx context.Context, tx pgx.Tx, ws, env uuid.UUID, applied *uuid.UUID) (domain.Specification, error) {
+	var out domain.Specification
+	if applied == nil {
+		return out, nil
+	}
+	var raw []byte
+	if err := tx.QueryRow(ctx, "SELECT specification FROM specification_revisions WHERE workspace_id=$1 AND environment_id=$2 AND id=$3", ws, env, applied).Scan(&raw); err != nil {
+		return out, err
+	}
+	if json.Unmarshal(raw, &out) != nil {
+		return out, errors.New("invalid applied specification")
+	}
+	return out, nil
+}
+
 func readPlan(ctx context.Context, tx pgx.Tx, ws, env, id uuid.UUID) (deployment.Plan, error) {
 	var p deployment.Plan
 	var raw []byte
@@ -407,6 +422,14 @@ func (s *Service) applyVisualPlan(ctx context.Context, tx pgx.Tx, ws, pid, env, 
 			}
 		} else if plan.UnitID != v.Unit || v.Server != nil && *v.Server != plan.ServerID {
 			return domain.Conflict
+		}
+		// A pin bump between planning and applying retires a release the plan names.
+		applied, err := appliedSpecification(ctx, tx, ws, env, v.Applied)
+		if err != nil {
+			return err
+		}
+		if err = domain.RefuseRetiredPostgres(plan.Specification, applied); err != nil {
+			return err
 		}
 		if err = s.Store.ValidateApplicationRoutes(ctx, tx, ws, env, plan.Specification, &plan.ServerID); err != nil {
 			return err

@@ -126,3 +126,9 @@ FROM environments e WHERE e.workspace_id = @workspace_id AND e.id = @id;
 -- Fails a request whose step was refused for good, recording the step's key and the reason.
 UPDATE preview_requests SET state = 'failed', note = @note, refused_key = @refused_key, refusal_note = @note, updated_at = now(), next_check_at = now() + interval '5 minutes'
 WHERE workspace_id = @workspace_id AND id = @id;
+
+-- name: ReplanPreview :exec
+-- Drops a preview's resolved plan, which a pin bump made unappliable, so the next pass promotes its
+-- build again.
+UPDATE preview_requests SET plan_id = NULL, state = 'deploying', note = @note, updated_at = now(), next_check_at = now()
+WHERE workspace_id = @workspace_id AND id = @id;

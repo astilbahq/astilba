@@ -82,6 +82,21 @@ func ValidatePreviewTemplate(s Specification, target uuid.UUID) error {
 	return nil
 }
 
+// RefreshPreviewDatabases moves each database of a preview's specification that the applied
+// specification does not run on its release to its major's current release, where RemapPreview
+// starts one. Nobody chooses a preview's releases, so a pin bump that retires the release before the
+// preview first deploys moves its database rather than refusing the preview for good. A database
+// the preview already runs stays on its release, as any other may.
+func RefreshPreviewDatabases(spec *Specification, applied Specification) {
+	running := runningPostgres(applied)
+	for i := range spec.Applications {
+		if a := &spec.Applications[i]; a.Postgres != nil && a.Source.Image != nil && running[a.ID] != *a.Source.Image {
+			fresh := FreshPostgresImage(*a.Source.Image)
+			a.Source.Image = &fresh
+		}
+	}
+}
+
 // RemapPreview copies intent, not live resources, artifacts or production routes.
 // Secret mapping is supplied from the separately scoped template store.
 func RemapPreview(source Specification, ids, secrets map[uuid.UUID]uuid.UUID, hostname func(uuid.UUID) string) (Specification, error) {

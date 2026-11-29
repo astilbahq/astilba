@@ -2,11 +2,14 @@ package integration
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/api"
+	"github.com/astilbahq/astilba/services/platform/internal/deployment"
 	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/astilbahq/astilba/services/platform/internal/execution"
 	"github.com/google/uuid"
@@ -134,4 +137,107 @@ func refuseOlderMember(t *testing.T, f *fixture, b *browser, flag *atomic.Int32,
 	if _, err := f.execution.Heartbeat(context.Background(), member, api.AgentHeartbeat{Capabilities: in.Capabilities, Preflight: in.Preflight}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// PLAT-664. A pin bump retires releases that stored drafts and plans already name, so the rule that
+// no database starts on a retired release holds where a plan is prepared and applied, not only where
+// a draft is saved. A database the environment already runs on the release may stay there.
+func TestPlanRefusesANewDatabaseOnAReleaseRetiredSinceItsDraft(t *testing.T) {
+	f := setup(t)
+	b := f.browser(t)
+	ws := b.login("owner@example.test", f.password).Workspaces[0].Id
+	prefix := "/api/v1/workspaces/" + ws.String()
+	var project api.Project
+	b.call("POST", prefix+"/projects", map[string]string{"name": "Pin bump"}, 201, &project)
+	// Both kinds of retired release: an earlier version, and an earlier build of the current one.
+	var retired []domain.PostgresRelease
+	current, _ := domain.CurrentPostgres(18)
+	for _, r := range domain.PostgresReleases() {
+		if r.Major() == 18 && r.Retired() {
+			retired = append(retired, r)
+		}
+	}
+	if !slices.ContainsFunc(retired, func(r domain.PostgresRelease) bool { return r.Version == current.Version }) || !slices.ContainsFunc(retired, func(r domain.PostgresRelease) bool { return r.Version < current.Version }) {
+		t.Fatalf("PostgreSQL 18 has no earlier version and earlier build to retire: %+v", retired)
+	}
+	for _, release := range retired {
+		// A server runs one operation at a time, so each case plans onto its own.
+		enrolled, in, _ := enrollment(t, f, b, ws, "deployment")
+		yes := true
+		in.Capabilities.Visual = &yes
+		agentRequest(t, f.server.Client(), f.server.URL, "/agent/v1/enroll", "", in, 200, nil)
+		server := enrolled.Server.Id
+		var env api.Environment
+		b.call("POST", prefix+"/projects/"+project.Id.String()+"/environments", map[string]string{"name": "Database " + release.Name()}, 201, &env)
+		path := prefix + "/projects/" + project.Id.String() + "/environments/" + env.Id.String()
+		var secret api.SecretVersion
+		b.call("POST", path+"/secrets", map[string]string{"name": "Database password", "value": "pin-bump-password-canary"}, 201, &secret)
+		image, pg, vol := release.Image, uuid.New(), uuid.New()
+		spec := domain.Specification{Version: 1, Variables: []domain.Variable{}, Applications: []domain.Application{{ID: pg, Name: "Database", Kind: "postgres", Source: domain.ApplicationSource{Kind: "image", Image: &image}, Postgres: &domain.Postgres{Username: "app", Database: "app", PasswordSecretVersionID: secret.Id, Roles: domain.PostgresOwner}, Mounts: []domain.VolumeMount{{VolumeID: vol, Target: release.Mount}}}}, Volumes: []domain.Volume{{ID: vol, Name: "Data"}}}
+		// The draft was saved while its release was current; saving it now is refused.
+		if refused := string(b.call("PUT", path+"/draft", map[string]any{"baseRevisionId": env.DraftRevisionId, "specification": spec}, 400, nil)); !strings.Contains(refused, domain.RetiredPostgresField) {
+			t.Fatalf("a draft starting a database on the retired %s was refused otherwise: %s", release.Name(), refused)
+		}
+		draft := uuid.New()
+		if _, err := f.st.Pool.Exec(t.Context(), "INSERT INTO specification_revisions(workspace_id,environment_id,id,author_id,specification,content_hash) VALUES($1,$2,$3,$4,$5,$6)", ws, env.Id, draft, f.owner, claimBytes(t, spec), make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.Pool.Exec(t.Context(), "UPDATE environments SET draft_revision_id=$1 WHERE id=$2", draft, env.Id); err != nil {
+			t.Fatal(err)
+		}
+		want := "PostgreSQL " + release.Name() + " is retired, so Database cannot start on it. Choose PostgreSQL " + current.Name() + " for it."
+		refused := string(b.call("POST", path+"/deployment-plans", api.VisualPlanRequest{ServerId: server, BaseRevisionId: draft}, 400, nil))
+		if !strings.Contains(refused, domain.RetiredPostgresField) || !strings.Contains(refused, want) {
+			t.Fatalf("a new database was planned on the retired %s: %s", release.Name(), refused)
+		}
+		// A plan prepared before the pin bump is refused when applied.
+		planned := storeResolvedPlan(t, f, ws, env.Id, server, draft)
+		refused = string(b.call("POST", path+"/deployment-plans/"+planned.String()+"/apply", api.ApplyVisualPlan{IdempotencyKey: uuid.New()}, 400, nil))
+		if !strings.Contains(refused, domain.RetiredPostgresField) || !strings.Contains(refused, want) {
+			t.Fatalf("a plan of a new database on the retired %s was applied: %s", release.Name(), refused)
+		}
+		// Once the environment runs the database on the release, it may be redeployed there.
+		recordReviewedDeployment(t, f, ws, env.Id, draft, server, nil)
+		b.call("POST", path+"/deployment-plans", api.VisualPlanRequest{ServerId: server, BaseRevisionId: draft}, 201, nil)
+	}
+}
+
+// storeResolvedPlan stores the plan an agent resolved for revision, ready to apply, as one prepared
+// before the release table changed would be.
+func storeResolvedPlan(t *testing.T, f *fixture, ws, env, server, revision uuid.UUID) uuid.UUID {
+	t.Helper()
+	ctx := t.Context()
+	var unit uuid.UUID
+	var raw []byte
+	if err := f.st.Pool.QueryRow(ctx, "SELECT u.id,r.specification FROM deployment_units u JOIN specification_revisions r ON r.workspace_id=u.workspace_id AND r.environment_id=u.environment_id WHERE u.workspace_id=$1 AND u.environment_id=$2 AND u.primary_unit AND r.id=$3", ws, env, revision).Scan(&unit, &raw); err != nil {
+		t.Fatal(err)
+	}
+	spec, _, err := domain.ParseSpec(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	images := map[string]string{}
+	for _, app := range spec.Applications {
+		images[app.ID.String()] = *app.Source.Image
+	}
+	var generation int64
+	if err := f.st.Pool.QueryRow(ctx, "UPDATE environments SET execution_generation=execution_generation+1 WHERE workspace_id=$1 AND id=$2 RETURNING execution_generation", ws, env).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	plan := deployment.Plan{ID: uuid.New(), ServerID: server, EnvironmentID: env, UnitID: unit, RevisionID: revision, Recipe: deployment.Recipe, ExpiresAt: time.Now().Add(time.Hour), Specification: spec, Images: images}.WithHash()
+	body := deployment.Payload{Action: "resolve", Plan: plan}
+	resolve := api.ExecutionCommand{Id: uuid.New(), ServerId: server, EnvironmentId: env, ResourceId: unit, Generation: generation, Kind: "visual", Action: "inspect", PlanHash: body.Digest(), Deadline: time.Now().Add(time.Hour), Visual: claimMessage(t, body)}
+	for _, statement := range []struct {
+		sql  string
+		args []any
+	}{
+		{"INSERT INTO execution_operations(id,workspace_id,server_id,environment_id,generation,request_key,command,kind,state,report_sequence) VALUES($1,$2,$3,$4,$5,$6,$7,'visual','succeeded',1)", []any{resolve.Id, ws, server, env, generation, uuid.New(), claimBytes(t, resolve)}},
+		{"INSERT INTO visual_requests(id,workspace_id,server_id,environment_id,unit_id,revision_id,operation_id,candidate) VALUES($1,$2,$3,$4,$5,$6,$7,'{}')", []any{plan.ID, ws, server, env, unit, revision, resolve.Id}},
+		{"INSERT INTO visual_plans(id,workspace_id,environment_id,plan,host_review) VALUES($1,$2,$3,$4,false)", []any{plan.ID, ws, env, claimBytes(t, plan)}},
+	} {
+		if _, err := f.st.Pool.Exec(ctx, statement.sql, statement.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return plan.ID
 }
