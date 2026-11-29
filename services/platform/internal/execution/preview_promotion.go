@@ -3,9 +3,13 @@ package execution
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
+	"slices"
 	"time"
 
+	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/api"
+	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/astilbahq/astilba/services/platform/internal/pipeline"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -34,11 +38,22 @@ func (s *Service) promotePreview(ctx context.Context, tx pgx.Tx, git *gitAnswers
 	if err != nil {
 		return err
 	}
-	// Only the revision is refused for good. Planning also refuses on the server's state, such
-	// as a preflight that is not ready, which a later pass can find changed.
+	applied, err := appliedSpecification(ctx, tx, p.Workspace, *r.View.EnvironmentId, v.Applied)
+	if err != nil {
+		return err
+	}
+	// Only the revision, and an agent that cannot run it, are refused for good. Planning also
+	// refuses on the server's state, such as a preflight that is not ready, which a later pass can
+	// find changed.
 	var rev uuid.UUID
 	why, err := refusedChange(ctx, tx, func(tx pgx.Tx) (err error) {
 		if err = promoteSpecification(ctx, &v.Spec, *r.App, artifact); err != nil {
+			return err
+		}
+		domain.RefreshPreviewDatabases(&v.Spec, applied)
+		// A database moved to the current release can need an agent update, which the promotion
+		// key's host digest notices, as preview creation's check does.
+		if err = requirePostgresReleases(ctx, tx, p.Workspace, p.Server, v.Spec); err != nil {
 			return err
 		}
 		rev, err = s.writePipelineRevision(ctx, tx, p.Workspace, *r.View.EnvironmentId, v.Revision, p.Actor, v.Spec)
@@ -58,4 +73,34 @@ func (s *Service) promotePreview(ctx context.Context, tx pgx.Tx, git *gitAnswers
 		return err
 	}
 	return s.previewState(ctx, tx, id, "deploying", "Resolving preview images and runtime state.", time.Minute)
+}
+
+// deployPreview applies a preview's resolved plan. A pin bump since the plan was made can retire the
+// release a database in it starts on; the plan is then dropped, so the next pass promotes the build
+// again and RefreshPreviewDatabases moves the database to the current release.
+func (s *Service) deployPreview(ctx context.Context, tx pgx.Tx, p previewPolicy, r *previewRecord) error {
+	id := r.View.Id
+	// A savepoint keeps a refused apply from leaving partial claims.
+	nested, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	op, err := s.applyVisualPlan(ctx, nested, p.Workspace, p.Project, *r.View.EnvironmentId, *r.Plan, uuid.New())
+	if err != nil {
+		if rollback := nested.Rollback(ctx); rollback != nil {
+			return rollback
+		}
+		var invalid *domain.Error
+		if !errors.As(err, &invalid) || !slices.Contains(invalid.Fields, domain.RetiredPostgresField) {
+			return err
+		}
+		return db.New(tx).ReplanPreview(ctx, db.ReplanPreviewParams{WorkspaceID: p.Workspace, ID: id, Note: "Preparing the preview again on the current PostgreSQL release."})
+	}
+	if err = nested.Commit(ctx); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, "UPDATE preview_requests SET operation_id=$2 WHERE id=$1", id, op.Id); err != nil {
+		return err
+	}
+	return s.previewState(ctx, tx, id, "deploying", "Deploying the verified preview.", time.Minute)
 }

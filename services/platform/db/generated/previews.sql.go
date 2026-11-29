@@ -295,8 +295,14 @@ const releaseEndedPreviewRouteClaims = `-- name: ReleaseEndedPreviewRouteClaims 
 DELETE FROM route_claims c USING environments e, servers s
 WHERE c.workspace_id = $1 AND e.workspace_id=c.workspace_id AND e.id=c.environment_id AND e.purpose='preview'
     AND s.workspace_id=c.workspace_id AND s.id=c.server_id AND NOT s.revoked
+    AND ($2::uuid IS NULL OR c.server_id = $2::uuid)
     AND NOT EXISTS(SELECT 1 FROM preview_requests r WHERE r.workspace_id=e.workspace_id AND r.environment_id=e.id AND r.state<>'deleted')
 `
+
+type ReleaseEndedPreviewRouteClaimsParams struct {
+	WorkspaceID uuid.UUID  `json:"workspace_id"`
+	ServerID    *uuid.UUID `json:"server_id"`
+}
 
 // A preview's cleanup releases its hostnames and ports as it ends the request, once its host confirms
 // the removal. Revoking its host ends the request without that, and keeps them: the host may still
@@ -305,8 +311,10 @@ WHERE c.workspace_id = $1 AND e.workspace_id=c.workspace_id AND e.id=c.environme
 // renewal enrolls it as a clean machine, and a transfer's inventory must leave out every preview no
 // open request names (ServerControllerInventory). Recovery can end a request whose restored copy was
 // open, and merging never deletes, so it releases them this way on every host that isn't revoked.
-func (q *Queries) ReleaseEndedPreviewRouteClaims(ctx context.Context, workspaceID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, releaseEndedPreviewRouteClaims, workspaceID)
+// That proof completes the enrollment that renews or transfers the host, which releases them this
+// way on that host alone (server_id): another host's renewal code may be issued but not yet used.
+func (q *Queries) ReleaseEndedPreviewRouteClaims(ctx context.Context, arg ReleaseEndedPreviewRouteClaimsParams) error {
+	_, err := q.db.Exec(ctx, releaseEndedPreviewRouteClaims, arg.WorkspaceID, arg.ServerID)
 	return err
 }
 
@@ -315,12 +323,19 @@ UPDATE managed_volumes v SET deleted=true FROM environments e
 WHERE v.workspace_id = $1 AND NOT v.deleted AND e.workspace_id=v.workspace_id AND e.id=v.environment_id AND e.purpose='preview'
     AND NOT EXISTS(SELECT 1 FROM preview_requests r WHERE r.workspace_id=e.workspace_id AND r.environment_id=e.id AND r.state<>'deleted')
     AND NOT EXISTS(SELECT 1 FROM deployment_units u JOIN servers s ON s.workspace_id=u.workspace_id AND s.id=u.server_id WHERE u.workspace_id=v.workspace_id AND u.id=v.unit_id AND s.revoked)
+    AND ($2::uuid IS NULL OR EXISTS(SELECT 1 FROM deployment_units u WHERE u.workspace_id=v.workspace_id AND u.id=v.unit_id AND u.server_id = $2::uuid))
 `
 
+type ReleaseEndedPreviewVolumesParams struct {
+	WorkspaceID uuid.UUID  `json:"workspace_id"`
+	ServerID    *uuid.UUID `json:"server_id"`
+}
+
 // As ReleaseEndedPreviewRouteClaims, for the volumes a preview's cleanup deletes. A volume whose unit
-// is on a revoked host stays listed, as for anything a revoked host ran.
-func (q *Queries) ReleaseEndedPreviewVolumes(ctx context.Context, workspaceID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, releaseEndedPreviewVolumes, workspaceID)
+// is on a revoked host stays listed, as for anything a revoked host ran. Its row stays, binding the
+// volume to its environment, so no other environment's plan can mount what the host may still hold.
+func (q *Queries) ReleaseEndedPreviewVolumes(ctx context.Context, arg ReleaseEndedPreviewVolumesParams) error {
+	_, err := q.db.Exec(ctx, releaseEndedPreviewVolumes, arg.WorkspaceID, arg.ServerID)
 	return err
 }
 
@@ -362,6 +377,24 @@ func (q *Queries) ReleaseRevokedHostPreviews(ctx context.Context, arg ReleaseRev
 		return nil, err
 	}
 	return items, nil
+}
+
+const replanPreview = `-- name: ReplanPreview :exec
+UPDATE preview_requests SET plan_id = NULL, state = 'deploying', note = $1, updated_at = now(), next_check_at = now()
+WHERE workspace_id = $2 AND id = $3
+`
+
+type ReplanPreviewParams struct {
+	Note        string    `json:"note"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// Drops a preview's resolved plan, which a pin bump made unappliable, so the next pass promotes its
+// build again.
+func (q *Queries) ReplanPreview(ctx context.Context, arg ReplanPreviewParams) error {
+	_, err := q.db.Exec(ctx, replanPreview, arg.Note, arg.WorkspaceID, arg.ID)
+	return err
 }
 
 const withdrawRevokedHostPreviewApprovals = `-- name: WithdrawRevokedHostPreviewApprovals :exec

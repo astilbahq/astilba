@@ -161,6 +161,18 @@ func (s *Service) enroll(ctx context.Context, in api.AgentEnrollment, source str
 			}
 		}
 	}
+	// Revoking a preview host keeps the hostnames, ports and volumes of the previews it released,
+	// since nothing confirmed their removal. A clean machine, or a transfer whose inventory matched
+	// the one above, which leaves out every preview no open request names, confirms that this host
+	// no longer runs them, so they are released here. Only a preview no open request names is.
+	if awaiting || locked.PreviewOnly && locked.Fresh {
+		if e = q.ReleaseEndedPreviewRouteClaims(ctx, db.ReleaseEndedPreviewRouteClaimsParams{WorkspaceID: ws, ServerID: &in.ServerId}); e != nil {
+			return out, e
+		}
+		if e = q.ReleaseEndedPreviewVolumes(ctx, db.ReleaseEndedPreviewVolumesParams{WorkspaceID: ws, ServerID: &in.ServerId}); e != nil {
+			return out, e
+		}
+	}
 	caps, _ := stablejson.Marshal(in.Capabilities)
 	pre, _ := stablejson.Marshal(in.Preflight)
 	enrolled, e := q.CompleteAgentEnrollment(ctx, db.CompleteAgentEnrollmentParams{WorkspaceID: ws, ServerID: in.ServerId, CredentialHash: candidate, MachineID: &in.MachineId, Capabilities: caps, Preflight: pre})
