@@ -57,10 +57,10 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 // Latching and re-mints are database work that takes milliseconds apiece. Latching may use
 // keyLatchBudget of the key sweep's pass, and each workspace keyLatchShare of that, so each pass
 // gives at least keyLatchBudget/keyLatchShare workspaces a turn; re-mint claims may use
-// keyRemintBudget, and each workspace keyRemintShare of that. Latching may overrun its part by one share to record a turn's progress. With
-// keyInstallBudget, revocation keeps at least 3.5 s of each pass, more than a workspace's
-// revocation share (sweepItemLimit), so the workspace whose keys came due first can't take all of
-// it.
+// keyRemintBudget, and each workspace keyRemintShare of that. Latching may overrun its part by one
+// share to record a turn's progress. With keyInstallBudget, revocation keeps at least 3.5 s of each
+// pass, more than a workspace's revocation share (sweepItemLimit), so the workspace whose keys came
+// due first can't take all of it.
 const (
 	keyLatchBudget  = 1500 * time.Millisecond
 	keyLatchShare   = 500 * time.Millisecond
