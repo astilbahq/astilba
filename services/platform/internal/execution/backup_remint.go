@@ -229,15 +229,25 @@ func installRequestKey(key, policy uuid.UUID, generation int64, attempt int32) u
 	return uuid.NewSHA1(key, raw)
 }
 
+// Installs are database work that takes milliseconds a key. They come before revocation, which
+// waits on AWS, and may use keyInstallBudget of the key sweep's pass, and each workspace
+// keyInstallShare of that, so revocation keeps the rest of the pass and a workspace's install
+// isn't put back past the pass by fewer than keyInstallBudget/keyInstallShare others.
+const (
+	keyInstallBudget = 3 * time.Second
+	keyInstallShare  = time.Second
+)
+
 // queueKeyInstalls queues the installs re-mints are waiting for, a key at a time, until no key's
-// are due or the pass ends. An environment runs one operation at a time, so an install that can't
-// start now is tried again a minute on. One that ended without its server reporting the
-// generation, for example because the agent was offline until the command expired, is tried again
-// under the key's next attempt, backing off. Each workspace with a key due has one looked at
-// before any has a second, and one whose keys have used one item's share sits out the rest of the
-// pass, so however many keys and policies an import gives a workspace, another's install isn't
-// put back past the pass.
+// are due or its part of the pass ends. An environment runs one operation at a time, so an
+// install that can't start now is tried again a minute on. One that ended without its server
+// reporting the generation, for example because the agent was offline until the command expired,
+// is tried again under the key's next attempt, backing off. Each workspace with a key due has one
+// looked at before any has a second, and one whose keys have used its share sits out the rest of
+// the pass.
 func (s *Service) queueKeyInstalls(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, keyInstallBudget)
+	defer cancel()
 	spent := map[uuid.UUID]time.Duration{}
 	served, stalled := []uuid.UUID{}, []uuid.UUID{}
 	for {
@@ -252,11 +262,11 @@ func (s *Service) queueKeyInstalls(ctx context.Context) error {
 			served = append(served, k.WorkspaceID)
 		}
 		began := time.Now()
-		_ = sweep.Item(ctx, "backup_key_install", k.WorkspaceID, sweepItemLimit-spent[k.WorkspaceID], func(item context.Context) error {
+		_ = sweep.Item(ctx, "backup_key_install", k.WorkspaceID, keyInstallShare-spent[k.WorkspaceID], func(item context.Context) error {
 			return s.queueKeyInstall(item, k.WorkspaceID, k.ID)
 		})
 		spent[k.WorkspaceID] += time.Since(began)
-		if spent[k.WorkspaceID] >= sweepItemLimit {
+		if spent[k.WorkspaceID] >= keyInstallShare {
 			stalled = append(stalled, k.WorkspaceID)
 		}
 	}
@@ -267,8 +277,11 @@ func (s *Service) queueKeyInstall(ctx context.Context, ws, key uuid.UUID) error 
 	return s.Store.WorkspaceWriteTransaction(ctx, ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		rows, err := q.KeyPendingInstalls(ctx, db.KeyPendingInstallsParams{WorkspaceID: ws, ID: key})
-		if err != nil || len(rows) == 0 {
+		if err != nil {
 			return err
+		}
+		if len(rows) == 0 {
+			return q.RestKeyInstalls(ctx, db.RestKeyInstallsParams{WorkspaceID: ws, ID: key})
 		}
 		retry := false
 		for _, row := range rows {
