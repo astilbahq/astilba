@@ -5,8 +5,10 @@ import "fmt"
 // MaxServers is the most servers a workspace has, revoked ones included, since a server is never
 // deleted. Adding one past it is refused, by CreateServer and by importing an archive, so the reads
 // that list a workspace's servers read this many and leave none out: the servers list, and the
-// alert sweep that notices a server going silent or revoked. A hosted entitlement's server limit is
-// at most this.
+// alert sweep that notices a server going silent or revoked. Offline recovery refuses to leave
+// more. A hosted entitlement's server limit is at most this. Two copies can't use the constant and
+// must change with it: the listServers response's maxItems in contracts/platform/openapi.yaml, and
+// hosted_subscriptions' server_limit check in db/migrations/00008_hosted_beta.sql.
 const MaxServers = 100
 
 // ServerLimitReached refuses a new server in a workspace that already has MaxServers.

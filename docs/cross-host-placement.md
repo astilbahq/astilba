@@ -209,6 +209,12 @@ and its servers. To proceed, revoke those servers in the restored management and
 exports out. Recovery then continues without them, and afterwards you enrol them again and
 redeploy what they ran.
 
+Recovery keeps every server the restored database has and every one N carries, revoked ones
+included, since servers are never deleted. A workspace has at most 100, so when servers were
+added to the restored management that N lacks and the two together hold more, recovery refuses
+before it changes anything, with the count. Restore the backup again and recover before adding
+servers.
+
 Stop the old and destination management processes and all participating agents.
 Preserve their journals, host keys and current workload containers. Restore the
 management database and its original keyring, and ensure the importing account

@@ -202,11 +202,12 @@ func TestRecoveryEndsAPreviewThatEndedBeforeTheWindow(t *testing.T) {
 }
 
 // A preview recovery ends releases its hostnames, ports and volumes as its cleanup did, so a
-// primary's ingress plan on its host no longer names it. On a revoked host they stay listed, as
-// revoking the host left them, since the host may still have them. An open preview keeps its own.
+// primary's ingress plan on its host no longer names it, and so does one the database already had
+// ended whose host is no longer revoked. On a revoked host they stay listed, as revoking the host
+// left them, since the host may still have them. An open preview keeps its own.
 func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 	var previews seededPreviews
-	var host, onRevoked, onRevokedRequest uuid.UUID
+	var host, onRevoked, onRevokedRequest, earlier uuid.UUID
 	revoked := uuid.New()
 	r := newParticipantRecovery(t, func(f *fixture, b *browser, ws, _ uuid.UUID) {
 		host = claimUUID(t, f, `SELECT id FROM servers WHERE workspace_id=$1 ORDER BY id LIMIT 1`, ws)
@@ -215,6 +216,11 @@ func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 			t.Fatal(err)
 		}
 		onRevokedRequest, onRevoked, _ = openPreview(t, f, b, ws, previews, 10)
+		var earlierRequest uuid.UUID
+		earlierRequest, earlier, _ = openPreview(t, f, b, ws, previews, 11)
+		if _, err := f.st.Pool.Exec(t.Context(), `UPDATE preview_requests SET state='deleted' WHERE id=$1`, earlierRequest); err != nil {
+			t.Fatal(err)
+		}
 		replicaExec(t, f,
 			restoreStatement{`UPDATE deployment_units SET server_id=$2 WHERE environment_id=$1`, []any{onRevoked, revoked}},
 			restoreStatement{`UPDATE environments SET created_at=now()-interval '200 days' WHERE id=ANY($1)`, []any{[]uuid.UUID{previews.envs[0], previews.envs[1], onRevoked}}},
@@ -223,8 +229,9 @@ func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 	})
 	ended, open := previews.envs[0], previews.envs[1]
 	// The restored backup is from before both requests ended, when each preview had been admitted
-	// with a hostname and a volume.
-	servers := map[uuid.UUID]uuid.UUID{ended: host, open: host, onRevoked: revoked}
+	// with a hostname and a volume. It also holds those of a preview that had already ended there,
+	// on a host renewed since its revocation.
+	servers := map[uuid.UUID]uuid.UUID{ended: host, open: host, onRevoked: revoked, earlier: host}
 	statements := []restoreStatement{{`UPDATE preview_requests SET state='ready',updated_at=now()-interval '250 days' WHERE id=ANY($1)`, []any{[]uuid.UUID{previews.requests[0], onRevokedRequest}}}}
 	for env, server := range servers {
 		statements = append(statements,
@@ -247,7 +254,7 @@ func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 		}
 		return names
 	}
-	if names := routed(); !slices.Equal(names, []string{"Preview 7", "Preview 8"}) {
+	if names := routed(); !slices.Equal(names, []string{"Preview 11", "Preview 7", "Preview 8"}) {
 		t.Fatal("the restored backup routes", names, "through the preview host")
 	}
 
@@ -257,8 +264,10 @@ func TestRecoveryReleasesTheRoutesAndVolumesOfAPreviewItEnds(t *testing.T) {
 	}
 	claims := `SELECT count(*) FROM route_claims WHERE workspace_id=$1 AND environment_id=$2`
 	volumes := `SELECT count(*) FROM managed_volumes WHERE workspace_id=$1 AND environment_id=$2 AND NOT deleted`
-	if claimCounter(t, r.f, claims, r.ws, ended) != 0 || claimCounter(t, r.f, volumes, r.ws, ended) != 0 {
-		t.Fatal("recovery kept the hostname or volume of a preview it ended")
+	for env, gone := range map[uuid.UUID]string{ended: "a preview it ended", earlier: "a preview that had already ended"} {
+		if claimCounter(t, r.f, claims, r.ws, env) != 0 || claimCounter(t, r.f, volumes, r.ws, env) != 0 {
+			t.Fatal("recovery kept the hostname or volume of", gone)
+		}
 	}
 	if names := routed(); !slices.Equal(names, []string{"Preview 8"}) {
 		t.Fatal("after recovery the preview host routes", names)
