@@ -12,7 +12,7 @@ import (
 	"github.com/astilbahq/astilba/services/platform/internal/domain"
 	"github.com/astilbahq/astilba/services/platform/internal/secretbroker"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
-	"github.com/astilbahq/astilba/services/platform/internal/store"
+	"github.com/astilbahq/astilba/services/platform/internal/sweep"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
@@ -228,70 +228,91 @@ func installRequestKey(key, policy uuid.UUID, generation int64, attempt int32) u
 	return uuid.NewSHA1(key, raw)
 }
 
-// queueKeyInstalls queues the installs re-mints are waiting for. An environment runs one operation
-// at a time, so an install that can't start now is tried again a minute on. One that ended without
-// its server reporting the generation, for example because the agent was offline until the
-// command expired, is tried again under the key's next attempt, backing off.
+// Installs are database work that takes milliseconds apiece. They come before revocation, which
+// waits on AWS, and may use keyInstallBudget of the key sweep's pass, and each workspace
+// keyInstallShare of that, so revocation keeps the rest of the pass and each pass gives at least
+// keyInstallBudget/keyInstallShare workspaces a turn.
+const (
+	keyInstallBudget = 3 * time.Second
+	keyInstallShare  = time.Second
+)
+
+// queueKeyInstalls queues the installs re-mints are waiting for, a key at a time, until no key's
+// are due or its part of the pass ends. An environment runs one operation at a time, so an
+// install that can't start now is tried again a minute on. One that ended without its server
+// reporting the generation, for example because the agent was offline until the command expired,
+// is tried again under the key's next attempt, backing off. The claim takes the workspace whose
+// turn came longest ago, so each workspace with a key due has one looked at before any has a
+// second, and a workspace waits for at most the passes the workspaces ahead of it take a turn
+// each in. One whose keys have used its share sits out the rest of the pass.
 func (s *Service) queueKeyInstalls(ctx context.Context) error {
-	rows, err := s.Store.Queries.PendingKeyInstalls(ctx)
-	if err != nil {
-		return err
-	}
-	for len(rows) > 0 {
-		if ctx.Err() != nil {
+	ctx, cancel := context.WithTimeout(ctx, keyInstallBudget)
+	defer cancel()
+	spent := map[uuid.UUID]time.Duration{}
+	stalled := []uuid.UUID{}
+	for {
+		k, err := s.Store.Queries.ClaimDueKeyInstall(ctx, stalled)
+		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return nil
 		}
-		n := 1
-		for n < len(rows) && rows[n].KeyID == rows[0].KeyID {
-			n++
-		}
-		if err = s.queueKeyInstall(ctx, rows[:n]); err != nil {
+		if err != nil {
 			return err
 		}
-		rows = rows[n:]
+		began := time.Now()
+		_ = sweep.Item(ctx, "backup_key_install", k.WorkspaceID, keyInstallShare-spent[k.WorkspaceID], func(item context.Context) error {
+			return s.queueKeyInstall(item, k.WorkspaceID, k.ID)
+		})
+		spent[k.WorkspaceID] += time.Since(began)
+		if spent[k.WorkspaceID] >= keyInstallShare {
+			stalled = append(stalled, k.WorkspaceID)
+		}
 	}
-	return nil
 }
 
 // queueKeyInstall queues one key's pending installs and records when to look at them again.
-func (s *Service) queueKeyInstall(ctx context.Context, rows []db.PendingKeyInstallsRow) error {
-	ws, key := rows[0].WorkspaceID, rows[0].KeyID
-	return s.Store.WorkspaceWriteTransaction(ctx, ws, func(tx pgx.Tx) error {
-		q := db.New(tx)
-		retry := false
-		for _, row := range rows {
-			request := installRequestKey(key, row.PolicyID, row.Generation, row.InstallAttempts)
-			state, err := q.InstallOperationState(ctx, db.InstallOperationStateParams{WorkspaceID: ws, RequestKey: request})
-			switch {
-			case errors.Is(err, pgx.ErrNoRows):
-				err = s.queueInstall(ctx, tx, ws, row, request)
-			case err != nil:
-			case state == "failed" || state == "cancelled":
-				retry = true
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return q.RecordKeyInstallPass(ctx, db.RecordKeyInstallPassParams{WorkspaceID: ws, ID: key, Retry: retry})
-	})
-}
-
-// queueInstall queues one install under request, in a savepoint, so an install refused for now,
-// such as one whose environment or server is busy, leaves the rest of the pass's work standing.
-// A busy environment or server is refused only by the active-operation indexes, which raise a
-// unique violation that store.Normalize reports as a conflict.
-func (s *Service) queueInstall(ctx context.Context, tx pgx.Tx, ws uuid.UUID, row db.PendingKeyInstallsRow, request uuid.UUID) error {
-	sp, err := tx.Begin(ctx)
+// Each install is queued in a transaction of its own, so the installs queued before the key's
+// share of the pass runs out stay queued, and the next pass, which reads them back as queued, goes
+// on from there: a destination with more policies than one share can install still installs them
+// all. An install queues the policy as its transaction reads it, so one saved since the read is
+// installed as saved, which that save installs anyway. An install refused for now, such as one
+// whose environment or server is busy, leaves the others standing. A busy environment or server
+// is refused only by the active-operation indexes, which raise a unique violation that
+// store.Normalize reports as a conflict.
+func (s *Service) queueKeyInstall(ctx context.Context, ws, key uuid.UUID) error {
+	q := s.Store.Queries
+	rows, err := q.KeyPendingInstalls(ctx, db.KeyPendingInstallsParams{WorkspaceID: ws, ID: key})
 	if err != nil {
 		return err
 	}
-	_, err = s.backupCommand(ctx, sp, ws, row.EnvironmentID, row.PolicyID, api.BackupCommandRequest{Action: "install", RequestKey: request})
-	var refused *domain.Error
-	if errors.As(store.Normalize(err), &refused) {
-		return sp.Rollback(ctx)
-	} else if err != nil {
-		return errors.Join(err, sp.Rollback(ctx))
+	if len(rows) == 0 {
+		return q.RestKeyInstalls(ctx, db.RestKeyInstallsParams{WorkspaceID: ws, ID: key})
 	}
-	return sp.Commit(ctx)
+	requests := make([]uuid.UUID, len(rows))
+	for i, row := range rows {
+		requests[i] = installRequestKey(key, row.PolicyID, row.Generation, row.InstallAttempts)
+	}
+	queued, err := q.InstallOperationStates(ctx, db.InstallOperationStatesParams{WorkspaceID: ws, RequestKeys: requests})
+	if err != nil {
+		return err
+	}
+	states := make(map[uuid.UUID]string, len(queued))
+	for _, op := range queued {
+		states[op.RequestKey] = op.State
+	}
+	retry := false
+	for i, row := range rows {
+		switch state, ok := states[requests[i]]; {
+		case !ok:
+			err = s.Store.WorkspaceWriteTransaction(ctx, ws, func(tx pgx.Tx) error {
+				_, err := s.backupCommand(ctx, tx, ws, row.EnvironmentID, row.PolicyID, api.BackupCommandRequest{Action: "install", RequestKey: requests[i]})
+				return err
+			})
+			if _, refused := errors.AsType[*domain.Error](err); err != nil && !refused {
+				return err
+			}
+		case state == "failed" || state == "cancelled":
+			retry = true
+		}
+	}
+	return q.RecordKeyInstallPass(ctx, db.RecordKeyInstallPassParams{WorkspaceID: ws, ID: key, Retry: retry})
 }
