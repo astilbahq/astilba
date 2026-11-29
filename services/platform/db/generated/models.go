@@ -167,6 +167,11 @@ type BackupDestination struct {
 	RekeyRequestedAt *time.Time  `json:"rekey_requested_at"`
 }
 
+type BackupKeyInstallTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ServedAt    time.Time `json:"served_at"`
+}
+
 type BackupPolicy struct {
 	ID                   uuid.UUID `json:"id"`
 	WorkspaceID          uuid.UUID `json:"workspace_id"`
@@ -254,6 +259,7 @@ type BackupStorageKey struct {
 	FoundTags        []byte      `json:"found_tags"`
 	EncryptedSecret  []byte      `json:"encrypted_secret"`
 	CreatedAt        time.Time   `json:"created_at"`
+	ListsInstalls    pgtype.Bool `json:"lists_installs"`
 }
 
 type BuildArtifact struct {
