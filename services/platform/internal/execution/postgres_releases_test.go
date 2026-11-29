@@ -2,6 +2,7 @@ package execution
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/astilbahq/astilba/services/platform/internal/domain"
@@ -19,5 +20,22 @@ func TestRefusalNamesTheAgentUpdate(t *testing.T) {
 	}
 	if refusal(errors.New("transient")) != "" {
 		t.Fatal("a transient error was taken as a refusal")
+	}
+}
+
+// PLAT-665. An agent from before the release list knows the exact images it shipped with. A later
+// build of one of those versions is a different image to it, so it must be listed to be sent.
+func TestFirstPinsAreKnownByImageNotVersion(t *testing.T) {
+	for _, image := range firstPostgresPins {
+		release, ok := domain.PostgresReleaseOf(image)
+		if !ok || !knownToEveryAgent(release) {
+			t.Fatalf("%s is not a known release every agent knows", image)
+		}
+	}
+	first, _ := domain.PostgresReleaseOf(firstPostgresPins[1])
+	rebuild := first
+	rebuild.Image = "postgres:18.4-alpine3.23@sha256:" + strings.Repeat("0", 64)
+	if first.Version != 180004 || knownToEveryAgent(rebuild) {
+		t.Fatal("a later build of 18.4 was taken as known to an agent from before the release list")
 	}
 }

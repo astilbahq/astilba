@@ -89,9 +89,29 @@ const endedBeforeWindowNote = "Ended by recovery: the newest recovery checkpoint
 // ReleaseEndedPreviewRouteClaims, ReleaseEndedPreviewVolumes), matching the merge's erasure of
 // those values (EraseRecoveredEndedSecretVersions). A request the base carries can't name such a
 // preview: a copy further along than the base's names an environment created after the capture.
-func endPreviewsEndedBeforeWindow(a portability.Archive, history *portability.RecoveryHistory) error {
+//
+// A preview whose unit is on a revoked server ends as revoking that host ends it
+// (ReleaseRevokedHostPreviews), with its note and its release by revocation. The host can't confirm
+// removal, so the owner must still be told to rotate the preview's secrets, and its route claims
+// and volumes stay held as revocation holds them.
+func endPreviewsEndedBeforeWindow(a portability.Archive, history *portability.RecoveryHistory, revoked map[uuid.UUID]bool) error {
 	if history == nil {
 		return nil
+	}
+	onRevoked := map[uuid.UUID]bool{}
+	for _, row := range a.Tables["deployment_units"] {
+		server, err := recoveryValue[*uuid.UUID](row, "server_id")
+		if err != nil {
+			return err
+		}
+		if server == nil || !revoked[*server] {
+			continue
+		}
+		env, err := recoveryValue[uuid.UUID](row, "environment_id")
+		if err != nil {
+			return err
+		}
+		onRevoked[env] = true
 	}
 	carried := map[uuid.UUID]bool{}
 	for _, e := range history.Environments {
@@ -132,10 +152,15 @@ func endPreviewsEndedBeforeWindow(a portability.Archive, history *portability.Re
 			continue
 		}
 		recoverySet(row, "state", "deleted")
-		recoverySet(row, "note", endedBeforeWindowNote)
-		// As every deletion clears them (previewState).
-		recoverySet(row, "released_by_revocation", false)
 		recoverySet(row, "cleanup_at", nil)
+		if onRevoked[*env] {
+			recoverySet(row, "note", revokedPreviewNote)
+			recoverySet(row, "released_by_revocation", true)
+			continue
+		}
+		recoverySet(row, "note", endedBeforeWindowNote)
+		// As every deletion of an open request clears it (previewState).
+		recoverySet(row, "released_by_revocation", false)
 	}
 	return nil
 }
@@ -146,6 +171,12 @@ func endPreviewsEndedBeforeWindow(a portability.Archive, history *portability.Re
 // deleted copy is newer than an open one, and a copy without the environment newer than both.
 // Keeping the database's older copy would bring back a preview whose resources are gone, holding its
 // slot and its environment's secret copies.
+//
+// Where both copies hold the environment deleted, one released by its host's revocation wins. The
+// other copy can only be a restored management's own ending of the same preview, such as a cleanup
+// the host confirmed after the revocation the checkpoint records. A revoked host's confirmation
+// counts for nothing, so its preview's secrets must still be rotated, and its claims and volumes
+// stay held.
 func recoveryPreviewRequestKnowledge(prior, incoming portability.Row) (portability.Row, error) {
 	older, err := recoveryPreviewProgress(prior)
 	if err != nil {
@@ -157,6 +188,19 @@ func recoveryPreviewRequestKnowledge(prior, incoming portability.Row) (portabili
 	}
 	if newer[0] > older[0] || newer[0] == older[0] && newer[1] > older[1] {
 		return maps.Clone(incoming), nil
+	}
+	if newer == older && newer[1] == 1 {
+		x, err := recoveryValue[bool](prior, "released_by_revocation")
+		if err != nil {
+			return nil, err
+		}
+		y, err := recoveryValue[bool](incoming, "released_by_revocation")
+		if err != nil {
+			return nil, err
+		}
+		if y && !x {
+			return maps.Clone(incoming), nil
+		}
 	}
 	return prior, nil
 }

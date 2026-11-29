@@ -297,3 +297,36 @@ func readyPreview(t *testing.T, h *hungPreview) api.PullRequestPreview {
 	report(deploy, nil, &deployment.Observation{ObservedAt: time.Now(), Resources: resources, Images: payload.Plan.Images, Applied: true, StateHash: strings.Repeat("e", 64)})
 	return waitPreviewAt(t, h, h.path, "ready")
 }
+
+// A request closed after revoking its host released its preview is still the one revocation
+// released, so when it reopens its new preview says so. Closing it must not end the release.
+func TestClosingARevokedHostsPreviewKeepsItsRelease(t *testing.T) {
+	h := newHungPreview(t)
+	var policy api.PreviewPolicy
+	h.b.call("PUT", h.path+"/preview-policy", map[string]any{"enabled": true, "generation": 0, "configuration": h.policy}, 200, &policy)
+	request := readyPreview(t, h).Id
+	h.b.call("POST", h.prefix+"/servers/"+h.server.String()+"/revoke", nil, 204, nil)
+	released := previewAt(t, h, h.path)
+	waitPreviewChecks(t, h)
+
+	// The request closes, and the policy moves to another host, where its check runs.
+	h.provider.pullClosed.Store(true)
+	replacement, _, _ := enrollPreviewHost(t, h.hungBuild, "Replacement preview host")
+	build := h.policy["build"].(pipeline.BuildConfig)
+	build.RunnerID = replacement
+	h.policy["build"] = build
+	var current api.PreviewPolicy
+	h.b.call("GET", h.path+"/preview-policy", nil, 200, &current)
+	h.b.call("PUT", h.path+"/preview-policy", map[string]any{"enabled": true, "generation": current.Generation, "configuration": h.policy}, 200, nil)
+	waitPreviewChecks(t, h)
+	previewEvent(t, h, policy.Id)
+	if count := claimCounter(t, h.f, `SELECT count(*) FROM preview_requests WHERE id=$1 AND state='deleted' AND released_by_revocation AND note=$2`, request, released.Note); count != 1 {
+		t.Fatal("closing the request ended its release by revocation or replaced its note")
+	}
+
+	h.provider.pullClosed.Store(false)
+	previewEvent(t, h, policy.Id)
+	if reopened := approvePreview(t, h, h.path); !strings.Contains(reopened.Note, "new preview") {
+		t.Fatal("the reopened request's preview reads as if nothing happened:", reopened.Note)
+	}
+}

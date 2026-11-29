@@ -171,6 +171,43 @@ func TestRetiredPostgresReleaseIsKeptButNeverChosen(t *testing.T) {
 	}
 }
 
+// PLAT-664. A pin bump retires a release a draft saved before it names. The draft stays stored, but
+// a new database on that release is refused when it is planned, whether a later version or a later
+// build retired it, while a database the applied specification runs on it may stay there.
+func TestPinBumpRetiresAReleaseASavedDraftNames(t *testing.T) {
+	database, volume, secret := uuid.New(), uuid.New(), uuid.New()
+	spec := func(image string) Specification {
+		return Specification{Version: 1, Variables: []Variable{}, Volumes: []Volume{{ID: volume, Name: "Data"}}, Applications: []Application{{ID: database, Name: "Database", Kind: "postgres", Source: ApplicationSource{Kind: "image", Image: &image}, Postgres: &Postgres{Database: "app", Username: "app", PasswordSecretVersionID: secret}, Mounts: []VolumeMount{{VolumeID: volume, Target: PostgresMount(image)}}}}}
+	}
+	rebuilt := pg187
+	rebuilt.Image = "postgres:18.7-alpine3.23@sha256:" + strings.Repeat("7", 64)
+	for _, c := range []struct {
+		later   PostgresRelease
+		retired string
+	}{{later: rebuilt, retired: "PostgreSQL 18.7 (earlier build) is retired, so Database cannot start on it. Choose PostgreSQL 18.7 for it."}, {later: pg188, retired: "PostgreSQL 18.7 is retired, so Database cannot start on it. Choose PostgreSQL 18.8 for it."}} {
+		withReleases(t, []PostgresRelease{pg184, pg187})
+		draft := spec(pg187.Image)
+		if err := ValidateNewDraft(draft, Specification{}); err != nil {
+			t.Fatalf("a new database on the current release was refused: %v", err)
+		}
+		withReleases(t, []PostgresRelease{pg184, pg187, c.later})
+		err := RefuseRetiredPostgres(draft, Specification{})
+		var refused *Error
+		if !errors.As(err, &refused) || refused.Message != c.retired || !slices.Equal(refused.Fields, []string{RetiredPostgresField}) {
+			t.Errorf("after pinning %s, a new database on 18.7 was planned: %v", c.later.Image, err)
+		}
+		if err := RefuseRetiredPostgres(draft, spec(pg187.Image)); err != nil {
+			t.Errorf("after pinning %s, a database already on 18.7 could not stay: %v", c.later.Image, err)
+		}
+		if err := RefuseRetiredPostgres(draft, spec(pg184.Image)); err == nil {
+			t.Errorf("after pinning %s, a database on 18.4 moved to the retired 18.7", c.later.Image)
+		}
+		if err := RefuseRetiredPostgres(spec(c.later.Image), spec(pg187.Image)); err != nil {
+			t.Errorf("a database on 18.7 could not move to %s: %v", c.later.Image, err)
+		}
+	}
+}
+
 // A preview's database is new storage, so it takes its major's current release.
 func TestPreviewDatabaseStartsOnTheCurrentRelease(t *testing.T) {
 	withReleases(t, []PostgresRelease{pg1710, pg1712, pg184, pg187})
@@ -185,6 +222,36 @@ func TestPreviewDatabaseStartsOnTheCurrentRelease(t *testing.T) {
 		}
 		if got := *preview.Applications[0].Source.Image; got != c.want || *template.Applications[0].Source.Image != c.template {
 			t.Errorf("a preview of a %s database runs %s, want %s", c.template, got, c.want)
+		}
+	}
+}
+
+// PLAT-664. A preview's database starts on the release current when the preview is created. If a
+// pin bump retires it before the preview deploys, promotion moves the database to the current
+// release; a database the preview already runs stays on its own.
+func TestPreviewDatabaseMovesOffARetiredReleaseUntilItRuns(t *testing.T) {
+	withReleases(t, []PostgresRelease{pg1710, pg1712, pg184, pg187})
+	database, volume, secret := uuid.New(), uuid.New(), uuid.New()
+	spec := func(image string) Specification {
+		return Specification{Version: 1, Variables: []Variable{}, Volumes: []Volume{{ID: volume, Name: "Data"}}, Applications: []Application{{ID: database, Name: "Database", Kind: "postgres", Source: ApplicationSource{Kind: "image", Image: &image}, Postgres: &Postgres{Database: "app", Username: "app", PasswordSecretVersionID: secret}, Mounts: []VolumeMount{{VolumeID: volume, Target: PostgresMount(image)}}}}}
+	}
+	for _, c := range []struct {
+		draft, applied, want string
+	}{
+		{draft: pg184.Image, want: pg187.Image},
+		{draft: pg1710.Image, want: pg1712.Image},
+		{draft: pg184.Image, applied: pg184.Image, want: pg184.Image},
+		{draft: pg184.Image, applied: pg187.Image, want: pg187.Image},
+		{draft: pg187.Image, want: pg187.Image},
+	} {
+		applied := Specification{}
+		if c.applied != "" {
+			applied = spec(c.applied)
+		}
+		next := spec(c.draft)
+		RefreshPreviewDatabases(&next, applied)
+		if got := *next.Applications[0].Source.Image; got != c.want || RefuseRetiredPostgres(next, applied) != nil {
+			t.Errorf("a preview database on %s over %q is promoted on %s, want %s", c.draft, c.applied, got, c.want)
 		}
 	}
 }
