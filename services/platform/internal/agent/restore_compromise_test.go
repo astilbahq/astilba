@@ -306,6 +306,16 @@ func TestRecoveryRestoreEndedJustAfterARefusalWarns(t *testing.T) {
 				case record.Report.State != "needs_attention" || !strings.HasPrefix(record.Report.Note, warning+" "):
 					t.Fatalf("the refused restore left to inspect ended %s: %s", record.Report.State, record.Report.Note)
 				}
+				// A local operator's retry, which replaces its note, finds its container still there.
+				if err = j.Retry(c.Id); err != nil {
+					t.Fatal(err)
+				}
+				if err = e.Execute(context.Background(), c); err != nil {
+					t.Fatal(err)
+				}
+				if record, err = j.Record(c.Id); err != nil || record.Report.State != "needs_attention" || !strings.HasPrefix(record.Report.Note, warning+" ") {
+					t.Fatalf("the retried restore ended %s: %s %v", record.Report.State, record.Report.Note, err)
+				}
 				if err = e.ResolveScheduledRun(context.Background(), v.Installation.Policy.ID, v.RunID); err != nil {
 					t.Fatal(err)
 				}

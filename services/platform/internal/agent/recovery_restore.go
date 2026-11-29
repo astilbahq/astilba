@@ -153,7 +153,9 @@ func (e *Engine) settleRecovery(id uuid.UUID, p backup.Policy, run uuid.UUID, ca
 		return errStopping
 	}
 	if left != "" {
+		// A retry, which replaces its note, settles it by its checkpoint with this cause.
 		return e.Journal.Mutate(id, func(r *Record) {
+			r.Cause = cause
 			settleReport(r, "needs_attention", cause+" Its cleanup could not be confirmed: "+left+". Inspect containers labelled com.astilba.run="+run.String()+", then run resolve-run for this policy and run.")
 		})
 	}
