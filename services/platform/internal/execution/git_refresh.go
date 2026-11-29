@@ -50,7 +50,12 @@ func (s *Service) enqueueGitRefresh(ctx context.Context, tx pgx.Tx, ws, id uuid.
 	return s.insertGitJob(ctx, tx, workspaceMetadata{Workspace: ws}, refreshArgs{ws, id, p.Branch}, refreshOpts, false)
 }
 
-// refreshOpts coalesces refreshes of a branch while one is waiting or running.
+// refreshOpts coalesces refreshes of a branch while one is waiting, running or retrying. A refresh
+// asked for while one runs is taken for that one, and needs no job request (see requestJob) to be
+// seen. A push holds the connection's delivery lock, and an owner's change the workspace's, which
+// the running refresh holds until it ends, so the request comes before its reads or after it
+// ends. A pipeline report asks when an import ends, and a refresh that read the import's
+// environment while it ran found it busy, so it waits to look again rather than ending.
 var refreshOpts = river.InsertOpts{MaxAttempts: 100, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled}}}
 
 type refreshWorker struct {
@@ -86,8 +91,13 @@ func (w *refreshWorker) work(ctx context.Context, git *gitAnswers, job *river.Jo
 	defer done()
 	if err = w.service.Store.ManagementAdmission(ctx, tx, a.Workspace); err != nil {
 		if errors.Is(err, store.SubscriptionRequired) {
-			// The job ends without looking, so the waits it recorded end with it.
+			// The job ends without looking, so the waits it recorded end with it. It ends in this
+			// transaction, under the workspace lock, so a push once the subscription is back
+			// starts a refresh of its own rather than joining this one.
 			if err = db.New(tx).EndBranchBuildWaits(ctx, db.EndBranchBuildWaitsParams{WorkspaceID: a.Workspace, ConnectionID: a.Connection, Branch: a.Branch}); err != nil {
+				return err
+			}
+			if _, err = river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job); err != nil {
 				return err
 			}
 			return tx.Commit(ctx)
