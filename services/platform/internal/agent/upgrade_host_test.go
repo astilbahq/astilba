@@ -732,7 +732,7 @@ func abandonWriterStop(t *testing.T, e *Engine, p deployment.Plan, sendCtx *cont
 	t.Cleanup(cancel)
 	*sendCtx = prepare
 	t.Cleanup(func() { e.Docker, *sendCtx = a.direct, a.send })
-	e.Docker = proxiedDocker(t, func(daemon http.Handler) http.Handler {
+	e.Docker = proxiedDockerSocket(t, func(daemon http.Handler) http.Handler {
 		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			_, rest, _ := strings.Cut(r.URL.Path, "/containers/")
 			id, stop := strings.CutSuffix(rest, "/stop")
@@ -760,7 +760,7 @@ func (a abandonedWriterStop) inFlight(t *testing.T, s upgradeState) {
 	t.Helper()
 	a.e.Docker, *a.sendCtx = a.direct, a.send
 	if a.sent.Load() == nil {
-		t.Fatal("the prepare never stopped a web writer")
+		t.Fatalf("the prepare never stopped a web writer: %+v", s.Status)
 	}
 	writer := *a.writer.Load()
 	if !slices.Equal(s.Unsettled, []string{writer}) {
@@ -775,9 +775,6 @@ func (a abandonedWriterStop) inFlight(t *testing.T, s upgradeState) {
 // that started them found them running before.
 func (a abandonedWriterStop) running(t *testing.T, s upgradeState) {
 	t.Helper()
-	if len(s.Unsettled) != 0 {
-		t.Fatalf("the return left %v unsettled", s.Unsettled)
-	}
 	time.Sleep(time.Until(a.sent.Load().Add(abandonedStopTimeout + 5*time.Second)))
 	list, err := a.e.Docker.ContainerList(context.Background(), client.ContainerListOptions{All: true, Filters: make(client.Filters).Add("label", labelResource+"="+a.web)})
 	if err != nil || len(list.Items) == 0 {
@@ -787,6 +784,9 @@ func (a abandonedWriterStop) running(t *testing.T, s upgradeState) {
 		if c.State != "running" {
 			t.Fatalf("after the abandoned stop, the web writer %s the return started is %s", containerName(c), c.State)
 		}
+	}
+	if len(s.Unsettled) != 0 {
+		t.Fatalf("the return left %v unsettled", s.Unsettled)
 	}
 }
 

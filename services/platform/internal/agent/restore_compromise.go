@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"encoding/json/v2"
 	"strings"
 
+	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
 )
 
@@ -57,4 +59,24 @@ func keepCompromise(old, note string) string {
 		note = strings.ToValidUTF8(note[:max(0, room)], "")
 	}
 	return strings.TrimSpace(kept + " " + note)
+}
+
+// ownRunWarning is the warning that the database a scheduled restore refused may have been
+// compromised, which the run of c, that restore's command, gives in schedules, or "".
+func ownRunWarning(schedules []scheduleState, c api.ExecutionCommand) string {
+	var b backup.Command
+	if c.Kind != "backup" && c.Kind != "schedule" || c.Backup == nil || json.Unmarshal(*c.Backup, &b) != nil {
+		return ""
+	}
+	for _, s := range schedules {
+		if s.Installation.Policy.ID != c.ResourceId {
+			continue
+		}
+		for _, r := range s.Runs {
+			if r.ID == b.RunID {
+				return keptCompromise(r.Note)
+			}
+		}
+	}
+	return ""
 }

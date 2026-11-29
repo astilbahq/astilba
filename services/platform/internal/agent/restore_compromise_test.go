@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
 	"github.com/astilbahq/astilba/services/platform/internal/deployment"
 	"github.com/google/uuid"
@@ -113,28 +114,33 @@ func TestScheduledRestoreEndedJustAfterARefusalWarns(t *testing.T) {
 			ctx, runCtx, stopping := end.contexts()
 			stoppingEngine(e, stopping)
 			s, r := refusedRestoreRun(t, e, plan)
-			if err := e.endRun(ctx, runCtx, &s, 0, r, r.Snapshot, nil, refusal); !errors.As(err, new(clusterRefusal)) {
+			c := restoreCommand(t, e, s, r)
+			err := e.endRun(ctx, runCtx, &s, 0, r, r.Snapshot, nil, refusal)
+			if !errors.As(err, new(clusterRefusal)) {
 				t.Fatal("the refused run ended with ", err)
 			}
-			stored, err := j.schedule(s.Installation.Policy.ID)
-			if err != nil || stored.Runs[0].State != "failed" || stored.Runs[0].Note != warning || stored.Runs[0].Verified || stored.Runs[0].FinishedAt == nil {
-				t.Fatalf("the refused run was settled as %+v %v", stored.Runs, err)
+			stored, err2 := j.schedule(s.Installation.Policy.ID)
+			if err2 != nil || stored.Runs[0].State != "failed" || stored.Runs[0].Note != warning || stored.Runs[0].Verified || stored.Runs[0].FinishedAt == nil {
+				t.Fatalf("the refused run was settled as %+v %v", stored.Runs, err2)
 			}
-			// The restore's command, should the agent stop before it finishes, warns as well,
-			// whether or not it was cancelled since.
-			c := scheduleCommand(s.Installation.Policy, backup.Command{Action: "restore", RunID: r.ID, Snapshot: r.Snapshot, TargetID: r.TargetID}, time.Now().Add(time.Minute))
-			if _, err = j.Accept(c); err != nil {
-				t.Fatal(err)
+			// The restore's command fails with the warning too. One the agent stopped before it
+			// finished is settled by its run at the next start, whether or not it was cancelled
+			// since.
+			parent := context.Background()
+			if stopping {
+				parent = ctx
 			}
-			if err = e.checkpoint(c.Id, "backup-effect"); err != nil {
-				t.Fatal(err)
+			if err = e.endBackup(parent, ctx, c.Id, "restore", err); stopping != errors.Is(err, context.Canceled) || !stopping && err != nil {
+				t.Fatal("the refused restore's command ended with ", err)
 			}
-			if err = j.Mutate(c.Id, func(r *Record) { r.Command.CancelRequested = true }); err != nil {
-				t.Fatal(err)
-			}
-			e.Stop = NewStop(context.Background(), StopBudget)
-			if err = e.Execute(context.Background(), c); err != nil {
-				t.Fatal(err)
+			if stopping {
+				if err = j.Mutate(c.Id, func(r *Record) { r.Command.CancelRequested = true }); err != nil {
+					t.Fatal(err)
+				}
+				e.Stop = NewStop(context.Background(), StopBudget)
+				if err = e.Execute(context.Background(), c); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if record, err := j.Record(c.Id); err != nil || record.Report.State != "failed" || record.Report.Note != warning {
 				t.Fatalf("the refused restore's command ended %s: %s %v", record.Report.State, record.Report.Note, err)
@@ -143,9 +149,22 @@ func TestScheduledRestoreEndedJustAfterARefusalWarns(t *testing.T) {
 	}
 }
 
+// restoreCommand is the accepted command of restore run r, s's, which began changing things.
+func restoreCommand(t *testing.T, e *Engine, s scheduleState, r backup.Run) api.ExecutionCommand {
+	t.Helper()
+	c := scheduleCommand(s.Installation.Policy, backup.Command{Action: "restore", RunID: r.ID, Snapshot: r.Snapshot, TargetID: r.TargetID}, time.Now().Add(time.Minute))
+	if _, err := e.Journal.Accept(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.checkpoint(c.Id, "backup-effect"); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 // PLAT-653. A refused restore whose containers the agent couldn't confirm gone keeps its warning
-// however the run is later settled: by the agent's next start, as needing attention, or by a local
-// operator's resolve-run.
+// however the run and its command are later settled: as needing attention, by the restore itself or
+// by the agent's next start, and by a local operator's resolve-run.
 func TestRefusedRestoreKeepsItsWarningThroughItsCleanup(t *testing.T) {
 	refusal := clusterRefusal("a setting outside the database")
 	warning := runCompromise(refusal)
@@ -154,6 +173,13 @@ func TestRefusedRestoreKeepsItsWarningThroughItsCleanup(t *testing.T) {
 		stored, err := j.schedule(s.Installation.Policy.ID)
 		if err != nil || stored.Unremoved != nil || stored.Runs[0].State != state || !strings.HasPrefix(stored.Runs[0].Note, warning+" ") || !strings.Contains(stored.Runs[0].Note, rest) || len(stored.Runs[0].Note) > backup.NoteLimit {
 			t.Fatalf("the refused run was settled as %+v %+v %v", stored.Runs, stored.Unremoved, err)
+		}
+	}
+	commandSettled := func(t *testing.T, j *Journal, c api.ExecutionCommand, state, rest string) {
+		t.Helper()
+		record, err := j.Record(c.Id)
+		if err != nil || record.Report.State != api.ExecutionState(state) || !strings.HasPrefix(record.Report.Note, warning+" ") || !strings.HasSuffix(record.Report.Note, rest) {
+			t.Fatalf("the refused restore's command was settled as %s: %s %v", record.Report.State, record.Report.Note, err)
 		}
 	}
 	for _, stopped := range []bool{false, true} {
@@ -168,33 +194,39 @@ func TestRefusedRestoreKeepsItsWarningThroughItsCleanup(t *testing.T) {
 			e := &Engine{Journal: j, Docker: compromiseDocker(t, &left)}
 			stoppingEngine(e, stopped)
 			s, r := refusedRestoreRun(t, e, plan)
+			c := restoreCommand(t, e, s, r)
 			ctx := context.Background()
 			if stopped {
 				ctx = cancelled()
 			}
-			if err := e.endRun(ctx, ctx, &s, 0, r, r.Snapshot, nil, refusal); !errors.As(err, new(clusterRefusal)) {
+			err := e.endRun(ctx, ctx, &s, 0, r, r.Snapshot, nil, refusal)
+			if !errors.As(err, new(clusterRefusal)) {
 				t.Fatal("the refused run ended with ", err)
 			}
+			err = e.endBackup(ctx, ctx, c.Id, "restore", err)
+			held := "An interrupted local schedule requires inspection and resolve-run before another host operation."
 			if stopped {
-				stored, err := j.schedule(s.Installation.Policy.ID)
-				if err != nil || stored.Runs[0].State != "running" || stored.Unremoved == nil || stored.Unremoved.Note != warning {
-					t.Fatalf("the run the agent stopped during its cleanup was left as %+v %+v %v", stored.Runs, stored.Unremoved, err)
+				stored, err2 := j.schedule(s.Installation.Policy.ID)
+				if !errors.Is(err, context.Canceled) || err2 != nil || stored.Runs[0].State != "running" || stored.Unremoved == nil || stored.Unremoved.Note != warning {
+					t.Fatalf("the run the agent stopped during its cleanup was left as %+v %+v %v %v", stored.Runs, stored.Unremoved, err, err2)
 				}
-				// The next start still finds its container.
+				// The next start still finds its container, and the run holds the host.
 				e.Stop = NewStop(context.Background(), StopBudget)
-				if !e.settleUnremoved(&stored) {
-					t.Fatal("the next start left the run")
-				}
-				if err = j.saveSchedule(stored); err != nil {
-					t.Fatal(err)
-				}
+				err = e.Execute(context.Background(), c)
+			} else {
+				held = interruptedBackupNote
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			settled(t, j, s, "needs_attention", "cleanup could not be confirmed")
+			commandSettled(t, j, c, "needs_attention", held)
 			// A local operator inspects the host and resolves the run.
 			if err := e.ResolveScheduledRun(context.Background(), s.Installation.Policy.ID, r.ID); err != nil {
 				t.Fatal(err)
 			}
 			settled(t, j, s, "failed", "Local operator resolved")
+			commandSettled(t, j, c, "failed", resolvedRunNote)
 		})
 	}
 	// A run the agent stopped during its cleanup that a local operator resolves before the agent
