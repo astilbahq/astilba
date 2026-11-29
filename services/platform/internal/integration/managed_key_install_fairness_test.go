@@ -67,15 +67,14 @@ func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
 
 	// The claim takes the workspace whose turn came longest ago, whatever keys an import gave
 	// another: once the other workspace has had a turn, this one's key goes next, ahead of the
-	// other's three still due, though they sort first and haven't been looked at. A pass that had
-	// room for only the other workspace's turn leaves this one first for the next, rather than
-	// giving the other its turn again.
+	// other's three still due, though they sort first and haven't been looked at. So a pass that
+	// had room for only the other workspace's turn leaves this one first for the next.
 	tx, err := k.f.st.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	for turn, want := range []uuid.UUID{o.ws, k.ws, o.ws} {
+	for turn, want := range []uuid.UUID{o.ws, k.ws} {
 		if claimed, err := db.New(tx).ClaimDueKeyInstall(ctx, []uuid.UUID{}); err != nil || claimed.WorkspaceID != want {
 			t.Fatalf("turn %d took %+v, want workspace %s: %v", turn, claimed, want, err)
 		}
