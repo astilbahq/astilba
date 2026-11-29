@@ -13,8 +13,8 @@
 ALTER TABLE backup_storage_accounts ADD COLUMN check_claim bigint NOT NULL DEFAULT 0;
 ALTER TABLE backup_storage_accounts ADD COLUMN reported_claim bigint NOT NULL DEFAULT 0;
 
-INSERT INTO schema_additive_migrations (version) VALUES (81);
+INSERT INTO schema_additive_migrations (version) VALUES (82);
 
 -- +goose Down
-DELETE FROM schema_additive_migrations WHERE version = 81;
+DELETE FROM schema_additive_migrations WHERE version = 82;
 ALTER TABLE backup_storage_accounts DROP COLUMN check_claim, DROP COLUMN reported_claim;
