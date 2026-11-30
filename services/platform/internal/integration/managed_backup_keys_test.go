@@ -39,6 +39,19 @@ func newKeysFixture(t *testing.T) *keysFixture {
 	return &keysFixture{bindingFixture: x, managedAccount: a, ws: x.first.ws}
 }
 
+// newSettledKeysFixture is newKeysFixture once the workers' start-up runs have finished, for a
+// test whose sweep passes must start after its own writes. The workers queue those runs together
+// once their client is elected, which can be after the test's first writes, and a pass the test
+// asks for while the start-up sweep runs is taken for that one, which began before them. Once the
+// key job's start-up run has finished, the sweep's has been queued, and idle waits for it.
+func newSettledKeysFixture(t *testing.T) *keysFixture {
+	t.Helper()
+	k := newKeysFixture(t)
+	keysJobDone(t, k.f)
+	k.idle(t)
+	return k
+}
+
 // managedAccount is a fake AWS account with the fixture's bucket, that f's management mints keys
 // in, added to workspace ws as its storage account.
 type managedAccount struct {

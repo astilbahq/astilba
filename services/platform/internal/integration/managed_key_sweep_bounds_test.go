@@ -94,7 +94,7 @@ func (k *keysFixture) activeKeys(t *testing.T, ws, destination uuid.UUID) int {
 // pass latches all the imported workspace's older keys, a thousand at a time within its share of
 // latching's part, and still revokes the other workspace's next rotated key.
 func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -208,7 +208,7 @@ func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
 // brings due, with any install_next_at, queue their workspace no earlier than the import, behind
 // workspaces already waiting.
 func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -283,7 +283,7 @@ func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
 // turn finds no key, puts its readiness right, and leaves the next claim to another workspace, so a
 // stale turn costs one claim and can't hold the claim up.
 func TestAStaleInstallTurnDoesntHoldUpTheClaim(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -347,7 +347,7 @@ func TestAStaleInstallTurnDoesntHoldUpTheClaim(t *testing.T) {
 // claim reads the workspace's keys only once it holds the turn, so a write it doesn't see waits
 // for the turn and brings it forward after the claim has moved it on.
 func TestAKeyBroughtDueDuringAClaimKeepsItsTurn(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)

@@ -16,7 +16,7 @@ import (
 // woken in another workspace, one of which has no active key and 9,990 it never activated, older
 // than the one it did, and so does a claim in that workspace.
 func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -95,7 +95,7 @@ func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
 // than at every pass, and a change that could make it need one sooner, such as its account's
 // rotation period, wakes it.
 func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -138,7 +138,7 @@ func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
 // otherwise the latch, holding the expired key, and a revocation of its server, holding the turn
 // and then revoking the key, would each wait on the other.
 func TestAnOpenRevocationDoesntHoldUpTheExpiredMintLatch(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -187,7 +187,7 @@ func TestAnOpenRevocationDoesntHoldUpTheExpiredMintLatch(t *testing.T) {
 // only that workspace's expired mints: the latch skips them, latches every other workspace's at
 // once, and latches the held one's in a later pass.
 func TestAHeldTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -280,7 +280,7 @@ func TestAHeldTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
 // pass's, and its turn has already moved behind every workspace waiting, so the next workspace's
 // destination is still looked at in that pass, and the held one is in the next.
 func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -334,7 +334,7 @@ func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
 // The latch of expired mints takes at most 1,000 keys a statement, those whose deadline passed
 // longest ago first, so however many a restart left, each pass makes progress within its part.
 func TestTheExpiredMintLatchTakesTheOldestThousandAtATime(t *testing.T) {
-	k := newKeysFixture(t)
+	k := newSettledKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)

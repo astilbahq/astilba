@@ -17,13 +17,7 @@ import (
 // looked at yet. The key sweep's pass still installs another workspace's rotated key, rather than
 // spending itself on the imported keys, and a key with no install waiting is left for an hour.
 func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
-	k := newKeysFixture(t)
-	// The workers queue their start-up runs together once their client is elected, which can be
-	// after the rotated key is minted, and a sweep then would claim its install before the claims
-	// below. Once the key job's start-up run has finished, the sweep's has been queued, and idle
-	// waits for it.
-	keysJobDone(t, k.f)
-	k.idle(t)
+	k := newSettledKeysFixture(t)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	var policy backup.Policy
