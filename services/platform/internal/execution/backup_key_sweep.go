@@ -37,39 +37,131 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, sweepPassBudget)
 	defer cancel()
 	// Each step runs whatever an earlier one hit, so nothing stops revocation. Latching runs
-	// first, so the keys it latches are revoked in the same pass. Installs have a bounded part
-	// of the pass, so revocation, which takes the rest, can't be held up by them, nor hold them
-	// up while the rotations they finish keep old keys active.
-	return errors.Join(s.latchDerivedKeys(ctx), s.queueRemints(ctx), s.queueKeyInstalls(ctx), s.revokeDueKeys(ctx))
+	// first, so the keys it latches are revoked in the same pass. Latching, re-mints and installs
+	// each have a bounded part of the pass, so revocation, which takes the rest, keeps at least
+	// sweepPassBudget less those parts, however many keys an import gave a workspace, and all the
+	// time they leave unused. Installs come before revocation so it can't hold them up while the
+	// rotations they finish keep old keys active.
+	// Each part's deadline starts when the part does, so one can't spend the next one's time.
+	latched := s.latchDerivedKeys(ctx)
+	remints, cancelRemints := context.WithTimeout(ctx, keyRemintBudget)
+	reminted := s.queueRemints(remints)
+	if remints.Err() != nil {
+		// Re-mints cut short by their part of the pass go on in the next; that isn't a failure.
+		reminted = nil
+	}
+	cancelRemints()
+	return errors.Join(latched, reminted, s.queueKeyInstalls(ctx), s.revokeDueKeys(ctx))
 }
+
+// Latching and re-mints are database work that takes milliseconds apiece. Latching may use
+// keyLatchBudget of the key sweep's pass, and each workspace keyLatchShare of that, so each pass
+// gives at least keyLatchBudget/keyLatchShare workspaces a turn; re-mint claims may use
+// keyRemintBudget, and each workspace keyRemintShare of that. Latching may overrun its part by one
+// share to record a turn's progress. With keyInstallBudget, revocation keeps at least 3.5 s of each
+// pass, more than a workspace's revocation share (sweepItemLimit), so the workspace whose keys came
+// due first can't take all of it.
+const (
+	keyLatchBudget  = 1500 * time.Millisecond
+	keyLatchShare   = 500 * time.Millisecond
+	keyRemintBudget = time.Second
+	keyRemintShare  = 250 * time.Millisecond
+)
+
+// The conversion refuses to compile if the other parts leave revocation less than one
+// workspace's share.
+const _ = uint64(sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget - sweepItemLimit)
 
 // latchDerivedKeys latches the keys whose rows say they are done with: keys still minting past
 // their deadline, recovery keys whose operation has ended however it ended, and server keys
-// replaced by a newer one that their holder has installed (see SupersededServerKeys). A rotation
-// leaves two active server keys until then, as does a management recovery that merges two
-// histories, each of which re-minted the destination. Only keys that can be latched are listed,
-// so destinations whose servers haven't installed their new key yet can't crowd the others out.
-// The listing is read across workspaces, outside their turns, so each key is latched only if its
-// own workspace's turn still finds it superseded.
+// replaced by a newer one that their holder has installed (see LatchSupersededDestinationKeys). A
+// rotation leaves two active server keys until then, as does a management recovery that merges
+// two histories, each of which re-minted the destination. Each part runs whatever an earlier one
+// hit, and one cut short because latching's part of the pass ended is not a failure.
 func (s *Service) latchDerivedKeys(ctx context.Context) error {
-	if _, err := s.Store.Queries.LatchExpiredMintingKeys(ctx); err != nil {
-		return err
-	}
-	if _, err := s.Store.Queries.LatchEndedRecoveryKeys(ctx); err != nil {
-		return err
-	}
-	rows, err := s.Store.Queries.SupersededServerKeys(ctx)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
+	ctx, cancel := context.WithTimeout(ctx, keyLatchBudget)
+	defer cancel()
+	failed := func(err error) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err = s.Store.WorkspaceWriteTransaction(ctx, row.WorkspaceID, func(tx pgx.Tx) error {
-			_, err := db.New(tx).LatchSupersededServerKey(ctx, db.LatchSupersededServerKeyParams(row))
+		return err
+	}
+	_, minting := s.Store.Queries.LatchExpiredMintingKeys(ctx)
+	minting = failed(minting)
+	_, recovery := s.Store.Queries.LatchEndedRecoveryKeys(ctx)
+	recovery = failed(recovery)
+	return errors.Join(minting, recovery, failed(s.latchSupersededKeys(ctx)))
+}
+
+// latchSupersededKeys latches superseded server keys a destination at a time, in its workspace's
+// turn. The destinations with more than one active server key are listed across workspaces, from
+// their keys' index entries and never their installs, the workspaces whose turn came longest ago
+// first, so however many destinations and keys an import gave a workspace, the others wait only
+// for the workspaces ahead of them to have a turn each: the listing holds at most 100 of a
+// workspace's destinations, those after the last its previous turn tried first. A workspace's turn
+// is recorded before it is taken and has a share of latching's part of the pass, so one that fails
+// or is slow costs only that share, and the step carries on with the next.
+func (s *Service) latchSupersededKeys(ctx context.Context) error {
+	rows, err := s.Store.Queries.SupersessionCandidates(ctx)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(rows); {
+		ws := rows[start].WorkspaceID
+		end := start + 1
+		for end < len(rows) && rows[end].WorkspaceID == ws {
+			end++
+		}
+		destinations := rows[start:end]
+		start = end
+		_ = sweep.Item(ctx, "backup_key_supersession", ws, keyLatchShare, func(item context.Context) error {
+			if err := s.Store.Queries.RecordKeyLatchTurn(item, ws); err != nil {
+				return err
+			}
+			// A destination that fails leaves the workspace's others to go on, and the turn records
+			// the last destination it tried before its share ran out, so the next goes on after it:
+			// a destination that keeps failing can't keep the workspace's others from their turn.
+			var failed error
+			last := uuid.Nil
+			for _, d := range destinations {
+				err := s.latchSupersededDestination(item, ws, d.DestinationID)
+				if item.Err() != nil {
+					break
+				}
+				failed, last = errors.Join(failed, err), d.DestinationID
+			}
+			if last != uuid.Nil {
+				// The progress is recorded even once latching's part of the pass has ended, as it
+				// may have ended this turn, so a workspace whose turn comes last isn't sent back to
+				// the same destinations each pass. It may overrun the part by a share at most.
+				record, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLatchShare)
+				defer cancel()
+				failed = errors.Join(failed, s.Store.Queries.RecordKeyLatchProgress(record, db.RecordKeyLatchProgressParams{WorkspaceID: ws, DestinationID: last}))
+			}
+			return failed
+		})
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil
+}
+
+// keyLatchBatch is how many of a destination's superseded keys one statement latches, a few tens
+// of milliseconds' work, so a destination an import gave thousands of keys makes progress in each
+// share it has rather than repeating one statement too big for it.
+const keyLatchBatch = 1000
+
+// latchSupersededDestination latches a destination's superseded keys a batch at a time, each
+// batch committed in a workspace transaction of its own, until none is left or the share ends.
+func (s *Service) latchSupersededDestination(ctx context.Context, ws, destination uuid.UUID) error {
+	for ctx.Err() == nil {
+		var n int64
+		if err := s.Store.WorkspaceWriteTransaction(ctx, ws, func(tx pgx.Tx) (err error) {
+			n, err = db.New(tx).LatchSupersededDestinationKeys(ctx, db.LatchSupersededDestinationKeysParams{WorkspaceID: ws, DestinationID: destination, Batch: keyLatchBatch})
 			return err
-		}); err != nil {
+		}); err != nil || n < keyLatchBatch {
 			return err
 		}
 	}
@@ -77,30 +169,56 @@ func (s *Service) latchDerivedKeys(ctx context.Context) error {
 }
 
 // queueRemints starts a re-mint job for each destination whose renewed server has no key, or
-// whose key is due to be rotated.
+// whose key is due to be rotated, until no destination is woken or its part of the pass ends. Each
+// look takes the readiest workspace's turn and moves it behind every workspace waiting before
+// looking, under what is left of the workspace's keyRemintShare, so each workspace with a
+// destination woken has one looked at before any has a second, and a look that fails or runs out
+// of time costs only its workspace's turn. One whose looks have used its share, or whose
+// destination woken is held by a write, sits out the rest of the pass. A look's failure is logged
+// against its workspace and doesn't fail the pass.
 func (s *Service) queueRemints(ctx context.Context) error {
-	for range 20 {
-		if ctx.Err() != nil {
+	spent := map[uuid.UUID]time.Duration{}
+	stalled := []uuid.UUID{}
+	for ctx.Err() == nil {
+		ws, err := s.Store.Queries.TakeRemintTurn(ctx, stalled)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
-		}
-		// Claiming moves the destination's next attempt on, so the claim and its job commit
-		// together.
-		due := true
-		err := s.Store.TransactionTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-			claimed, err := q.ClaimDueBackupRemint(ctx)
-			if errors.Is(err, pgx.ErrNoRows) {
-				due = false
-				return nil
-			} else if err != nil {
-				return err
-			}
-			return s.requestJob(ctx, tx, remintArgs{Workspace: claimed.WorkspaceID, Destination: claimed.ID}, &remintOpts)
-		})
-		if err != nil || !due {
+		} else if err != nil {
 			return err
+		}
+		began := time.Now()
+		looked := false
+		err = sweep.Item(ctx, "backup_remint", ws, keyRemintShare-spent[ws], func(item context.Context) (err error) {
+			looked, err = s.claimRemint(item, ws)
+			return err
+		})
+		spent[ws] += time.Since(began)
+		if err != nil || !looked || spent[ws] >= keyRemintShare {
+			stalled = append(stalled, ws)
 		}
 	}
 	return nil
+}
+
+// claimRemint holds a workspace's turn and looks at its destination woken longest ago, in two
+// statements of one transaction, and queues the destination's re-mint if the look claimed it:
+// claiming moves its next attempt on, so the claim and its job commit together.
+func (s *Service) claimRemint(ctx context.Context, ws uuid.UUID) (looked bool, err error) {
+	err = s.Store.TransactionTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if _, err := q.LockRemintTurn(ctx, ws); err != nil {
+			return err
+		}
+		look, err := q.ClaimTurnRemint(ctx, ws)
+		if err != nil {
+			return err
+		}
+		looked = look.Looked
+		if look.ID == nil {
+			return nil
+		}
+		return s.requestJob(ctx, tx, remintArgs{Workspace: ws, Destination: *look.ID}, &remintOpts)
+	})
+	return looked, err
 }
 
 // revokeDueKeys revokes latched keys until none is due or the pass ends. A workspace whose keys

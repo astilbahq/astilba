@@ -87,6 +87,14 @@ func decodeArchiveMode(raw []byte, recovery bool) (Archive, error) {
 				if e = checkKeyInstalls(row["installs"]); e != nil {
 					return archive, e
 				}
+				// An export leaves out keys still minting, so only a recovery checkpoint holds
+				// one. The key sweep latches every workspace's expired mints together, so an
+				// archive that brought in many could hold up everyone's. The state is read as
+				// PostgreSQL will store it, whatever escapes spell it.
+				var state *string
+				if !recovery && (json.Unmarshal(row["state"], &state) != nil || state != nil && *state == "minting") {
+					return archive, ErrArchive
+				}
 			case "backup_recoveries":
 				if e = checkRecoveryResult(row); e != nil {
 					return archive, ErrArchive

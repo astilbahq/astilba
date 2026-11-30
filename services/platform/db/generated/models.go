@@ -174,7 +174,13 @@ type BackupDestination struct {
 
 type BackupKeyInstallTurn struct {
 	WorkspaceID uuid.UUID `json:"workspace_id"`
-	ServedAt    time.Time `json:"served_at"`
+	ReadyAt     time.Time `json:"ready_at"`
+}
+
+type BackupKeyLatchTurn struct {
+	WorkspaceID     uuid.UUID  `json:"workspace_id"`
+	ServedAt        time.Time  `json:"served_at"`
+	LastDestination *uuid.UUID `json:"last_destination"`
 }
 
 type BackupPolicy struct {
@@ -205,6 +211,18 @@ type BackupRecovery struct {
 	CreatedAt          time.Time  `json:"created_at"`
 	Result             []byte     `json:"result"`
 	DiscardOperationID *uuid.UUID `json:"discard_operation_id"`
+}
+
+type BackupRemintTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ReadyAt     time.Time `json:"ready_at"`
+}
+
+type BackupRemintWake struct {
+	ID            int64     `json:"id"`
+	WorkspaceID   uuid.UUID `json:"workspace_id"`
+	DestinationID uuid.UUID `json:"destination_id"`
+	WakeAt        time.Time `json:"wake_at"`
 }
 
 type BackupStorageAccount struct {

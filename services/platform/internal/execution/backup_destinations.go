@@ -61,7 +61,7 @@ func (s *Service) BackupDestinations(ctx context.Context, p store.Principal, ws 
 	return out, err
 }
 
-// keyRotationDue is when a managed destination's account rotates its key, as ClaimDueBackupRemint
+// keyRotationDue is when a managed destination's account rotates its key, as ClaimTurnRemint
 // reads key_rotation_days: while it holds one active key, on a server that isn't revoked.
 func keyRotationDue(row db.ListBackupDestinationsRow) *time.Time {
 	if !row.KeyRotationDays.Valid || row.ActiveKeys != 1 || row.ServerRevoked || row.KeyActivatedAt == nil {

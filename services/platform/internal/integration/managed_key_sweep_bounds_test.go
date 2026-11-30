@@ -1,0 +1,484 @@
+package integration
+
+import (
+	"context"
+	"encoding/json/v2"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	db "github.com/astilbahq/astilba/services/platform/db/generated"
+	"github.com/astilbahq/astilba/services/platform/internal/api"
+	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
+	"github.com/astilbahq/astilba/services/platform/internal/backup"
+	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
+	"github.com/google/uuid"
+)
+
+// craftedKeys gives the destination of o's crafted policy n active server keys, as an import can:
+// the archive caps records at 10,000 and nothing limits a destination's active server keys. The
+// newest lists installs up to their 64 KB limit, every one of the crafted policy at the generation
+// it reports except the last, so its holder hasn't installed it and checking that reads all of
+// them. It returns the newest key's id.
+func craftedKeys(t *testing.T, k *keysFixture, o secondAccount, crafted *reportingPolicy, n int) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	var account uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	crafted.reports(t, crafted.policy.Generation)
+	reported := map[string]any{"policy": crafted.policy.ID.String(), "generation": crafted.policy.Generation}
+	installs := []map[string]any{}
+	var raw []byte
+	for {
+		next := append(append([]map[string]any{}, installs...), reported)
+		pending := append(append([]map[string]any{}, next...), map[string]any{"policy": crafted.policy.ID.String(), "generation": crafted.policy.Generation + 1})
+		encoded, err := stablejson.Marshal(pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The limit is on PostgreSQL's text of the column, which spaces the JSON out.
+		if len(encoded)+4*len(pending) > 65536 {
+			break
+		}
+		installs, raw = next, encoded
+	}
+	if len(installs) < 800 {
+		t.Fatalf("the newest key lists %d installs", len(installs))
+	}
+	newest := uuid.New()
+	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,encrypted_secret,installs)
+		SELECT CASE WHEN g = $7 THEN $8 ELSE gen_random_uuid() END,$1,$2,$3,$4,'server',$5,'astilba-crafted-'||g,'AKIACRAFTED'||lpad(g::text,8,'0'),'active',
+			clock_timestamp() - interval '1 second' * ($7 - g),'\x00'::bytea,CASE WHEN g = $7 THEN $6::jsonb ELSE '[]'::jsonb END
+		FROM generate_series(1,$7::int) g`,
+		o.ws, account, crafted.policy.DestinationID, crafted.server, "astilba/"+o.ws.String()+"/", string(raw), n, newest); err != nil {
+		t.Fatal(err)
+	}
+	var fits bool
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT octet_length(installs::text) <= 65536 AND jsonb_array_length(installs) = $2 FROM backup_storage_keys WHERE id=$1`, newest, len(installs)+1).Scan(&fits); err != nil || !fits {
+		t.Fatalf("the newest key's installs aren't as crafted: %v", err)
+	}
+	return newest
+}
+
+// reports records that the policy's server reports it at generation.
+func (p *reportingPolicy) reports(t *testing.T, generation int64) {
+	t.Helper()
+	raw, err := stablejson.Marshal(backup.Status{Enabled: true, PolicyID: p.policy.ID, Generation: generation, Next: time.Now().Add(time.Hour), Runs: []backup.Run{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.f.st.Pool.Exec(context.Background(), `UPDATE backup_policies SET status=$3 WHERE workspace_id=$1 AND id=$2`, p.ws, p.policy.ID, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// activeKeys counts a destination's active server keys.
+func (k *keysFixture) activeKeys(t *testing.T, ws, destination uuid.UUID) int {
+	t.Helper()
+	var n int
+	if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM backup_storage_keys WHERE workspace_id=$1 AND destination_id=$2 AND purpose='server' AND state='active'`, ws, destination).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// An import can give one destination about 10,000 active server keys, whose newest lists installs
+// up to their limit, one not yet installed, and that workspace can hold its own lock through the
+// sweep. Checking whether its keys are superseded used to cost the whole pass, so no workspace's
+// keys were latched, installed or revoked. Now another workspace's rotated key is still latched and
+// its old key revoked at AWS in the same pass. Once the crafted policy reports its install, one
+// pass latches all the imported workspace's older keys, a thousand at a time within its share of
+// latching's part, and still revokes the other workspace's next rotated key.
+func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
+	k := newSettledKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	var policy backup.Policy
+	k.b.call("POST", k.environment(k.first)+"/backup-policies", k.policy(k.first, "Managed", d.Id), 201, &policy)
+	old := d.Keys[0]
+	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/rotate", nil, 204, nil)
+	k.run(t, keySweep{})
+	minted := k.rotated(t, d.Id, old.Id)
+
+	// The other workspace has thousands of revoked keys, which every claim and listing passes by.
+	const revoked = 6000
+	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,revoked_at,encrypted_secret)
+		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-revoked-'||g,'AKIAREVOKED'||lpad(g::text,8,'0'),'revoked',clock_timestamp(),clock_timestamp(),'\x00'::bytea
+		FROM backup_storage_keys k,generate_series(1,$2::int) g WHERE k.id=$1`, old.Id, revoked); err != nil {
+		t.Fatal(err)
+	}
+
+	o := k.secondAccount(t)
+	crafted := newReportingPolicy(t, k.f, k.b, o.ws, "Crafted")
+	const imported = 9990
+	newest := craftedKeys(t, k, o, crafted, imported)
+	if _, err := k.f.st.Pool.Exec(ctx, `ANALYZE backup_storage_keys`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := k.f.st.Queries.SupersessionCandidates(ctx); err != nil || len(got) != 2 {
+		t.Fatalf("candidates %+v, want the two workspaces' destinations: %v", got, err)
+	}
+	// From here on, the imported workspace holds its own lock, and has the next latch turn.
+	tx, done, err := k.f.st.BeginWorkspaceWrite(ctx, o.ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(done)
+	defer release()
+	if _, err = k.f.st.Pool.Exec(ctx, `DELETE FROM backup_key_latch_turns WHERE workspace_id=$1`, o.ws); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = k.f.st.Pool.Exec(ctx, `INSERT INTO backup_key_latch_turns(workspace_id,served_at) VALUES($1,clock_timestamp()) ON CONFLICT (workspace_id) DO UPDATE SET served_at=excluded.served_at`, k.ws); err != nil {
+		t.Fatal(err)
+	}
+	// The pass that queues the rotated key's install and the one after the server reports it each
+	// run with the imported keys there; the second latches the old key and revokes it.
+	k.installed(t)
+	began := time.Now()
+	k.run(t, keySweep{})
+	took := time.Since(began)
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if state, _ := k.keyState(t, old.Id); state != "revoked" {
+		t.Fatalf("in the pass, the other workspace's superseded key became %s, want revoked", state)
+	}
+	if users := k.aws.Users(awskeys.Path(k.ws.String())); len(users) != 1 || users[0] != minted.UserName {
+		t.Fatalf("AWS has %v, want only the new key's user", users)
+	}
+	if n := k.activeKeys(t, o.ws, crafted.policy.DestinationID); n != imported {
+		t.Fatalf("the imported destination has %d active keys, want all %d", n, imported)
+	}
+	t.Logf("with the imported workspace's lock held, the pass took %s", took)
+
+	// The other workspace rotates again, and its server installs the new key. Then the imported
+	// workspace's policy reports the generation its newest key waits for, so all its other keys
+	// are superseded too. A pass latches at least a batch of them within that workspace's share,
+	// and still latches the other workspace's key and revokes it; the passes after go on until
+	// only the newest imported key is active.
+	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/rotate", nil, 204, nil)
+	k.run(t, keySweep{})
+	again := k.rotated(t, d.Id, minted.Id)
+	k.installed(t)
+	crafted.reports(t, crafted.policy.Generation+1)
+	began = time.Now()
+	k.run(t, keySweep{})
+	took = time.Since(began)
+	left := k.activeKeys(t, o.ws, crafted.policy.DestinationID)
+	if left > imported-1000 {
+		t.Fatalf("the pass left %d of the imported keys active, want a batch latched", left)
+	}
+	if state, _ := k.keyState(t, minted.Id); state != "revoked" {
+		t.Fatalf("in the pass that latched the imported keys, the other workspace's superseded key became %s, want revoked", state)
+	}
+	if users := k.aws.Users(awskeys.Path(k.ws.String())); len(users) != 1 || users[0] != again.UserName {
+		t.Fatalf("AWS has %v, want only the newest key's user", users)
+	}
+	// Revocation tries the imported workspace's keys, whose users AWS doesn't have, for that
+	// workspace's share, and goes on to the other's.
+	var tried int
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM backup_storage_keys WHERE workspace_id=$1 AND (state='revoked' OR attempts > 0)`, o.ws).Scan(&tried); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("latching %d imported keys, trying to revoke %d of them and revoking the other workspace's key, the pass took %s", imported-left, tried, took)
+	passes := 1
+	// A batch a pass, as the first pass showed, latches them all in ten.
+	for ; left > 1 && passes < (imported+999)/1000; passes++ {
+		k.run(t, keySweep{})
+		left = k.activeKeys(t, o.ws, crafted.policy.DestinationID)
+	}
+	if left != 1 {
+		t.Fatalf("%d passes left %d of the imported keys active, want only the newest", passes, left)
+	}
+	if state, _ := k.keyState(t, newest); state != "active" {
+		t.Fatalf("the newest imported key is %s", state)
+	}
+	t.Logf("the imported keys were all latched in %d passes", passes)
+}
+
+// A key-install claim reads the readiest workspace's turn and that workspace's key due longest,
+// however many keys other workspaces have due: its plan reads a bounded number of rows with
+// 2,000 keys due in one workspace and another workspace's turn waiting too. Keys an import brings
+// due, with any install_next_at, queue their workspace no earlier than the import, behind
+// workspaces already waiting.
+func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
+	k := newSettledKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	var policy backup.Policy
+	k.b.call("POST", k.environment(k.first)+"/backup-policies", k.policy(k.first, "Managed", d.Id), 201, &policy)
+	old := d.Keys[0]
+	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/rotate", nil, 204, nil)
+	k.run(t, keySweep{})
+	k.rotated(t, d.Id, old.Id)
+
+	o := k.secondAccount(t)
+	crafted := newReportingPolicy(t, k.f, k.b, o.ws, "Crafted")
+	var account uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := stablejson.Marshal([]map[string]any{{"policy": crafted.policy.ID.String(), "generation": crafted.policy.Generation}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const due = 2000
+	var before time.Time
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,encrypted_secret,installs,install_next_at)
+		SELECT gen_random_uuid(),$1,$2,$3,$4,'server',$5,'astilba-due-'||g,'AKIADUE'||lpad(g::text,9,'0'),'active',clock_timestamp(),'\x00'::bytea,$6::jsonb,'2000-01-01'::timestamptz
+		FROM generate_series(1,$7) g`, o.ws, account, crafted.policy.DestinationID, crafted.server, "astilba/"+o.ws.String()+"/", string(listed), due); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = k.f.st.Pool.Exec(ctx, `ANALYZE backup_storage_keys; ANALYZE backup_key_install_turns`); err != nil {
+		t.Fatal(err)
+	}
+	var queued bool
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT ready_at >= $2 FROM backup_key_install_turns WHERE workspace_id=$1`, o.ws, before).Scan(&queued); err != nil || !queued {
+		t.Fatalf("the keys an import brought due in 2000 queued their workspace before the import: %v", err)
+	}
+
+	// Two claims in one transaction, whose now() stands still, each take the readiest turn left,
+	// one of them the imported workspace's, and neither claim's statements read more than a few
+	// rows.
+	tx, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for range 2 {
+		var plan []byte
+		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "TakeKeyInstallTurn"), []uuid.UUID{}).Scan(&plan); err != nil {
+			t.Fatal(err)
+		}
+		read := rowsRead(t, plan)
+		taken, err := db.New(tx).TakeKeyInstallTurn(ctx, []uuid.UUID{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claim []byte
+		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+querySQL(t, "ClaimTurnKeyInstall"), taken).Scan(&claim); err != nil {
+			t.Fatal(err)
+		}
+		if read += rowsRead(t, claim); read > 20 {
+			t.Fatalf("the claim read %.0f rows with %d keys due in another workspace:\n%s\n%s", read, due, plan, claim)
+		}
+	}
+	var served bool
+	if err = tx.QueryRow(ctx, `SELECT ready_at > now() FROM backup_key_install_turns WHERE workspace_id=$1`, o.ws).Scan(&served); err != nil || !served {
+		t.Fatalf("neither claim took the workspace with %d keys due: %v", due, err)
+	}
+}
+
+// A workspace's turn is brought forward by whatever brings a key due, but nothing moves it back
+// when its keys stop being due, as when they are revoked or superseded. A claim that takes such a
+// turn finds no key, puts its readiness right, and leaves the next claim to another workspace, so a
+// stale turn costs one claim and can't hold the claim up.
+func TestAStaleInstallTurnDoesntHoldUpTheClaim(t *testing.T) {
+	k := newSettledKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	var policy backup.Policy
+	k.b.call("POST", k.environment(k.first)+"/backup-policies", k.policy(k.first, "Managed", d.Id), 201, &policy)
+	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/rotate", nil, 204, nil)
+	k.run(t, keySweep{})
+	k.rotated(t, d.Id, d.Keys[0].Id)
+
+	o := k.secondAccount(t)
+	crafted := newReportingPolicy(t, k.f, k.b, o.ws, "Crafted")
+	var account uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := stablejson.Marshal([]map[string]any{{"policy": crafted.policy.ID.String(), "generation": crafted.policy.Generation}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := uuid.New()
+	if _, err = k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,encrypted_secret,installs)
+		VALUES($1,$2,$3,$4,$5,'server',$6,'astilba-stale','AKIASTALE0000000','active',clock_timestamp(),'\x00'::bytea,$7::jsonb)`,
+		stale, o.ws, account, crafted.policy.DestinationID, crafted.server, "astilba/"+o.ws.String()+"/", string(listed)); err != nil {
+		t.Fatal(err)
+	}
+	// The key is revoked, which leaves its workspace's turn ready, and the other workspace has a key
+	// due, readied after it.
+	if _, err = k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_keys SET state='revoking',next_attempt_at=clock_timestamp() + interval '1 hour' WHERE id=$1`, stale); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_keys SET install_next_at=NULL WHERE workspace_id=$1 AND state='active' AND lists_installs`, k.ws); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = k.f.st.Pool.Exec(ctx, `INSERT INTO backup_key_install_turns(workspace_id,ready_at) VALUES($1,clock_timestamp()) ON CONFLICT (workspace_id) DO UPDATE SET ready_at=excluded.ready_at`, k.ws); err != nil {
+		t.Fatal(err)
+	}
+	var keys int
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM backup_storage_keys WHERE workspace_id=$1 AND state='active' AND lists_installs`, k.ws).Scan(&keys); err != nil || keys == 0 {
+		t.Fatalf("the managed destination's key lists no installs: %v", err)
+	}
+
+	tx, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	q := db.New(tx)
+	if ws, key, err := claimKeyInstall(ctx, q); err != nil || ws != o.ws || key != nil {
+		t.Fatalf("the first claim took %s %v, want the stale turn with no key: %v", ws, key, err)
+	}
+	var parked bool
+	if err = tx.QueryRow(ctx, `SELECT ready_at = 'infinity' FROM backup_key_install_turns WHERE workspace_id=$1`, o.ws).Scan(&parked); err != nil || !parked {
+		t.Fatalf("the stale turn wasn't put right: %v", err)
+	}
+	if ws, key, err := claimKeyInstall(ctx, q); err != nil || ws != k.ws || key == nil {
+		t.Fatalf("the next claim took %s %v, want a key of workspace %s: %v", ws, key, k.ws, err)
+	}
+}
+
+// A key brought due while a claim holds its workspace's turn keeps the workspace ready: the
+// claim reads the workspace's keys only once it holds the turn, so a write it doesn't see waits
+// for the turn and brings it forward after the claim has moved it on.
+func TestAKeyBroughtDueDuringAClaimKeepsItsTurn(t *testing.T) {
+	k := newSettledKeysFixture(t)
+	ctx := context.Background()
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	var policy backup.Policy
+	k.b.call("POST", k.environment(k.first)+"/backup-policies", k.policy(k.first, "Managed", d.Id), 201, &policy)
+	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/rotate", nil, 204, nil)
+	k.run(t, keySweep{})
+	minted := k.rotated(t, d.Id, d.Keys[0].Id)
+	// The workspace's key isn't due for an hour, but its turn says it's ready.
+	if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_keys SET install_next_at=clock_timestamp() + interval '1 hour' WHERE workspace_id=$1 AND state='active' AND lists_installs`, k.ws); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_key_install_turns SET ready_at=clock_timestamp() WHERE workspace_id=$1`, k.ws); err != nil {
+		t.Fatal(err)
+	}
+
+	claim, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Rollback(ctx)
+	q := db.New(claim)
+	taken, err := q.TakeKeyInstallTurn(ctx, []uuid.UUID{})
+	if err != nil || taken != k.ws {
+		t.Fatalf("took %s, want workspace %s: %v", taken, k.ws, err)
+	}
+	// The key is brought due while the claim holds the turn; its write waits for the turn.
+	write, err := k.f.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer write.Rollback(ctx)
+	var pid int
+	if err = write.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := write.Exec(ctx, `UPDATE backup_storage_keys SET install_next_at=NULL WHERE id=$1`, minted.Id)
+		wrote <- err
+	}()
+	waitFor(t, "the write didn't wait for the turn", 10*time.Second, func() bool {
+		var waiting bool
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT COALESCE(wait_event_type = 'Lock',false) FROM pg_stat_activity WHERE pid=$1`, pid).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		return waiting
+	})
+	// The claim finds no key due, as the write hasn't committed, and moves the turn to the hour.
+	if key, err := q.ClaimTurnKeyInstall(ctx, taken); err != nil || key != nil {
+		t.Fatalf("the claim took %v, want none: %v", key, err)
+	}
+	if err = claim.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	if err = write.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var ready bool
+	if err = k.f.st.Pool.QueryRow(ctx, `SELECT ready_at <= clock_timestamp() FROM backup_key_install_turns WHERE workspace_id=$1`, k.ws).Scan(&ready); err != nil || !ready {
+		t.Fatalf("the key brought due during the claim left its workspace waiting: %v", err)
+	}
+	if ws, key, err := claimKeyInstall(ctx, k.f.st.Queries); err != nil || ws != k.ws || key == nil || *key != minted.Id {
+		t.Fatalf("the next claim took %s %v, want key %s: %v", ws, key, minted.Id, err)
+	}
+}
+
+// claimKeyInstall claims as the key sweep does, in q's transaction: the readiest turn, then its
+// workspace's key due longest.
+func claimKeyInstall(ctx context.Context, q *db.Queries) (uuid.UUID, *uuid.UUID, error) {
+	ws, err := q.TakeKeyInstallTurn(ctx, []uuid.UUID{})
+	if err != nil {
+		return uuid.Nil, nil, err
+	}
+	key, err := q.ClaimTurnKeyInstall(ctx, ws)
+	return ws, key, err
+}
+
+// querySQL is the named query's statement from its query file, with its one parameter as sqlc
+// numbers it.
+func querySQL(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../db/queries/backup_keys.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(raw), "-- name: "+name+" :one\n")
+	if !found {
+		t.Fatalf("the query file has no %s", name)
+	}
+	statement, _, _ := strings.Cut(rest, "\n-- name: ")
+	lines := []string{}
+	for line := range strings.SplitSeq(statement, "\n") {
+		if !strings.HasPrefix(line, "--") {
+			lines = append(lines, line)
+		}
+	}
+	return strings.NewReplacer("@stalled_workspaces", "$1", "@workspace_id", "$1").Replace(strings.Join(lines, "\n"))
+}
+
+// rowsRead sums the rows each scan in an EXPLAIN ANALYZE plan read, over its loops.
+func rowsRead(t *testing.T, raw []byte) float64 {
+	t.Helper()
+	type node struct {
+		Type    string  `json:"Node Type"`
+		Rows    float64 `json:"Actual Rows"`
+		Loops   float64 `json:"Actual Loops"`
+		Removed float64 `json:"Rows Removed by Filter"`
+		Plans   []node  `json:"Plans"`
+	}
+	var plans []struct {
+		Plan node `json:"Plan"`
+	}
+	if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+		t.Fatalf("plan %s: %v", raw, err)
+	}
+	var sum func(n node) float64
+	sum = func(n node) float64 {
+		total := 0.0
+		switch n.Type {
+		case "Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan":
+			total += (n.Rows + n.Removed) * n.Loops
+		}
+		for _, c := range n.Plans {
+			total += sum(c)
+		}
+		return total
+	}
+	return sum(plans[0].Plan)
+}

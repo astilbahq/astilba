@@ -17,13 +17,7 @@ import (
 // looked at yet. The key sweep's pass still installs another workspace's rotated key, rather than
 // spending itself on the imported keys, and a key with no install waiting is left for an hour.
 func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
-	k := newKeysFixture(t)
-	// The workers queue their start-up runs together once their client is elected, which can be
-	// after the rotated key is minted, and a sweep then would claim its install before the claims
-	// below. Once the key job's start-up run has finished, the sweep's has been queued, and idle
-	// waits for it.
-	keysJobDone(t, k.f)
-	k.idle(t)
+	k := newSettledKeysFixture(t)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	var policy backup.Policy
@@ -71,18 +65,22 @@ func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
 		t.Fatalf("the crafted keys' policy has installed its generation: %v", err)
 	}
 
-	// The claim takes the workspace whose turn came longest ago, whatever keys an import gave
-	// another: once the other workspace has had a turn, this one's key goes next, ahead of the
-	// other's three still due, though they sort first and haven't been looked at. So a pass that
-	// had room for only the other workspace's turn leaves this one first for the next.
+	// The claim takes the workspace that has waited longest, whatever keys an import gave another.
+	// Here the imported keys came due first: once the other workspace has had a turn, this one's
+	// key goes next, ahead of the other's three still due, though they sort first and haven't been
+	// looked at. So a pass that had room for only the other workspace's turn leaves this one first
+	// for the next.
+	if _, err = k.f.st.Pool.Exec(ctx, `UPDATE backup_key_install_turns SET ready_at=clock_timestamp() WHERE workspace_id=$1`, k.ws); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := k.f.st.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
 	for turn, want := range []uuid.UUID{o.ws, k.ws} {
-		if claimed, err := db.New(tx).ClaimDueKeyInstall(ctx, []uuid.UUID{}); err != nil || claimed.WorkspaceID != want {
-			t.Fatalf("turn %d took %+v, want workspace %s: %v", turn, claimed, want, err)
+		if ws, key, err := claimKeyInstall(ctx, db.New(tx)); err != nil || ws != want {
+			t.Fatalf("turn %d took %s %v, want workspace %s: %v", turn, ws, key, want, err)
 		}
 	}
 	if err = tx.Rollback(ctx); err != nil {
