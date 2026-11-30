@@ -204,8 +204,8 @@ func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
 
 // A key-install claim reads the readiest workspace's turn and that workspace's key due longest,
 // however many keys other workspaces have due: its plan reads a bounded number of rows with
-// 2,000 keys due in one workspace and a rotated key's installs due in another. Keys an import
-// brings due, with any install_next_at, queue their workspace no earlier than the import, behind
+// 2,000 keys due in one workspace and another workspace's turn waiting too. Keys an import brings
+// due, with any install_next_at, queue their workspace no earlier than the import, behind
 // workspaces already waiting.
 func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
 	k := newSettledKeysFixture(t)
@@ -247,8 +247,9 @@ func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
 		t.Fatalf("the keys an import brought due in 2000 queued their workspace before the import: %v", err)
 	}
 
-	// Both workspaces are ready; each claim in one transaction, whose now() stands still, takes
-	// one of them, and neither claim's statements read more than a few rows.
+	// Two claims in one transaction, whose now() stands still, each take the readiest turn left,
+	// one of them the imported workspace's, and neither claim's statements read more than a few
+	// rows.
 	tx, err := k.f.st.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
