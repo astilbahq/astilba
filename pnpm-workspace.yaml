@@ -14,7 +14,7 @@ catalog:
   pnpm: 11.28.11
   typescript: 7.0.2
   vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
+  vite-plus: 1.5.1
 minimumReleaseAge: 1440
 saveExact: true
 overrides:
