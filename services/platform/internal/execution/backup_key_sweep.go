@@ -51,7 +51,7 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 		reminted = nil
 	}
 	cancelRemints()
-	return errors.Join(latched, reminted, s.queueKeyInstalls(ctx), s.revokeDueKeys(ctx))
+	return errors.Join(latched, reminted, s.queueKeyInstalls(ctx), s.RevokeDueKeys(ctx))
 }
 
 // Latching and re-mints are database work that takes milliseconds apiece; a workspace's share of
@@ -59,12 +59,12 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 // the key sweep's pass, and each workspace keyLatchShare of that, so each pass gives at least
 // keyLatchBudget/keyLatchShare (3) workspaces a turn; re-mint claims may use keyRemintBudget, and
 // each workspace keyRemintShare of that (4 a pass). Latching may overrun its part by one share to
-// record a turn's progress. With keyInstallBudget, revocation keeps at least 4.4 s of each pass,
-// the part AWS's answers take. A workspace's revocations may use keyRevocationShare of it, and a
-// key is claimed only with keyRevocationAsk left to ask AWS and keyRevocationRecord more to record
-// the answer, so even when the workspace whose turn comes first takes its whole share, as one
-// whose AWS account answers slowly can, the next still has a revocation's time, with
-// keyRevocationSlack over for the milliseconds between parts.
+// record a turn's progress. With keyInstallBudget, revocation keeps at least KeyRevocationLeast
+// (4.4 s) of each pass, the part AWS's answers take. A workspace's revocations may use
+// keyRevocationShare of it, and a key is claimed only with keyRevocationAsk left to ask AWS and
+// keyRevocationRecord more to record the answer, so even when the workspace whose turn comes first
+// takes its whole share, as one whose AWS account answers slowly can, the next still has a
+// revocation's time, with keyRevocationSlack over for the milliseconds between parts.
 const (
 	keyLatchBudget     = 1200 * time.Millisecond
 	keyLatchShare      = 400 * time.Millisecond
@@ -73,9 +73,13 @@ const (
 	keyRevocationSlack = 250 * time.Millisecond
 )
 
-// The conversion refuses to compile if the other parts leave revocation less than one
-// workspace's share, another's time to ask AWS and record the answer, and the slack.
-const _ = uint64(sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget - keyRevocationShare - keyRevocationAsk - keyRevocationRecord - keyRevocationSlack)
+// KeyRevocationLeast is the least of each key sweep pass that revocation keeps, when latching,
+// with its overrun, re-mints and installs take all their parts.
+const KeyRevocationLeast = sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget
+
+// The conversion refuses to compile if revocation keeps less than one workspace's share, another's
+// time to ask AWS and record the answer, and the slack.
+const _ = uint64(KeyRevocationLeast - keyRevocationShare - keyRevocationAsk - keyRevocationRecord - keyRevocationSlack)
 
 // latchDerivedKeys latches the keys whose rows say they are done with: keys still minting past
 // their deadline, recovery keys whose operation has ended however it ended, and server keys
@@ -226,16 +230,17 @@ func (s *Service) claimRemint(ctx context.Context, ws uuid.UUID) (looked bool, e
 	return looked, err
 }
 
-// revokeDueKeys revokes latched keys until none is due or the pass ends. Each claim takes the
-// readiest workspace's turn and moves it behind every workspace waiting before claiming, under
-// what is left of the workspace's share of the pass (keyRevocationShare), so each workspace with a key
-// due has one revoked before any has a second, and a claim or revocation that fails or is held up
-// costs only its workspace's turn. A workspace whose revocations have used its share, whose turn
+// RevokeDueKeys revokes latched keys until none is due or ctx ends, which in the key sweep is when
+// the pass does; it is the part of the pass that runs last. Each claim takes the readiest
+// workspace's turn and moves it behind every workspace waiting before claiming, under what is left
+// of the workspace's share of the pass (keyRevocationShare), so each workspace with a key due has
+// one revoked before any has a second, and a claim or revocation that fails or is held up costs
+// only its workspace's turn. A workspace whose revocations have used its share, whose turn
 // found no key it could take, or whose claim or revocation failed, sits out the rest of the pass, so
 // one failing account or held lock can't hold up another workspace's revocations. A failure is
 // logged against its workspace and doesn't fail the pass. A claim delays its key, so none is made
 // without keyRevocationAsk and keyRevocationRecord left, of the pass and of the workspace's share.
-func (s *Service) revokeDueKeys(ctx context.Context) error {
+func (s *Service) RevokeDueKeys(ctx context.Context) error {
 	spent := map[uuid.UUID]time.Duration{}
 	stalled := []uuid.UUID{}
 	for ctx.Err() == nil {

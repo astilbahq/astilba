@@ -11,6 +11,7 @@ import (
 	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
+	"github.com/astilbahq/astilba/services/platform/internal/execution"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -506,14 +507,31 @@ func TestAMintDeadlineNearTheLargestTimeIsRefused(t *testing.T) {
 }
 
 // A workspace whose AWS account answers slowly can take its whole share of revocation's part of
-// the pass, and no more. Revocation is guaranteed 4.4 s of each pass, however long the other parts
-// take, a workspace's share is 2.5 s, and the next workspace's key is claimed only with at least
-// 1 s left to ask AWS and 0.5 s to record the answer. So the next workspace is asked within 2.9 s
-// of the slow one's turn starting, even in a pass whose other parts took all theirs.
+// the pass, and no more. Revocation keeps at least execution.KeyRevocationLeast of every pass
+// however long the other parts take, so the test runs it alone, with no sweep running, under that
+// much. The workspace whose turn
+// comes first answers shortly before its ask is cut and then holds its own lock, so recording the
+// answer waits out its time too. A key is claimed only with at least a second left to ask AWS, so
+// the next workspace's key is revoked although its account takes that whole second to answer, and
+// a third workspace's key, whose turn comes with less than that left, isn't claimed.
 func TestASlowWorkspaceLeavesTheNextItsTimeToAskAWS(t *testing.T) {
 	k := newSettledKeysFixture(t)
+	ctx := context.Background()
 	p := k.revocationPair(t)
+	third := k.workspaceAccount(t, "Third")
+	k.idle(t)
+	if err := k.f.execution.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
 	l := k.latched(t, p)
+	var account, last uuid.UUID
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, third.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	k.dueKeys(t, third.ws, account, 1)
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_keys WHERE workspace_id=$1 AND purpose='found'`, third.ws).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	var asked []time.Time
 	k.aws.Before(func(action string) {
@@ -522,26 +540,51 @@ func TestASlowWorkspaceLeavesTheNextItsTimeToAskAWS(t *testing.T) {
 		}
 		mu.Lock()
 		asked = append(asked, time.Now())
-		slow := len(asked) == 1
+		n := len(asked)
 		mu.Unlock()
-		if slow {
-			time.Sleep(4 * time.Second)
+		switch n {
+		case 1:
+			time.Sleep(1500 * time.Millisecond)
+		case 2:
+			time.Sleep(time.Second)
 		}
 	})
 	t.Cleanup(func() { k.aws.Before(nil) })
-	k.run(t, keySweep{})
+	_, done, err := k.f.st.BeginWorkspaceWrite(ctx, k.ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(done)
+	defer release()
+	pass, cancel := context.WithTimeout(ctx, execution.KeyRevocationLeast)
+	defer cancel()
+	began := time.Now()
+	if err := k.f.execution.RevokeDueKeys(pass); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(began)
+	release()
 	mu.Lock()
 	defer mu.Unlock()
-	if len(asked) < 2 {
-		t.Fatalf("AWS was asked to revoke %d keys in the pass, want both workspaces'", len(asked))
+	if len(asked) != 2 {
+		t.Fatalf("AWS was asked to revoke %d keys, want the first two workspaces'", len(asked))
 	}
-	if took := asked[1].Sub(asked[0]); took > 2900*time.Millisecond {
-		t.Fatalf("the next workspace was asked %s after the slow one, want within 2.9 s", took)
+	// The slow workspace took most of its 2.5 s share: 1.5 s and more to ask, and half a second
+	// waiting to record the answer.
+	if gap := asked[1].Sub(asked[0]); gap < 2*time.Second {
+		t.Fatalf("the next workspace was asked %s after the slow one, so the slow one didn't take its share", gap)
+	}
+	if took > execution.KeyRevocationLeast+100*time.Millisecond {
+		t.Fatalf("revocation took %s of its %s", took, execution.KeyRevocationLeast)
 	}
 	if state, _ := k.keyState(t, l.keys[1].Id); state != "revoked" {
 		t.Fatalf("the next workspace's key is %s, want revoked", state)
 	}
-	if state, _ := k.keyState(t, l.keys[0].Id); state != "revoking" {
-		t.Fatalf("the slow workspace's key is %s, want still revoking", state)
+	if state, _ := k.keyState(t, l.keys[0].Id); state != "revoking" || k.atAWS(k.ws, l.keys[0].UserName) {
+		t.Fatalf("the slow workspace's key is %s, at AWS %v; want revoking, gone from AWS", state, k.atAWS(k.ws, l.keys[0].UserName))
+	}
+	var due bool
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT state='revoking' AND next_attempt_at < clock_timestamp() FROM backup_storage_keys WHERE id=$1`, last).Scan(&due); err != nil || !due {
+		t.Fatalf("the third workspace's key was claimed with too little of the pass left to ask AWS: %v", err)
 	}
 }

@@ -132,6 +132,11 @@ func TestManyEndedRecoveryKeysDontHoldUpAnotherWorkspacesLatch(t *testing.T) {
 	g, _, _, recoveryKeys := restoreWithItsOwnKey(t)
 	key := recoveryKeys()[0]
 	other := g.b.createWorkspaceWithoutMFARequirement("Other").Id
+	// No sweep runs from here on, so only the test latches the clones. One may have latched the
+	// restore's key already, so the clones are made active.
+	if err := g.f.execution.Stop(g.ctx); err != nil {
+		t.Fatal(err)
+	}
 	// The clones skip the foreign keys, which only the restore's workspace's rows satisfy, and so
 	// the trigger that makes a workspace's revocation turn; the other workspace's is made by hand.
 	// Each clone has its own recovery and operation, as each key must.
@@ -154,7 +159,7 @@ func TestManyEndedRecoveryKeysDontHoldUpAnotherWorkspacesLatch(t *testing.T) {
 	)
 	INSERT INTO backup_storage_keys(` + recoveryKeyColumns + `) SELECT x.` + strings.ReplaceAll(recoveryKeyColumns, ",", ",x.") + ` FROM source s,clones c,
 		jsonb_populate_record(NULL::backup_storage_keys,to_jsonb(s) || jsonb_build_object('id',c.key,'recovery_id',c.recovery,'workspace_id',$2::uuid,
-			'user_name','astilba-clone-'||c.key,'recovery_request','clone-'||c.key,'access_key_id',NULL,'activated_at',NULL,'encrypted_secret',NULL,'created_at',$4::timestamptz)) x`
+			'state','active','user_name','astilba-clone-'||c.key,'recovery_request','clone-'||c.key,'access_key_id',NULL,'activated_at',NULL,'encrypted_secret',NULL,'created_at',$4::timestamptz)) x`
 	for _, statement := range []struct {
 		sql  string
 		args []any
@@ -176,7 +181,7 @@ func TestManyEndedRecoveryKeysDontHoldUpAnotherWorkspacesLatch(t *testing.T) {
 		t.Fatalf("the latch latched %d keys: %v", n, err)
 	}
 	latched := map[uuid.UUID]int{}
-	rows, err := g.f.st.Pool.Query(g.ctx, `SELECT workspace_id,count(*) FROM backup_storage_keys WHERE purpose='recovery' AND state='revoking' GROUP BY workspace_id`)
+	rows, err := g.f.st.Pool.Query(g.ctx, `SELECT workspace_id,count(*) FROM backup_storage_keys WHERE user_name LIKE 'astilba-clone-%' AND state='revoking' GROUP BY workspace_id`)
 	if err != nil {
 		t.Fatal(err)
 	}
