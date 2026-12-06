@@ -815,7 +815,16 @@ Ubuntu packages from them or their Ubuntu indexes aren't current; see [server on
 the Ubuntu indexes it uses itself, for the host's sources and fallbacks alike, unless the
 operator gives `--use-host-package-sources`.
 
-`TestBootstrapOnDisposableHost` covers each path the bootstrap's Ubuntu packages can take:
+The host scripts install Ubuntu packages by version range, not by one exact version; see
+[server onboarding](server-onboarding.md). Ubuntu's updates pocket lists only the newest
+version of each package, so when nftables `1.0.9-1ubuntu0.2` replaced `1.0.9-1ubuntu0.1`
+on 1 December 2026, the exact version every Host job installed left the index, and each
+job failed. `scripts/ci-ubuntu-archive.sh` names no package. The Host steps install
+WireGuard's tools and nftables with `services/platform/host/network-test-tools.sh`, which
+takes the same ranges from `ubuntu-packages.sh` as the scripts served to hosts.
+
+`TestBootstrapOnDisposableHost` covers each path the bootstrap's Ubuntu packages can take,
+and checks that the nftables it installs is in nftables' range:
 
 | Lanes | What the fresh installation does |
 | --- | --- |

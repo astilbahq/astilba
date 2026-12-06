@@ -331,7 +331,7 @@ Servers, expand **Prepare a deployment server** and download the rendered
 that downloaded script, run `sudo bash astilba-network-prepare.sh --check`, then
 apply it with `sudo bash astilba-network-prepare.sh --apply` on a supported Ubuntu
 24.04 host. The repository's `network-tools.sh` is a source template, so use the
-rendered download. The preparation installs pinned WireGuard/nft tools,
+rendered download. The preparation installs Ubuntu's WireGuard/nft tools, each within a [checked version range](server-onboarding.md),
 an `astilba-network` boot-restore service and an agent systemd drop-in allowing
 AF_NETLINK. It preserves the other service restrictions and refuses to overwrite
 an existing network installation. Restart the agent at an idle point after

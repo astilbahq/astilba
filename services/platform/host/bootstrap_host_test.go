@@ -268,9 +268,17 @@ func TestBootstrapOnDisposableHost(t *testing.T) {
 		}
 	}
 	if ubuntuSources == "blocked" || ubuntuSources == "host" {
-		if out, e := exec.Command("dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "nftables").Output(); e != nil || string(out) != "installed 1.0.9-1ubuntu0.1" {
-			t.Fatalf("the pinned nftables: %q %v", out, e)
+		// Any version in nftables' range will do, since Ubuntu's updates pocket lists only its newest.
+		bounds := regexp.MustCompile(`(?m)^ubuntu_nftables='nftables>=([^<']+)<<([^']+)'$`).FindStringSubmatch(ubuntuPackages)
+		if bounds == nil {
+			t.Fatal("ubuntu-packages.sh no longer gives nftables' range")
 		}
+		out, e := exec.Command("dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "nftables").Output()
+		status, version, _ := strings.Cut(string(out), " ")
+		if e != nil || status != "installed" || exec.Command("dpkg", "--compare-versions", version, "ge", bounds[1]).Run() != nil || exec.Command("dpkg", "--compare-versions", version, "lt", bounds[2]).Run() != nil {
+			t.Fatalf("nftables %q, want one at or above %s and below %s: %v", out, bounds[1], bounds[2], e)
+		}
+		t.Logf("installed nftables %s", version)
 	}
 	if pinned, e := os.ReadFile("/etc/astilba/release-public.pem"); e != nil || !bytes.Equal(pinned, key) {
 		t.Fatalf("the bootstrap pinned %q, not the verified key alone: %v", pinned, e)
