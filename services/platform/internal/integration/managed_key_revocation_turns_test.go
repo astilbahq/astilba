@@ -13,6 +13,7 @@ import (
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // revocationPair is a second workspace with its own storage account and server, so the fixture's
@@ -488,5 +489,18 @@ func TestAHeldRevocationTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
 	var ready bool
 	if err = k.f.st.Pool.QueryRow(ctx, `SELECT ready_at <= clock_timestamp() + interval '6 minutes' FROM backup_key_revocation_turns WHERE workspace_id=$1`, k.ws).Scan(&ready); err != nil || !ready {
 		t.Fatalf("the latched key didn't bring its workspace's turn forward to when it can be revoked: %v", err)
+	}
+}
+
+// A mint's deadline can't be stored so late that adding to it fails, as one from an archive could
+// be: latching such a key would fail the statement that latches every workspace's ended restores.
+func TestAMintDeadlineNearTheLargestTimeIsRefused(t *testing.T) {
+	k := newSettledKeysFixture(t)
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	_, err := k.f.st.Pool.Exec(context.Background(), `UPDATE backup_storage_keys SET mint_deadline='294276-12-31T23:57:00Z' WHERE id=$1`, d.Keys[0].Id)
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "23514" || pg.ConstraintName != "backup_storage_keys_mint_deadline_bounded" {
+		t.Fatalf("a mint deadline near the largest time was stored: %v", err)
 	}
 }

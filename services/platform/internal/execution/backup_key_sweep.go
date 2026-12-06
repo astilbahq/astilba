@@ -59,8 +59,10 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 // gives at least keyLatchBudget/keyLatchShare workspaces a turn; re-mint claims may use
 // keyRemintBudget, and each workspace keyRemintShare of that. Latching may overrun its part by one
 // share to record a turn's progress. With keyInstallBudget, revocation keeps at least 3.5 s of each
-// pass, more than a workspace's revocation share (sweepItemLimit), so the workspace whose turn comes
-// first can't take all of it.
+// pass. A workspace's revocations may use keyRevocationShare of it, and a key is claimed only with
+// keyRevocationAsk left to ask AWS and keyRevocationRecord more to record the answer, so even when
+// the workspace whose turn comes first takes its whole share, as one whose AWS account answers
+// slowly can, the next still has a revocation's time.
 const (
 	keyLatchBudget  = 1500 * time.Millisecond
 	keyLatchShare   = 500 * time.Millisecond
@@ -69,8 +71,8 @@ const (
 )
 
 // The conversion refuses to compile if the other parts leave revocation less than one
-// workspace's share.
-const _ = uint64(sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget - sweepItemLimit)
+// workspace's share and another's time to ask AWS and record the answer.
+const _ = uint64(sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget - keyRevocationShare - keyRevocationAsk - keyRevocationRecord)
 
 // latchDerivedKeys latches the keys whose rows say they are done with: keys still minting past
 // their deadline, recovery keys whose operation has ended however it ended, and server keys
@@ -223,16 +225,20 @@ func (s *Service) claimRemint(ctx context.Context, ws uuid.UUID) (looked bool, e
 
 // revokeDueKeys revokes latched keys until none is due or the pass ends. Each claim takes the
 // readiest workspace's turn and moves it behind every workspace waiting before claiming, under
-// what is left of the workspace's share of the pass (sweepItemLimit), so each workspace with a key
+// what is left of the workspace's share of the pass (keyRevocationShare), so each workspace with a key
 // due has one revoked before any has a second, and a claim or revocation that fails or is held up
 // costs only its workspace's turn. A workspace whose revocations have used its share, whose turn
 // found no key it could take, or whose claim or revocation failed, sits out the rest of the pass, so
 // one failing account or held lock can't hold up another workspace's revocations. A failure is
-// logged against its workspace and doesn't fail the pass.
+// logged against its workspace and doesn't fail the pass. A claim delays its key, so none is made
+// without keyRevocationAsk and keyRevocationRecord left, of the pass and of the workspace's share.
 func (s *Service) revokeDueKeys(ctx context.Context) error {
 	spent := map[uuid.UUID]time.Duration{}
 	stalled := []uuid.UUID{}
 	for ctx.Err() == nil {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < keyRevocationAsk+keyRevocationRecord {
+			return nil
+		}
 		ws, err := s.Store.Queries.TakeRevocationTurn(ctx, stalled)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return nil
@@ -241,7 +247,7 @@ func (s *Service) revokeDueKeys(ctx context.Context) error {
 		}
 		began := time.Now()
 		claimed := false
-		err = sweep.Item(ctx, "backup_key_revocation", ws, sweepItemLimit-spent[ws], func(item context.Context) error {
+		err = sweep.Item(ctx, "backup_key_revocation", ws, keyRevocationShare-spent[ws], func(item context.Context) error {
 			k, err := s.claimRevocation(item, ws)
 			if err != nil || k == nil {
 				return err
@@ -251,7 +257,7 @@ func (s *Service) revokeDueKeys(ctx context.Context) error {
 		})
 		spent[ws] += time.Since(began)
 		// A share with too little left to ask AWS and record its answer is spent.
-		if err != nil || !claimed || spent[ws] >= sweepItemLimit-keyRevocationRecord {
+		if err != nil || !claimed || spent[ws] > keyRevocationShare-keyRevocationAsk-keyRevocationRecord {
 			stalled = append(stalled, ws)
 		}
 	}
@@ -281,17 +287,27 @@ func (s *Service) claimRevocation(ctx context.Context, ws uuid.UUID) (*db.ClaimT
 	return key, err
 }
 
-// keyRevocationRecord is the part of a revocation's share kept for recording what AWS answered,
-// once AWS has answered: a record that doesn't wait for its workspace's lock takes milliseconds.
-const keyRevocationRecord = 500 * time.Millisecond
+// A workspace's revocations may use keyRevocationShare of a pass. A key is claimed only with at
+// least keyRevocationAsk to ask AWS and keyRevocationRecord to record what AWS answered; the record
+// may take no longer, since one that doesn't wait for its workspace's lock takes milliseconds.
+// Asking reads the account, opens its admin credential and confirms it with STS before the deny-all
+// policy, so keyRevocationAsk is the least a claim is given, not what every revocation needs: one
+// it cuts short keeps the claim's short delay and is asked again.
+const (
+	keyRevocationShare  = 2500 * time.Millisecond
+	keyRevocationAsk    = 500 * time.Millisecond
+	keyRevocationRecord = 500 * time.Millisecond
+)
 
 // revokeKey revokes one latched key at AWS and records the outcome, both within ctx, the key's
 // share of the pass. AWS is asked under all but keyRevocationRecord of it, so its answer is recorded
-// even when AWS takes the rest. The record waits for the workspace's write lock no longer than the
-// share: a workspace that holds its own lock costs only its own turn, and its key keeps the claim's
-// short delay, so a later pass asks AWS again, which answers the same for a key it has revoked. A
-// missing user counts as revoked only once the admin credential is confirmed to answer for the
-// account the key was minted in: another account's credential would find every user missing.
+// even when AWS takes the rest. The record waits for the workspace's write lock no longer than
+// keyRevocationRecord: a workspace that holds its own lock costs its turn little more than AWS's
+// answer, and its key keeps the claim's short delay, so a later pass asks AWS again and finds the
+// user missing. A missing user counts as revoked only once the admin credential is confirmed to
+// answer for the account the key was minted in, since another account's credential would find
+// every user missing, and only with the checks settleUnlisted makes, so a mint that never finished
+// shows not_listed until its row is old enough.
 func (s *Service) revokeKey(ctx context.Context, k db.ClaimTurnRevocationRow) error {
 	asking, cancel := ctx, context.CancelFunc(func() {})
 	if deadline, ok := ctx.Deadline(); ok {
@@ -304,6 +320,8 @@ func (s *Service) revokeKey(ctx context.Context, k db.ClaimTurnRevocationRow) er
 		// The share ran out before AWS answered; the key keeps its claim's short delay and is tried again.
 		return nil
 	}
+	ctx, cancel = context.WithTimeout(ctx, keyRevocationRecord)
+	defer cancel()
 	return s.Store.WorkspaceWriteTransaction(ctx, k.WorkspaceID, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		if err != nil {

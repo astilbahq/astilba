@@ -1,8 +1,18 @@
 -- +goose Up
--- astilba: not additive: it adds triggers to backup_storage_keys, which an older release writes, moves the next attempt of keys still waiting on their mint, and drops the index an older release's revocation claim reads.
+-- astilba: not additive: it adds triggers and a check to backup_storage_keys, which an older release writes, moves the next attempt of keys still waiting on their mint, and drops the index an older release's revocation claim reads.
 -- The key sweep revokes latched keys a workspace's turn at a time, so a claim reads one turn and
 -- one key, however many keys any workspace has due, and a workspace with many keys due waits
 -- behind every other workspace waiting before it has a second key claimed.
+
+-- The rows are put right before the triggers that keep them so exist, so no key may be written
+-- between the two, as one could be if an older release were still running.
+LOCK TABLE backup_storage_keys IN SHARE ROW EXCLUSIVE MODE;
+
+-- A mint's deadline is minutes after its key's row is made; only an archive could carry one past
+-- the year 9999. Adding to one near the largest timestamp fails, and a statement that latches keys
+-- across workspaces would then fail for all of them, so no deadline may be that late.
+UPDATE backup_storage_keys SET mint_deadline = '9999-12-31T00:00:00Z' WHERE mint_deadline >= '10000-01-01T00:00:00Z';
+ALTER TABLE backup_storage_keys ADD CONSTRAINT backup_storage_keys_mint_deadline_bounded CHECK(mint_deadline < '10000-01-01T00:00:00Z');
 
 -- A key that never activated may still have a create call in flight until five minutes past its
 -- mint deadline, so it can't be revoked before then. Its next attempt is never earlier, so when a
@@ -95,3 +105,4 @@ CREATE INDEX backup_storage_keys_due ON backup_storage_keys(next_attempt_at) WHE
 DROP INDEX backup_storage_keys_workspace_revocation_due;
 DROP TRIGGER backup_key_revocation_not_before ON backup_storage_keys;
 DROP FUNCTION backup_key_revocation_not_before();
+ALTER TABLE backup_storage_keys DROP CONSTRAINT backup_storage_keys_mint_deadline_bounded;

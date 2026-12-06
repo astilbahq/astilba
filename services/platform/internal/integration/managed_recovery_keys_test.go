@@ -1,11 +1,13 @@
 package integration
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
@@ -68,6 +70,29 @@ func TestARestoreFromAManagedDestinationGetsItsOwnKey(t *testing.T) {
 		t.Fatalf("the restore was released %q, not its own key", r.Installation.Access.AccessKey)
 	}
 	cred := awskeys.Credential{AccessKeyID: accessKey, SecretAccessKey: r.Installation.Access.SecretKey}
+
+	// While a write holds the workspace's revocation turn, the latch skips the restore's key rather
+	// than wait on the turn as it commits.
+	holder, err := g.f.st.Pool.Begin(g.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(g.ctx)
+	if _, err = holder.Exec(g.ctx, `SELECT FROM backup_key_revocation_turns WHERE workspace_id=$1 FOR UPDATE`, g.ws); err != nil {
+		t.Fatal(err)
+	}
+	latch, cancel := context.WithTimeout(g.ctx, 5*time.Second)
+	n, err := g.f.st.Queries.LatchEndedRecoveryKeys(latch)
+	cancel()
+	if err != nil || n != 0 {
+		t.Fatalf("with the workspace's revocation turn held the latch latched %d keys: %v", n, err)
+	}
+	if keys := recoveryKeys(); len(keys) != 1 || keys[0].State != "active" {
+		t.Fatalf("with the workspace's revocation turn held the restore's key is %+v", keys)
+	}
+	if err = holder.Rollback(g.ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// The restore has ended, so the sweep revokes its key.
 	if _, err := g.f.execution.Queue.Insert(g.ctx, keySweep{}, nil); err != nil {

@@ -166,7 +166,7 @@ WHERE k.workspace_id = @workspace_id AND k.id = @id AND k.state = 'minting'
 
 -- name: LatchBackupStorageKey :execrows
 -- revoking is a latch: nothing moves a key back. A key latched while minting isn't revoked until no
--- create call for it can still be in flight (ClaimTurnRevocation).
+-- create call for it can still be in flight (backup_key_revocation_not_before).
 UPDATE backup_storage_keys SET state='revoking',last_error=COALESCE(sqlc.narg(last_error),last_error),
     next_attempt_at=clock_timestamp()
 WHERE workspace_id = @workspace_id AND id = @id AND state IN ('minting','active');
@@ -174,7 +174,7 @@ WHERE workspace_id = @workspace_id AND id = @id AND state IN ('minting','active'
 -- name: LatchExpiredMintingKeys :execrows
 -- unscoped: a key still minting past its deadline was left by a mint that stopped before it could
 -- activate or latch the key, such as one cut off by a restart. No create call for it starts after
--- the deadline, and its revocation still waits five minutes more (ClaimTurnRevocation).
+-- the deadline, and its revocation still waits five minutes more (backup_key_revocation_not_before).
 -- Latching wakes the keys' destinations and brings the keys due, which brings their workspaces'
 -- re-mint and revocation turns forward as the latch commits, so it takes those turns first, and its
 -- keys, skipping any a write holds: a workspace's write, however long, holds up only that
@@ -193,8 +193,7 @@ WITH expired AS MATERIALIZED (
     SELECT k.id FROM backup_storage_keys k JOIN expired e ON e.id = k.id
     WHERE k.state = 'minting' AND (e.workspace_id IN (SELECT workspace_id FROM turns)
         OR NOT EXISTS(SELECT FROM backup_remint_turns t WHERE t.workspace_id = e.workspace_id))
-        AND (e.workspace_id IN (SELECT workspace_id FROM revocations)
-        OR NOT EXISTS(SELECT FROM backup_key_revocation_turns t WHERE t.workspace_id = e.workspace_id))
+        AND e.workspace_id IN (SELECT workspace_id FROM revocations)
     ORDER BY k.mint_deadline,k.id LIMIT 1000
     FOR UPDATE OF k SKIP LOCKED
 )
@@ -243,15 +242,14 @@ SELECT workspace_id FROM backup_key_revocation_turns WHERE workspace_id = @works
 -- workspace's next due key, but no earlier than now, so each workspace with a key due has one
 -- claimed before any has a second, in a pass and across passes: however many keys an import
 -- latched in a workspace, another waits only for the workspaces ahead of it to have a turn each.
--- A key that never activated may still have a create call in flight, so it waits until its mint
--- deadline has passed by five minutes, which its next attempt never comes before; an active key's
--- mint has finished, and a found user was never minted here. A turn with no key it can take,
+-- A key that never activated may still have a create call in flight until five minutes past its
+-- mint deadline, which its next attempt is never before (backup_key_revocation_not_before), so
+-- the oldest due key is always one the claim can take. A turn with no key it can take,
 -- because none is due yet or the one due is held, has its readiness put right and claims nothing.
 WITH claimed AS (
     UPDATE backup_storage_keys u SET next_attempt_at=clock_timestamp() + interval '2 minutes'
     WHERE u.workspace_id = @workspace_id AND u.id = (SELECT k.id FROM backup_storage_keys k
         WHERE k.workspace_id = @workspace_id AND k.state = 'revoking' AND k.next_attempt_at <= now()
-            AND (k.activated_at IS NOT NULL OR k.purpose = 'found' OR k.mint_deadline + interval '5 minutes' <= now())
         ORDER BY k.next_attempt_at,k.id LIMIT 1 FOR UPDATE SKIP LOCKED)
     RETURNING u.workspace_id,u.id,u.account_id,u.user_name,u.purpose,u.encrypted_secret,u.created_at,u.next_attempt_at
 ), served AS (
@@ -313,14 +311,20 @@ SELECT id,state,recovery_id,recovery_policy_id,recovery_snapshot,holder_server_i
 WHERE workspace_id = @workspace_id AND purpose = 'recovery' AND recovery_request = @recovery_request
 ORDER BY created_at DESC,id DESC LIMIT 1;
 
--- name: LatchEndedRecoveryKeys :many
+-- name: LatchEndedRecoveryKeys :execrows
 -- unscoped: the sweep revokes every recovery key whose operation has ended, however it ended.
 -- Latching brings the keys due, which brings their workspaces' revocation turns forward as the
 -- latch commits, so it takes those turns first, and its keys, skipping any a write holds: a
 -- workspace's write holds up only that workspace's keys, to a later pass, and the latch never
--- waits on a turn as it commits.
+-- waits on a turn as it commits. An import can bring in thousands of recovery keys whose operation
+-- has ended, so a statement latches at most 1,000, and the next pass goes on: however many there
+-- are, each pass latches some, rather than running out of latching's part of the pass and latching
+-- none. Each workspace's oldest comes before any workspace's second, so however many an import
+-- brought in, or however early it dated them, another workspace's key waits only while more than
+-- 1,000 workspaces have keys ahead of it.
 WITH ended AS MATERIALIZED (
-    SELECT k.id,k.workspace_id FROM backup_storage_keys k
+    SELECT k.id,k.workspace_id,row_number() OVER (PARTITION BY k.workspace_id ORDER BY k.created_at,k.id) AS n
+    FROM backup_storage_keys k
     JOIN backup_recoveries r ON r.workspace_id = k.workspace_id AND r.id = k.recovery_id
     JOIN execution_operations o ON o.workspace_id = r.workspace_id AND o.id = r.operation_id
     WHERE k.purpose = 'recovery' AND k.state = 'active' AND o.state IN ('succeeded','failed','cancelled')
@@ -329,13 +333,12 @@ WITH ended AS MATERIALIZED (
     FOR UPDATE SKIP LOCKED
 ), latched AS (
     SELECT k.id FROM backup_storage_keys k JOIN ended e ON e.id = k.id
-    WHERE k.purpose = 'recovery' AND k.state = 'active' AND (e.workspace_id IN (SELECT workspace_id FROM revocations)
-        OR NOT EXISTS(SELECT FROM backup_key_revocation_turns t WHERE t.workspace_id = e.workspace_id))
+    WHERE k.purpose = 'recovery' AND k.state = 'active' AND e.workspace_id IN (SELECT workspace_id FROM revocations)
+    ORDER BY e.n,k.created_at,k.id LIMIT 1000
     FOR UPDATE OF k SKIP LOCKED
 )
 UPDATE backup_storage_keys k SET state='revoking',next_attempt_at=clock_timestamp()
-FROM latched l WHERE k.id = l.id
-RETURNING k.workspace_id,k.id;
+FROM latched l WHERE k.id = l.id;
 
 -- name: SupersessionCandidates :many
 -- unscoped: the destinations with more than one active server key, which supersession may latch
