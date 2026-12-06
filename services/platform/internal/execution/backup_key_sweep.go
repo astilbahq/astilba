@@ -54,25 +54,28 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 	return errors.Join(latched, reminted, s.queueKeyInstalls(ctx), s.revokeDueKeys(ctx))
 }
 
-// Latching and re-mints are database work that takes milliseconds apiece. Latching may use
-// keyLatchBudget of the key sweep's pass, and each workspace keyLatchShare of that, so each pass
-// gives at least keyLatchBudget/keyLatchShare workspaces a turn; re-mint claims may use
-// keyRemintBudget, and each workspace keyRemintShare of that. Latching may overrun its part by one
-// share to record a turn's progress. With keyInstallBudget, revocation keeps at least 3.5 s of each
-// pass. A workspace's revocations may use keyRevocationShare of it, and a key is claimed only with
-// keyRevocationAsk left to ask AWS and keyRevocationRecord more to record the answer, so even when
-// the workspace whose turn comes first takes its whole share, as one whose AWS account answers
-// slowly can, the next still has a revocation's time.
+// Latching and re-mints are database work that takes milliseconds apiece; a workspace's share of
+// either bounds how long its own held lock can cost the pass. Latching may use keyLatchBudget of
+// the key sweep's pass, and each workspace keyLatchShare of that, so each pass gives at least
+// keyLatchBudget/keyLatchShare (3) workspaces a turn; re-mint claims may use keyRemintBudget, and
+// each workspace keyRemintShare of that (4 a pass). Latching may overrun its part by one share to
+// record a turn's progress. With keyInstallBudget, revocation keeps at least 4.4 s of each pass,
+// the part AWS's answers take. A workspace's revocations may use keyRevocationShare of it, and a
+// key is claimed only with keyRevocationAsk left to ask AWS and keyRevocationRecord more to record
+// the answer, so even when the workspace whose turn comes first takes its whole share, as one
+// whose AWS account answers slowly can, the next still has a revocation's time, with
+// keyRevocationSlack over for the milliseconds between parts.
 const (
-	keyLatchBudget  = 1500 * time.Millisecond
-	keyLatchShare   = 500 * time.Millisecond
-	keyRemintBudget = time.Second
-	keyRemintShare  = 250 * time.Millisecond
+	keyLatchBudget     = 1200 * time.Millisecond
+	keyLatchShare      = 400 * time.Millisecond
+	keyRemintBudget    = 800 * time.Millisecond
+	keyRemintShare     = 200 * time.Millisecond
+	keyRevocationSlack = 250 * time.Millisecond
 )
 
 // The conversion refuses to compile if the other parts leave revocation less than one
-// workspace's share and another's time to ask AWS and record the answer.
-const _ = uint64(sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget - keyRevocationShare - keyRevocationAsk - keyRevocationRecord)
+// workspace's share, another's time to ask AWS and record the answer, and the slack.
+const _ = uint64(sweepPassBudget - keyLatchBudget - keyLatchShare - keyRemintBudget - keyInstallBudget - keyRevocationShare - keyRevocationAsk - keyRevocationRecord - keyRevocationSlack)
 
 // latchDerivedKeys latches the keys whose rows say they are done with: keys still minting past
 // their deadline, recovery keys whose operation has ended however it ended, and server keys
@@ -295,7 +298,7 @@ func (s *Service) claimRevocation(ctx context.Context, ws uuid.UUID) (*db.ClaimT
 // it cuts short keeps the claim's short delay and is asked again.
 const (
 	keyRevocationShare  = 2500 * time.Millisecond
-	keyRevocationAsk    = 500 * time.Millisecond
+	keyRevocationAsk    = time.Second
 	keyRevocationRecord = 500 * time.Millisecond
 )
 

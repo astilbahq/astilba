@@ -504,3 +504,44 @@ func TestAMintDeadlineNearTheLargestTimeIsRefused(t *testing.T) {
 		t.Fatalf("a mint deadline near the largest time was stored: %v", err)
 	}
 }
+
+// A workspace whose AWS account answers slowly can take its whole share of revocation's part of
+// the pass, and no more. Revocation is guaranteed 4.4 s of each pass, however long the other parts
+// take, a workspace's share is 2.5 s, and the next workspace's key is claimed only with at least
+// 1 s left to ask AWS and 0.5 s to record the answer. So the next workspace is asked within 2.9 s
+// of the slow one's turn starting, even in a pass whose other parts took all theirs.
+func TestASlowWorkspaceLeavesTheNextItsTimeToAskAWS(t *testing.T) {
+	k := newSettledKeysFixture(t)
+	p := k.revocationPair(t)
+	l := k.latched(t, p)
+	var mu sync.Mutex
+	var asked []time.Time
+	k.aws.Before(func(action string) {
+		if action != "PutUserPolicy" {
+			return
+		}
+		mu.Lock()
+		asked = append(asked, time.Now())
+		slow := len(asked) == 1
+		mu.Unlock()
+		if slow {
+			time.Sleep(4 * time.Second)
+		}
+	})
+	t.Cleanup(func() { k.aws.Before(nil) })
+	k.run(t, keySweep{})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) < 2 {
+		t.Fatalf("AWS was asked to revoke %d keys in the pass, want both workspaces'", len(asked))
+	}
+	if took := asked[1].Sub(asked[0]); took > 2900*time.Millisecond {
+		t.Fatalf("the next workspace was asked %s after the slow one, want within 2.9 s", took)
+	}
+	if state, _ := k.keyState(t, l.keys[1].Id); state != "revoked" {
+		t.Fatalf("the next workspace's key is %s, want revoked", state)
+	}
+	if state, _ := k.keyState(t, l.keys[0].Id); state != "revoking" {
+		t.Fatalf("the slow workspace's key is %s, want still revoking", state)
+	}
+}
