@@ -279,6 +279,8 @@ The policy needs nftables 1.0.9, at `1.0.9-1ubuntu0.1` or a later Ubuntu update 
 
 ```bash
 sudo apt-get install --no-install-recommends nftables
+version=$(dpkg-query -W -f='${Version}' nftables)
+dpkg --compare-versions "$version" ge 1.0.9-1ubuntu0.1 && dpkg --compare-versions "$version" lt 1.0.10~ && echo "nftables $version is supported"
 sudo install -d -m 0755 /etc/systemd/system/astilba-agent.service.d
 printf '[Service]\nRestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n' | sudo tee /etc/systemd/system/astilba-agent.service.d/build-network.conf
 sudo systemctl daemon-reload && sudo systemctl restart astilba-agent

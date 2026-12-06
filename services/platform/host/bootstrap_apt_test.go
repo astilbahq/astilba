@@ -28,10 +28,9 @@ import (
 //     repository whose security index is a month old; "release-file", a noble with a Release
 //     file rather than an InRelease.
 //
-// Installed as apt-cache, its madison lists the nftables versions a source serves: noble's
-// 1.0.9-1build1, below the floor; 1.0.9-1ubuntu0.2 in noble-updates; a source package's newer
-// 1.0.9-1ubuntu0.3, which isn't a binary; and a later upstream release in backports. Sources in
-// OLD serve only noble's, and sources in NEWER only later upstream releases.
+// Installed as apt-cache, its policy gives apt's candidate for nftables: 1.0.9-1ubuntu0.2, from
+// noble-updates; noble's 1.0.9-1build1, below the floor, from sources in OLD; and a later upstream
+// release from sources in NEWER.
 const fakeAptGet = `#!/usr/bin/env bash
 source=host
 for argument in "$@"; do
@@ -52,22 +51,11 @@ index() { echo "$1 $2 $3 $4 ${lists}/$5_dists_$2_main_binary-amd64_Packages.lz4 
 release() { printf 'Origin: Ubuntu\nDate: %s\n' "$3" > "$lists/$1_dists_$2_${4:-InRelease}"; }
 printf '%s %s %s\n' "$source" "$seeded" "$*" >> "$LOG"
 if [[ ${0##*/} == apt-cache ]]; then
-  [[ " $* " == *" madison nftables " ]] || exit 100
-  uri=$source
-  [[ $uri != host ]] || uri=http://archive.ubuntu.com/ubuntu
-  line() { printf '  nftables | %s | %s %s\n' "$1" "$uri" "$2"; }
-  if listed "$OLD" "$source"; then
-    line 1.0.9-1build1 'noble/main amd64 Packages'
-  elif listed "$NEWER" "$source"; then
-    line 1.0.10~rc1-1 'noble-updates/main amd64 Packages'
-    line 1.0.10-1 'noble-updates/main amd64 Packages'
-    line 1:1.0.9-1 'noble-backports/main amd64 Packages'
-  else
-    line 1.0.11-1 'noble-backports/main amd64 Packages'
-    line 1.0.9-1ubuntu0.3 'noble-updates/main Sources'
-    line 1.0.9-1ubuntu0.2 'noble-updates/main amd64 Packages'
-    line 1.0.9-1build1 'noble/main amd64 Packages'
-  fi
+  [[ " $* " == *" policy nftables " ]] || exit 100
+  candidate=1.0.9-1ubuntu0.2
+  ! listed "$OLD" "$source" || candidate=1.0.9-1build1
+  ! listed "$NEWER" "$source" || candidate=1.0.10-1
+  printf 'nftables:\n  Installed: (none)\n  Candidate: %s\n  Version table:\n' "$candidate"
   exit 0
 fi
 case " $* " in
@@ -127,8 +115,8 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 		stale         []string // Sources whose security index is a month old.
 		prePocket     []string // Sources that replay a pre-release noble.
 		dead          []string // Sources whose indexes are current but which no longer answer.
-		old           []string // Sources that serve only an nftables below the floor.
-		newer         []string // Sources that serve only later upstream releases of nftables.
+		old           []string // Sources whose nftables candidate is below the floor.
+		newer         []string // Sources whose nftables candidate is a later upstream release.
 		extras        []string // What else the host's sources hold; see fakeAptGet.
 		hostOnly      bool     // The operator gave --use-host-package-sources.
 		absent        string   // Output that must not appear.
@@ -173,11 +161,11 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 		{name: "no fallback serves the packages", failing: []string{"host"}, downloadFails: true, output: "Neither this host's package sources nor any fallback Ubuntu archive"},
 		// Every version in range comes from a current, verified index, so the host's own sources
 		// lacking one is no fault of theirs that another archive could put right.
-		{name: "the host's sources have only an nftables below the floor", old: []string{"host"}, output: "No nftables version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is available from these package sources."},
-		{name: "the host's sources have only a later upstream nftables", newer: []string{"host"}, output: "No nftables version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is available from these package sources."},
+		{name: "the host's nftables candidate is below the floor", old: []string{"host"}, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
+		{name: "the host's nftables candidate is a later upstream release", newer: []string{"host"}, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
 		// A fallback without a version in range, as one part way through a sync can be, is passed over.
-		{name: "the first archive has only an nftables below the floor", failing: []string{"host"}, old: []string{amd64[0]}, used: amd64[1], ok: true, output: "No nftables version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~"},
-		{name: "no archive has an nftables in range", failing: []string{"host"}, newer: amd64, output: "No nftables version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~"},
+		{name: "the first archive's nftables is below the floor", failing: []string{"host"}, old: []string{amd64[0]}, used: amd64[1], ok: true, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
+		{name: "no archive has an nftables in range", failing: []string{"host"}, newer: amd64, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -293,8 +281,8 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 			if !test.ok {
 				return
 			}
-			// The newest nftables in range is downloaded and then installed by that exact version,
-			// not a later upstream release, a source package or whatever apt would otherwise prefer.
+			// apt's candidate, once checked against the range, is downloaded and then installed by
+			// that exact version.
 			const chosen = " --yes --no-remove --no-install-recommends /tmp/docker.deb nftables=1.0.9-1ubuntu0.2"
 			last := calls[len(calls)-1]
 			if source, _, _ := strings.Cut(last, " "); source != cmp.Or(test.used, "host") || !strings.HasSuffix(last, " install"+chosen) {
@@ -371,38 +359,52 @@ func TestUbuntuPackagesComeFromVersionRanges(t *testing.T) {
 	}
 }
 
-// apt_resolve takes the newest version apt lists from a source within each package's range,
-// ordered by dpkg, and names the range when there is none.
-func TestAptResolveChoosesTheNewestVersionInRange(t *testing.T) {
-	const missing = "No nftables version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is available from these package sources.\n"
-	line := func(name, version, index string) string {
-		return "  " + name + " | " + version + " | http://archive.ubuntu.com/ubuntu " + index + "\n"
+// apt_resolve takes apt's own candidate, so the host's pinning applies, and refuses one outside
+// the package's range, as dpkg orders versions, naming the range.
+func TestAptResolveTakesAptsCandidateWithinRange(t *testing.T) {
+	refused := func(name, candidate, floor, ceiling string) string {
+		return "These package sources offer " + name + " " + candidate + ", but a version at or above " + floor + " and below " + ceiling + " is needed.\n"
 	}
-	updates, release := "noble-updates/main amd64 Packages", "noble/main amd64 Packages"
+	nftables := func(candidate string) string {
+		return refused("nftables", candidate, "1.0.9-1ubuntu0.1", "1.0.10~")
+	}
+	policy := func(name, installed, candidate string) string {
+		return name + ":\n  Installed: " + installed + "\n  Candidate: " + candidate + "\n  Version table:\n"
+	}
 	for _, test := range []struct {
-		name    string
-		args    string
-		madison string
-		want    string // The arguments apt_resolve chose, one per line, or the error it printed.
-		ok      bool
+		name   string
+		args   string
+		policy string // What apt-cache policy prints for each package, in order, or "fail".
+		want   string // The arguments apt_resolve chose, one per line, or the error it printed.
+		ok     bool
 	}{
-		// dpkg puts 0.10 after 0.2, although it sorts first as text.
-		{name: "a newer version in range", args: `"$ubuntu_nftables"`, madison: line("nftables", "1.0.9-1ubuntu0.2", updates) + line("nftables", "1.0.9-1ubuntu0.10", updates) + line("nftables", "1.0.9-1build1", release), want: "nftables=1.0.9-1ubuntu0.10\n", ok: true},
-		{name: "the floor itself", args: `"$ubuntu_nftables"`, madison: line("nftables", "1.0.9-1ubuntu0.1", updates), want: "nftables=1.0.9-1ubuntu0.1\n", ok: true},
-		{name: "only below the floor", args: `"$ubuntu_nftables"`, madison: line("nftables", "1.0.9-1build1", release) + line("nftables", "1.0.9-1ubuntu0.1~", updates), want: missing},
-		// A later upstream release, its pre-release, or an epoch that outranks every version, isn't taken.
-		{name: "only a later upstream release", args: `"$ubuntu_nftables"`, madison: line("nftables", "1.0.10-1", updates) + line("nftables", "1.0.10~rc1-1", updates) + line("nftables", "1:1.0.9-1ubuntu0.2", updates), want: missing},
-		{name: "a later upstream release beside one in range", args: `"$ubuntu_nftables"`, madison: line("nftables", "1.1.0-1", "noble-backports/main amd64 Packages") + line("nftables", "1.0.9-1ubuntu0.2", updates), want: "nftables=1.0.9-1ubuntu0.2\n", ok: true},
-		// A source package's version, and another package's, aren't nftables binaries.
-		{name: "only a source package or another package in range", args: `"$ubuntu_nftables"`, madison: line("nftables", "1.0.9-1ubuntu0.3", "noble-updates/main Sources") + line("libnftables1", "1.0.9-1ubuntu0.3", updates), want: missing},
-		{name: "nothing listed", args: `"$ubuntu_nftables"`, want: missing},
-		{name: "WireGuard and nftables, with a local package passed through", args: `/tmp/docker.deb "$ubuntu_wireguard_tools" "$ubuntu_nftables"`, madison: line("wireguard-tools", "1.0.20210914-1ubuntu4", release) + line("wireguard-tools", "1.0.20210914-1ubuntu5", updates) + line("wireguard-tools", "1.0.20250521-1", "noble-backports/main amd64 Packages") + line("nftables", "1.0.9-1ubuntu0.2", updates), want: "/tmp/docker.deb\nwireguard-tools=1.0.20210914-1ubuntu5\nnftables=1.0.9-1ubuntu0.2\n", ok: true},
-		{name: "WireGuard below its floor", args: `"$ubuntu_wireguard_tools"`, madison: line("wireguard-tools", "1.0.20210914-1ubuntu3", release), want: "No wireguard-tools version at or above 1.0.20210914-1ubuntu4 and below 1.0.20210915~ is available from these package sources.\n"},
-		{name: "madison fails", args: `"$ubuntu_nftables"`, madison: "fail"},
+		// dpkg puts 0.10 after 0.1, although it sorts first as text.
+		{name: "a newer version in range", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1ubuntu0.10"), want: "nftables=1.0.9-1ubuntu0.10\n", ok: true},
+		{name: "the floor itself", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1ubuntu0.1"), want: "nftables=1.0.9-1ubuntu0.1\n", ok: true},
+		// An installed version in range stays, although no source still lists it.
+		{name: "the installed version", args: `"$ubuntu_nftables"`, policy: policy("nftables", "1.0.9-1ubuntu0.3", "1.0.9-1ubuntu0.3"), want: "nftables=1.0.9-1ubuntu0.3\n", ok: true},
+		{name: "below the floor", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1build1"), want: nftables("1.0.9-1build1")},
+		{name: "a later upstream release", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.10-1"), want: nftables("1.0.10-1")},
+		{name: "a later upstream release's pre-release", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.10~rc1-1"), want: nftables("1.0.10~rc1-1")},
+		{name: "an epoch", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1:1.0.9-1ubuntu0.2"), want: nftables("1:1.0.9-1ubuntu0.2")},
+		{name: "no candidate", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "(none)"), want: nftables("(none)")},
+		{name: "an unknown package", args: `"$ubuntu_nftables"`, want: nftables("(none)")},
+		{name: "WireGuard and nftables, with a local package passed through", args: `/tmp/docker.deb "$ubuntu_wireguard_tools" "$ubuntu_nftables"`, policy: policy("wireguard-tools", "(none)", "1.0.20210914-1ubuntu5") + "|" + policy("nftables", "(none)", "1.0.9-1ubuntu0.2"), want: "/tmp/docker.deb\nwireguard-tools=1.0.20210914-1ubuntu5\nnftables=1.0.9-1ubuntu0.2\n", ok: true},
+		{name: "WireGuard below its floor", args: `"$ubuntu_wireguard_tools"`, policy: policy("wireguard-tools", "(none)", "1.0.20210914-1ubuntu3"), want: refused("wireguard-tools", "1.0.20210914-1ubuntu3", "1.0.20210914-1ubuntu4", "1.0.20210915~")},
+		{name: "WireGuard's next upstream release", args: `"$ubuntu_wireguard_tools"`, policy: policy("wireguard-tools", "(none)", "1.0.20250521-1"), want: refused("wireguard-tools", "1.0.20250521-1", "1.0.20210914-1ubuntu4", "1.0.20210915~")},
+		{name: "apt-cache fails", args: `"$ubuntu_nftables"`, policy: "fail"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bin := t.TempDir()
-			fake := "#!/usr/bin/env bash\n[[ $1 == madison && $MADISON != fail ]] || exit 100\nprintf '%s' \"$MADISON\"\n"
+			// Prints the next of POLICY's |-separated answers on each call, and checks that apt's
+			// field names come untranslated.
+			fake := `#!/usr/bin/env bash
+[[ $1 == policy && $LC_ALL == C && $POLICY != fail ]] || exit 100
+IFS='|' read -r -d '' -a answers < <(printf '%s' "$POLICY")
+calls=$(cat "$COUNT" 2>/dev/null || echo 0)
+printf '%s' "${answers[calls]:-}"
+echo $((calls + 1)) > "$COUNT"
+`
 			if err := os.WriteFile(filepath.Join(bin, "apt-cache"), []byte(fake), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -416,7 +418,7 @@ func TestAptResolveChoosesTheNewestVersionInRange(t *testing.T) {
 				`printf '%s\n' "${apt_resolved[@]}"`,
 			}, "\n")
 			cmd := exec.Command("bash", "-c", harness)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "MADISON="+test.madison)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "POLICY="+test.policy, "COUNT="+filepath.Join(bin, "count"), "LC_ALL=C.UTF-8")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()

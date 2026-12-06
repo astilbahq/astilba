@@ -270,7 +270,7 @@ SOURCES
 # Fails when any index fails, although apt still keeps the ones that refreshed. By default
 # apt-get update succeeds even when every index fails.
 apt_refresh() { apt_get -o APT::Update::Error-Mode=any update; }
-# Chooses each Ubuntu package's version from the lists apt now has, then downloads into the private
+# Chooses each Ubuntu package's version from the package lists in use, then downloads into the private
 # cache without dpkg's lock, since it changes nothing dpkg owns, so a busy dpkg can't hold it up or
 # be taken for a failed source.
 apt_fetch() { apt_resolve "$@" && apt_get -o Debug::NoLocking=1 install --download-only --yes --no-remove --no-install-recommends "${apt_resolved[@]}"; }
@@ -459,7 +459,7 @@ fi
 # With Docker already present, nftables was the only package apt_download chose a version for.
 if "$docker_ready" && ! command -v nft >/dev/null; then
   step='install nftables for build isolation'
-  printf 'Installing %s from Ubuntu, which the agent uses to keep builds away from this host and private networks.\n' "${apt_resolved[*]}"
+  printf 'Installing %s, which the agent uses to keep builds away from this host and private networks.\n' "${apt_resolved[*]}"
   apt_lock_notice
   DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" -o "DPkg::Lock::Timeout=$apt_lock_wait" install --yes --no-remove --no-install-recommends "${apt_resolved[@]}"
 fi

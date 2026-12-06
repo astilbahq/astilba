@@ -2,15 +2,16 @@
 # accepted when it is at least floor, the oldest known to work, and below ceiling, the lowest
 # version a later upstream release could have. An exact version would break with each Ubuntu
 # update, since the updates pocket lists only its newest version, while a later upstream release
-# hasn't been checked. apt verifies whatever it installs against the sources' signing keys.
+# hasn't been checked.
 ubuntu_nftables='nftables>=1.0.9-1ubuntu0.1<<1.0.10~'
 ubuntu_wireguard_tools='wireguard-tools>=1.0.20210914-1ubuntu4<<1.0.20210915~'
 # Sets apt_resolved to the arguments, with each package written name>=floor<<ceiling replaced by
-# name=version, where version is the newest in that range in the package lists apt_options names,
-# as dpkg orders versions. Installing that exact version installs what was chosen. Other
-# arguments pass through. Fails, naming the range, when no version in it is available.
+# name=version, where version is apt's own candidate from the package lists apt_options names,
+# so the host's pinning still applies and a suite Ubuntu marks NotAutomatic, such as -proposed,
+# isn't taken. Installing that exact version installs what was checked. Other arguments pass
+# through. Fails, naming the range, when the candidate is outside it, as dpkg orders versions.
 apt_resolve() {
-  local spec name floor ceiling versions package version index chosen
+  local spec name floor ceiling policy candidate
   apt_resolved=()
   for spec in "$@"; do
     if [[ "$spec" != *'>='*'<<'* ]]; then
@@ -21,22 +22,13 @@ apt_resolve() {
     floor=${spec#*>=}
     floor=${floor%%<<*}
     ceiling=${spec##*<<}
-    versions=$(apt-cache "${apt_options[@]}" madison "$name") || return 1
-    chosen=
-    # madison lists only versions that a source serves, never one dpkg alone knows, such as a
-    # removed package's. A line from a source package's index ends in Sources instead.
-    while IFS='|' read -r package version index; do
-      package=${package//[[:space:]]/}
-      version=${version//[[:space:]]/}
-      [[ "$package" == "$name" && "$index" == *' Packages' ]] || continue
-      dpkg --compare-versions "$version" ge "$floor" && dpkg --compare-versions "$version" lt "$ceiling" || continue
-      [[ -z "$chosen" ]] || dpkg --compare-versions "$version" gt "$chosen" || continue
-      chosen=$version
-    done <<< "$versions"
-    if [[ -z "$chosen" ]]; then
-      printf 'No %s version at or above %s and below %s is available from these package sources.\n' "$name" "$floor" "$ceiling" >&2
+    # apt translates the field names it prints.
+    policy=$(LC_ALL=C apt-cache "${apt_options[@]}" policy "$name") || return 1
+    candidate=$(sed -n 's/^  Candidate: //p' <<< "$policy")
+    if [[ -z "$candidate" || "$candidate" == '(none)' ]] || ! dpkg --compare-versions "$candidate" ge "$floor" || ! dpkg --compare-versions "$candidate" lt "$ceiling"; then
+      printf 'These package sources offer %s %s, but a version at or above %s and below %s is needed.\n' "$name" "${candidate:-(none)}" "$floor" "$ceiling" >&2
       return 1
     fi
-    apt_resolved+=("$name=$chosen")
+    apt_resolved+=("$name=$candidate")
   done
 }
