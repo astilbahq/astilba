@@ -183,6 +183,11 @@ type BackupKeyLatchTurn struct {
 	LastDestination *uuid.UUID `json:"last_destination"`
 }
 
+type BackupKeyRevocationTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ReadyAt     time.Time `json:"ready_at"`
+}
+
 type BackupPolicy struct {
 	ID                   uuid.UUID `json:"id"`
 	WorkspaceID          uuid.UUID `json:"workspace_id"`

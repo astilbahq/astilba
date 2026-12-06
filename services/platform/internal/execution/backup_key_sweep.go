@@ -59,8 +59,8 @@ func (s *Service) runKeySweep(ctx context.Context) error {
 // gives at least keyLatchBudget/keyLatchShare workspaces a turn; re-mint claims may use
 // keyRemintBudget, and each workspace keyRemintShare of that. Latching may overrun its part by one
 // share to record a turn's progress. With keyInstallBudget, revocation keeps at least 3.5 s of each
-// pass, more than a workspace's revocation share (sweepItemLimit), so the workspace whose keys came
-// due first can't take all of it.
+// pass, more than a workspace's revocation share (sweepItemLimit), so the workspace whose turn comes
+// first can't take all of it.
 const (
 	keyLatchBudget  = 1500 * time.Millisecond
 	keyLatchShare   = 500 * time.Millisecond
@@ -221,60 +221,107 @@ func (s *Service) claimRemint(ctx context.Context, ws uuid.UUID) (looked bool, e
 	return looked, err
 }
 
-// revokeDueKeys revokes latched keys until none is due or the pass ends. A workspace whose keys
-// have used one item's share sits out the rest of the pass, so one failing account can't hold up
-// another workspace's revocations.
+// revokeDueKeys revokes latched keys until none is due or the pass ends. Each claim takes the
+// readiest workspace's turn and moves it behind every workspace waiting before claiming, under
+// what is left of the workspace's share of the pass (sweepItemLimit), so each workspace with a key
+// due has one revoked before any has a second, and a claim or revocation that fails or is held up
+// costs only its workspace's turn. A workspace whose revocations have used its share, whose turn
+// found no key it could take, or whose claim or revocation failed, sits out the rest of the pass, so
+// one failing account or held lock can't hold up another workspace's revocations. A failure is
+// logged against its workspace and doesn't fail the pass.
 func (s *Service) revokeDueKeys(ctx context.Context) error {
 	spent := map[uuid.UUID]time.Duration{}
 	stalled := []uuid.UUID{}
-	for {
-		k, err := s.Store.Queries.ClaimDueBackupStorageKey(ctx, stalled)
+	for ctx.Err() == nil {
+		ws, err := s.Store.Queries.TakeRevocationTurn(ctx, stalled)
 		if errors.Is(err, pgx.ErrNoRows) || ctx.Err() != nil {
 			return nil
-		}
-		if err != nil {
+		} else if err != nil {
 			return err
 		}
 		began := time.Now()
-		_ = sweep.Item(ctx, "backup_key_revocation", k.WorkspaceID, sweepItemLimit-spent[k.WorkspaceID], func(item context.Context) error {
-			return s.revokeKey(item, k)
+		claimed := false
+		err = sweep.Item(ctx, "backup_key_revocation", ws, sweepItemLimit-spent[ws], func(item context.Context) error {
+			k, err := s.claimRevocation(item, ws)
+			if err != nil || k == nil {
+				return err
+			}
+			claimed = true
+			return s.revokeKey(item, *k)
 		})
-		spent[k.WorkspaceID] += time.Since(began)
-		if spent[k.WorkspaceID] >= sweepItemLimit {
-			stalled = append(stalled, k.WorkspaceID)
+		spent[ws] += time.Since(began)
+		// A share with too little left to ask AWS and record its answer is spent.
+		if err != nil || !claimed || spent[ws] >= sweepItemLimit-keyRevocationRecord {
+			stalled = append(stalled, ws)
 		}
 	}
+	return nil
 }
 
-// revokeKey revokes one latched key at AWS and records the outcome. A missing user counts as
-// revoked only once the admin credential is confirmed to answer for the account the key was
-// minted in: another account's credential would find every user missing.
-func (s *Service) revokeKey(ctx context.Context, k db.ClaimDueBackupStorageKeyRow) error {
-	err := s.revokeAtAWS(ctx, k)
-	if ctx.Err() != nil && err != nil {
-		// The pass ran out of time; the key keeps its claim's short delay and is tried again.
+// claimRevocation holds a workspace's turn and claims its key due longest, in two statements of one
+// transaction: the claim reads the workspace's keys after its turn is held, so a write that brings
+// a key due either committed before and is seen, or brings the turn forward as it commits, after
+// the claim has moved it on. The key is nil when the turn found none to take, which still commits
+// the turn's readiness put right.
+func (s *Service) claimRevocation(ctx context.Context, ws uuid.UUID) (*db.ClaimTurnRevocationRow, error) {
+	var key *db.ClaimTurnRevocationRow
+	err := s.Store.Transaction(ctx, func(q *db.Queries) error {
+		if _, err := q.LockRevocationTurn(ctx, ws); err != nil {
+			return err
+		}
+		k, err := q.ClaimTurnRevocation(ctx, ws)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		key = &k
+		return nil
+	})
+	return key, err
+}
+
+// keyRevocationRecord is the part of a revocation's share kept for recording what AWS answered,
+// once AWS has answered: a record that doesn't wait for its workspace's lock takes milliseconds.
+const keyRevocationRecord = 500 * time.Millisecond
+
+// revokeKey revokes one latched key at AWS and records the outcome, both within ctx, the key's
+// share of the pass. AWS is asked under all but keyRevocationRecord of it, so its answer is recorded
+// even when AWS takes the rest. The record waits for the workspace's write lock no longer than the
+// share: a workspace that holds its own lock costs only its own turn, and its key keeps the claim's
+// short delay, so a later pass asks AWS again, which answers the same for a key it has revoked. A
+// missing user counts as revoked only once the admin credential is confirmed to answer for the
+// account the key was minted in: another account's credential would find every user missing.
+func (s *Service) revokeKey(ctx context.Context, k db.ClaimTurnRevocationRow) error {
+	asking, cancel := ctx, context.CancelFunc(func() {})
+	if deadline, ok := ctx.Deadline(); ok {
+		asking, cancel = context.WithDeadline(ctx, deadline.Add(-keyRevocationRecord))
+	}
+	err := s.revokeAtAWS(asking, k)
+	cut := err != nil && asking.Err() != nil
+	cancel()
+	if cut {
+		// The share ran out before AWS answered; the key keeps its claim's short delay and is tried again.
 		return nil
 	}
-	// What AWS answered is recorded even once the pass has run out of time.
-	work := context.WithoutCancel(ctx)
-	return s.Store.WorkspaceWriteTransaction(work, k.WorkspaceID, func(tx pgx.Tx) error {
+	return s.Store.WorkspaceWriteTransaction(ctx, k.WorkspaceID, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		if err != nil {
-			return q.RecordBackupStorageKeyFailure(work, db.RecordBackupStorageKeyFailureParams{WorkspaceID: k.WorkspaceID, ID: k.ID, LastError: fixedText(errorCode(err))})
+			return q.RecordBackupStorageKeyFailure(ctx, db.RecordBackupStorageKeyFailureParams{WorkspaceID: k.WorkspaceID, ID: k.ID, LastError: fixedText(errorCode(err))})
 		}
-		destination, err := q.RecordBackupStorageKeyRevoked(work, db.RecordBackupStorageKeyRevokedParams{WorkspaceID: k.WorkspaceID, ID: k.ID})
+		destination, err := q.RecordBackupStorageKeyRevoked(ctx, db.RecordBackupStorageKeyRevokedParams{WorkspaceID: k.WorkspaceID, ID: k.ID})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		} else if err != nil || destination == nil {
 			return err
 		}
 		// A failed create's placeholder goes once nothing of it is left to revoke.
-		_, err = q.DeleteBackupPlaceholder(work, db.DeleteBackupPlaceholderParams{WorkspaceID: k.WorkspaceID, DestinationID: *destination})
+		_, err = q.DeleteBackupPlaceholder(ctx, db.DeleteBackupPlaceholderParams{WorkspaceID: k.WorkspaceID, DestinationID: *destination})
 		return err
 	})
 }
 
-func (s *Service) revokeAtAWS(ctx context.Context, k db.ClaimDueBackupStorageKeyRow) error {
+func (s *Service) revokeAtAWS(ctx context.Context, k db.ClaimTurnRevocationRow) error {
 	account, err := s.Store.Queries.BackupStorageAccount(ctx, db.BackupStorageAccountParams{WorkspaceID: k.WorkspaceID, ID: k.AccountID})
 	if err != nil {
 		return err
@@ -310,7 +357,7 @@ func (s *Service) revokeAtAWS(ctx context.Context, k db.ClaimDueBackupStorageKey
 //   - A key whose mint never finished holds a secret nobody kept. Its user, if the mint made one,
 //     was made after the key's row, so once the row is past the mint and a margin for ListUsers,
 //     which can lag a create, the user would be listed.
-func (s *Service) settleUnlisted(ctx context.Context, k db.ClaimDueBackupStorageKeyRow, unlisted error) error {
+func (s *Service) settleUnlisted(ctx context.Context, k db.ClaimTurnRevocationRow, unlisted error) error {
 	switch {
 	case k.EncryptedSecret != nil:
 		works, err := s.keyWorks(ctx, k)
@@ -337,7 +384,7 @@ const unlistedAfter = mintDeadline + 10*time.Minute
 var errKeyWorks = errors.New("AWS still accepts the key, whose user is no longer under the workspace's path")
 
 // keyWorks opens k's secret and asks AWS whether it still accepts the key.
-func (s *Service) keyWorks(ctx context.Context, k db.ClaimDueBackupStorageKeyRow) (bool, error) {
+func (s *Service) keyWorks(ctx context.Context, k db.ClaimTurnRevocationRow) (bool, error) {
 	item := secretbroker.Item{Kind: secretbroker.BackupStorageKey, ID: k.ID}
 	session, err := s.Store.Broker.Begin(ctx, secretbroker.Request{Workspace: k.WorkspaceID, Purpose: secretbroker.Operate, Principal: keySweepPrincipal, Items: []secretbroker.Item{item}, Reason: "revoke"})
 	if err != nil {
