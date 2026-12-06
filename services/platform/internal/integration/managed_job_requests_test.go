@@ -327,13 +327,23 @@ func TestAKilledJobFreesItsSlotWithinMinutes(t *testing.T) {
 	if got := state(check); got != "running" {
 		t.Fatalf("an account check that may still be running is %s", got)
 	}
+	// Until then it holds the slot: a check asked for is taken for it, and no other is queued.
+	listings := k.aws.Calls("ListUsers")
+	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	var since int
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind=$1 AND id>$2`, accountCheck{}.Kind(), check).Scan(&since); err != nil {
+		t.Fatal(err)
+	}
+	if since != 0 {
+		t.Fatalf("while the killed check holds its slot, %d checks were queued", since)
+	}
 
 	k.exec(t, `UPDATE river_job SET attempted_at=now()-interval '11 minutes' WHERE id=$1`, check)
 	restart()
 	waitFor(t, "the killed account check wasn't freed", 60*time.Second, func() bool { return state(check) == "discarded" })
-	listings := k.aws.Calls("ListUsers")
-	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
-	if got := storageAccount(t, k.b, k.base); got.CheckError != nil || k.aws.Calls("ListUsers") == listings {
-		t.Fatalf("the check asked for once the slot was freed shows %+v", got)
+	// Once it is freed, the check asked for while it held the slot runs.
+	waitFor(t, "the check asked for while the slot was held never ran", 90*time.Second, func() bool { return k.aws.Calls("ListUsers") > listings })
+	if got := storageAccount(t, k.b, k.base); got.CheckError != nil {
+		t.Fatalf("the check asked for while the slot was held shows %+v", got)
 	}
 }

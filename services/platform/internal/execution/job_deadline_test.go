@@ -3,6 +3,7 @@ package execution
 import (
 	"cmp"
 	"context"
+	"maps"
 	"testing"
 	"time"
 
@@ -10,14 +11,48 @@ import (
 )
 
 // River rescues a job left running after rescueStuckJobs, a few minutes, or its kind's Timeout if
-// that is longer, rather than after its default hour.
+// that is longer, rather than after its default hour, and every job runs under jobDeadline, which
+// ends it before then.
 func TestRiverRescuesJobsAfterAFewMinutes(t *testing.T) {
-	config := riverConfig(registerWorkers(&Service{}))
+	workers, timeouts := registerWorkers(&Service{})
+	config := riverConfig(workers, timeouts)
 	if config.RescueStuckJobsAfter != rescueStuckJobs || config.JobTimeout != jobTimeout {
 		t.Fatalf("River rescues jobs after %s and stops them at %s", config.RescueStuckJobsAfter, config.JobTimeout)
 	}
 	if rescueStuckJobs > 5*time.Minute {
 		t.Fatalf("a killed job holds its slot for %s", rescueStuckJobs)
+	}
+	ended := 0
+	for _, m := range config.Middleware {
+		if d, ok := m.(*jobDeadline); ok && maps.Equal(d.timeouts, timeouts) {
+			ended++
+		}
+	}
+	if ended != 1 {
+		t.Fatalf("%d of River's middleware end jobs by every kind's Timeout", ended)
+	}
+}
+
+// A re-mint records its new key only while the key's whole mint, and the time to record what it
+// made, still fit before the job's hard deadline, however long it waited to start.
+func TestARemintStartsOnlyWhileItsMintFits(t *testing.T) {
+	_, timeouts := registerWorkers(&Service{})
+	m := &jobDeadline{timeouts: timeouts}
+	for fetched, starts := range map[time.Duration]bool{30 * time.Second: true, remintStarting + time.Second: false} {
+		began := time.Now().Add(-fetched)
+		err := m.Work(context.Background(), &rivertype.JobRow{Kind: remintArgs{}.Kind(), AttemptedAt: &began}, func(ctx context.Context) error {
+			end, _ := ctx.Deadline()
+			start, cancel := remintStart(ctx)
+			defer cancel()
+			by, _ := start.Deadline()
+			if (start.Err() == nil) != starts || !by.Equal(began.Add(remintStarting)) || by.Add(mintDeadline+remintRecording).After(end) {
+				t.Errorf("a re-mint fetched %s ago may start until %s (%v), and its job ends at %s", fetched, by.Sub(began), start.Err(), end.Sub(began))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

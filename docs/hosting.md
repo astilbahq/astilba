@@ -480,8 +480,7 @@ Without SMTP, every request for an account ends in `password reset mail abandone
 an email with no account logs nothing, so test with a real account. If the server is killed during
 a send rather than stopped, Astilba finds that request a few minutes later and tries it again, as
 after a failed attempt, and the attempt that was cut off counts towards the limit until its 15
-minutes end. Asking again works straight
-away, because each request is its own job. A flood of requests from thousands of addresses can
+minutes end. Asking again works straight away, because each request is its own job. A flood of requests from thousands of addresses can
 delay this mail, and requests that wait over 15 minutes are dropped. Deployments and other
 background work have their own queue and are not delayed by it.
 
@@ -1023,6 +1022,13 @@ failure's category rather than its text, which can contain stored values. Alert 
 message. The workspace's owner also sees an [operational alert](operational-alerts.md) if a
 network or coordinated backup stays blocked, unless a held workspace lock is the cause: that
 stops alert evaluation for the workspace too, so only the log shows it.
+
+A background job left running by a management process that was killed, or lost its host, holds
+its place until a running process takes it back: after three minutes for most jobs, eight for a
+backup key re-mint and ten and a half for a backup account check. Each job is made to end a minute
+before then, timed from when the database recorded its start, so keep management's clock and
+the database host's synchronised. A management clock ahead of the database's shortens every job
+by the difference, and one more than a minute ahead can stop jobs before they finish.
 
 Each class of retention cleanup commits separately, so one that fails does not stop the
 others, and logs `retention cleanup failed` with the class. The preview sweep takes every workspace's oldest due work before any

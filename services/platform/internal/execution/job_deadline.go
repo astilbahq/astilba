@@ -25,8 +25,10 @@ const (
 	// Timeout is longer.
 	rescueStuckJobs = 3 * time.Minute
 	// rescueMargin is how long before River may rescue a job it is made to end: time for River to
-	// record how it ended, and for the clocks of the process running it, of the one rescuing it
-	// and of the database to differ.
+	// record how it ended, and for the clocks of the process running it and of the one rescuing it
+	// to differ. Both count from the job's attempted_at, which the database's clock sets, so a
+	// database clock behind theirs takes the difference from every job's time rather than from
+	// this margin (docs/hosting.md#operational-bounds-and-retention).
 	rescueMargin = time.Minute
 	// jobFinishing is what a kind whose Timeout is shorter than rescueStuckJobs has, after its
 	// Timeout, to finish detached work.

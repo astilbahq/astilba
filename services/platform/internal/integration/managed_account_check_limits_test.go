@@ -152,11 +152,10 @@ func TestChecksAskedForAgainAndAgainDontHoldBackAnotherWorkspacesDueChecks(t *te
 	})
 	k.idle(t)
 
-	// The second workspace's daily checks come due, a day after its last turn. While any account
-	// is listed, the first workspace asks for all of its own again, so each claim finds them asked
-	// for, as they would be if their owner kept pressing Check now.
-	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '2 days' WHERE id=ANY($1)`, due)
-	k.exec(t, `UPDATE backup_account_check_turns SET served_at=now()-interval '1 day' WHERE workspace_id=$1`, other)
+	// While any account is listed, the first workspace asks for all of its own again, so each claim
+	// finds them asked for, as they would be if their owner kept pressing Check now. Then the second
+	// workspace's daily checks come due, a day after its last turn; the periodic pass may check
+	// them from then on, so every listing from here is counted.
 	var asking atomic.Bool
 	asking.Store(true)
 	t.Cleanup(func() { k.aws.Before(nil) })
@@ -169,6 +168,8 @@ func TestChecksAskedForAgainAndAgainDontHoldBackAnotherWorkspacesDueChecks(t *te
 		}
 	})
 	before := len(k.aws.Callers("ListUsers"))
+	k.exec(t, `UPDATE backup_account_check_turns SET served_at=now()-interval '1 day' WHERE workspace_id=$1`, other)
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '2 days' WHERE id=ANY($1)`, due)
 	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
 	dueChecks := func() []int {
 		var at []int

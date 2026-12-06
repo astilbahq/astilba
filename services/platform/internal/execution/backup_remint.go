@@ -44,14 +44,23 @@ type remintWorker struct {
 	service *Service
 }
 
-// A mint waits through IAM's propagation delay, up to its deadline, which is longer than River
-// leaves other jobs before rescuing them (see jobDeadline).
+// A mint waits through IAM's propagation delay, up to its key's mint deadline, which is longer than
+// River leaves other jobs before rescuing them (see jobDeadline).
 func (w *remintWorker) Timeout(*river.Job[remintArgs]) time.Duration {
 	return rescuedAfter(w.budget())
 }
 
-// budget is the mint's deadline and a minute to record what it made.
-func (*remintWorker) budget() time.Duration { return mintDeadline + time.Minute }
+const (
+	// remintStarting is how long after River fetches a re-mint it may record its new key.
+	remintStarting = time.Minute
+	// remintRecording is what a re-mint has, after its key's mint deadline, to record what the mint
+	// made.
+	remintRecording = time.Minute
+)
+
+// budget is the time to record the new key, the mint deadline counted from then, and the time to
+// record what the mint made.
+func (*remintWorker) budget() time.Duration { return remintStarting + mintDeadline + remintRecording }
 
 var remintPrincipal = secretbroker.System("backup-remint")
 
@@ -64,7 +73,9 @@ func (w *remintWorker) Work(ctx context.Context, job *river.Job[remintArgs]) err
 // remint gives the destination the new key it needs, if it still needs one, or records why it
 // couldn't.
 func (s *Service) remint(ctx context.Context, ws, destination uuid.UUID) error {
-	key, err := s.startRemint(ctx, ws, destination)
+	start, cancel := remintStart(ctx)
+	key, err := s.startRemint(start, ws, destination)
+	cancel()
 	if errors.Is(err, errNoRemint) {
 		// A failure recorded while it needed one no longer stands.
 		return s.Store.WorkspaceWriteTransaction(ctx, ws, func(tx pgx.Tx) error {
@@ -133,6 +144,17 @@ func (s *Service) remintFailed(ctx context.Context, ws, destination uuid.UUID, c
 		}
 		return q.RecordBackupRemintFailure(work, db.RecordBackupRemintFailureParams{WorkspaceID: ws, ID: destination, RemintError: fixedText(errorCode(cause))})
 	})
+}
+
+// remintStart is ctx ending once a key recorded as minting could no longer reach its mint deadline,
+// and have what the mint made recorded, by ctx's deadline. The mint deadline is counted from when
+// the key is recorded, and a wait for the workspace's turn mustn't cut the mint short and leave no
+// time to record why it failed.
+func remintStart(ctx context.Context) (context.Context, context.CancelFunc) {
+	if end, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, end.Add(-(mintDeadline + remintRecording)))
+	}
+	return context.WithCancel(ctx)
 }
 
 // startRemint records the new key as minting, in the workspace's turn, once the destination still
