@@ -517,7 +517,7 @@ export default interface Resources {
       "peer": "Tagged by a peer installation, and acknowledged on {{date}}.",
       "peerUnacknowledged": "Tagged by a peer installation, and no acknowledgement covers it as the latest check found it. Someone holding the admin key can make a user with a peer’s tag, or give another access key to one you acknowledged, so it raises an alert until you acknowledge it. If that installation didn’t make it, revoke it and replace the admin key.",
       "peerUnrecorded": "Tagged by a peer installation. The next successful check records what you’d acknowledge.",
-      "recreated": "It has the name of a user management made, but it isn’t that user, or management had already revoked that user. Only someone holding the admin key, or wider IAM rights, could have made it. Management revokes it without asking. Replace the admin key, since whoever made the user may hold it.",
+      "recreated": "It has the name of a user management made, but it isn’t that user, or management had already revoked that user. Only someone holding the admin key, or wider IAM rights, could have made it. Replace the admin key, since whoever made the user may hold it.",
       "revoke": "Revoke user",
       "revokeDescription": "Management takes away the user’s access and deletes it at AWS. Anything using its key, such as another installation’s backups, stops working. This can’t be undone. If nobody you know made it, replace the admin key too, since whoever made it may hold it.",
       "revokeFailing": "Management is revoking it, and its last attempt failed: {{reason}}",

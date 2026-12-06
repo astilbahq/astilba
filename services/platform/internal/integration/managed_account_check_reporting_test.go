@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	db "github.com/astilbahq/astilba/services/platform/db/generated"
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
 	"github.com/google/uuid"
@@ -114,6 +115,7 @@ func TestAUserMadeAgainUnderARevokedNameIsReported(t *testing.T) {
 		t.Fatal("the user made again is still at AWS")
 	}
 	// The revocation asked for the check that reports the key it deleted.
+	k.idle(t)
 	got = storageAccount(t, k.b, k.base)
 	if _, ok := foundUser(got, user); ok || got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
 		t.Fatalf("after its revocation the account shows %+v", got)
@@ -124,7 +126,8 @@ func TestAUserMadeAgainUnderARevokedNameIsReported(t *testing.T) {
 }
 
 // A user that replaced an active key's user, deleted and made again under its name, is reported
-// as made again, and the key, which no longer works, is revoked and replaced.
+// as made again, and the key, which no longer works, is latched user_replaced, as any latched key
+// is replaced, and revoked, which deletes the user made again.
 func TestAUserMadeAgainUnderAnActiveKeysNameIsReported(t *testing.T) {
 	k := newKeysFixture(t)
 	var d api.BackupDestination
@@ -133,13 +136,19 @@ func TestAUserMadeAgainUnderAnActiveKeysNameIsReported(t *testing.T) {
 	user, id := d.Keys[0].UserName, d.Keys[0].Id
 	k.aws.DeleteUser(user)
 	k.aws.CreateUser(user, awskeys.Path(k.ws.String()), k.boundary, nil, "")
-	k.holdRevocations(t)
+	release := k.holdRevocations(t)
 	got := k.checkHeld(t)
-	if found, ok := foundUser(got, user); !ok || !found.Recreated || !found.Revoking {
+	// Why the key was latched isn't shown as a failed attempt to revoke the user.
+	if found, ok := foundUser(got, user); !ok || !found.Recreated || !found.Revoking || found.LastError != nil {
 		t.Fatalf("a user made again under an active key's name shows %+v in %+v", found, got)
 	}
 	if state, last := k.keyState(t, id); state == "active" || last != "user_replaced" {
 		t.Fatalf("the key whose user was made again is %s (%s)", state, last)
+	}
+	release()
+	k.revoked(t, id)
+	if users := k.aws.Users(awskeys.Path(k.ws.String())); slices.Contains(users, user) {
+		t.Fatal("the user made again under an active key's name is still at AWS")
 	}
 }
 
@@ -253,8 +262,8 @@ func TestARevocationReportsTheKeysItDeletes(t *testing.T) {
 
 // AWS answers a check's deletion of an extra key with AccessDenied once the key's user is gone,
 // as when a revocation deletes it meanwhile. That isn't a refusal: the key stays shown being
-// deleted, the check doesn't fail for it, and once the revocation is recorded the next check
-// reports it deleted, once.
+// deleted, the check doesn't fail for it, and once the revocation is recorded the check it asks
+// for, its account having keys being deleted, reports it deleted, once.
 func TestAKeyWhoseUserGoesWhileACheckDeletesItIsReported(t *testing.T) {
 	k := newKeysFixture(t)
 	var d api.BackupDestination
@@ -275,10 +284,108 @@ func TestAKeyWhoseUserGoesWhileACheckDeletesItIsReported(t *testing.T) {
 	}
 	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+id.String()+"/revoke", nil, 204, nil)
 	k.revoked(t, id)
-	if got = k.check(t); got.CheckError != nil || got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
+	k.idle(t)
+	if got = storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
 		t.Fatalf("once its user's revocation is recorded the account shows %+v", got)
 	}
 	if got = k.check(t); got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 0 {
 		t.Fatalf("the check after shows %+v", got)
+	}
+}
+
+// A key without a recorded IAM user ID learns it only from a listing of the user's keys made after
+// the user listing: a user deleted and made again under the name since an earlier listing of its
+// keys, as the check makes of a user with keys being deleted, isn't taken for management's.
+func TestAUserMadeAgainSinceItsKeysWereListedIsNotTakenForManagements(t *testing.T) {
+	k := newKeysFixture(t)
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	k.idle(t)
+	user, id := d.Keys[0].UserName, d.Keys[0].Id
+	k.exec(t, `UPDATE backup_storage_keys SET iam_user_id=NULL WHERE id=$1`, id)
+	extra := k.aws.IssueKey(user)
+	k.exec(t, `UPDATE backup_storage_accounts SET deleting_keys=ARRAY[$2] WHERE id=$1`, k.account.Id, user+"/"+extra.AccessKeyID)
+	var once sync.Once
+	k.aws.Before(func(action string) {
+		if action == "ListUsers" {
+			once.Do(func() {
+				k.aws.DeleteUser(user)
+				k.aws.CreateUser(user, awskeys.Path(k.ws.String()), k.boundary, nil, "")
+			})
+		}
+	})
+	t.Cleanup(func() { k.aws.Before(nil) })
+	if got := k.check(t); got.CheckError != nil {
+		t.Fatalf("the check failed: %+v", got)
+	}
+	if got := k.keyUserID(t, id); got != "" {
+		t.Fatalf("the key took IAM user ID %q of a user made again since its keys were listed", got)
+	}
+}
+
+// A key a check reported deleted isn't counted again, as by a revocation that listed it before the
+// check deleted it, or by a listing IAM hasn't caught up with, so it is reported once.
+func TestAKeyReportedDeletedIsNotCountedAgain(t *testing.T) {
+	k := newKeysFixture(t)
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	k.idle(t)
+	user := d.Keys[0].UserName
+	extra := k.aws.IssueKey(user)
+	if got := k.check(t); got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
+		t.Fatalf("an extra key shows %+v", got)
+	}
+	if err := db.New(k.f.st.Pool).CountBackupStorageAccountDeletedKeys(context.Background(), db.CountBackupStorageAccountDeletedKeysParams{WorkspaceID: k.ws, ID: k.account.Id, Keys: []string{user + "/" + extra.AccessKeyID}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := storageAccount(t, k.b, k.base); got.ExtraKeysPending != 0 {
+		t.Fatalf("a key reported deleted was counted again: %+v", got)
+	}
+	if got := k.check(t); got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 0 {
+		t.Fatalf("the check after shows %+v", got)
+	}
+}
+
+// A user made again under one of management's names is never a peer's, whatever its tags say: it
+// raises backup_account rather than backup_peer_user, and can't be acknowledged.
+func TestAUserMadeAgainWithAPeersTagIsNotThePeers(t *testing.T) {
+	p := newPeerUsers(t)
+	var d api.BackupDestination
+	p.b.call("POST", p.base+"/backup-destinations", p.managed("Managed", p.first.server), 201, &d)
+	p.idle(t)
+	user := d.Keys[0].UserName
+	p.aws.DeleteUser(user)
+	p.aws.CreateUser(user, p.path, p.boundary, map[string]string{"astilba:installation": p.peer.String(), "astilba:server": uuid.NewString()}, "")
+	p.holdRevocations(t)
+	got := found(t, p.check(t), user)
+	if !got.Recreated || got.Peer || !got.Revoking {
+		t.Fatalf("a user made again with a peer's tag shows %+v", got)
+	}
+	if p.firing(t, got.Id) {
+		t.Fatal("a user made again with a peer's tag raised backup_peer_user")
+	}
+	if len(p.alerts(t, api.BackupAccount)) == 0 {
+		t.Fatal("a user made again with a peer's tag raised no backup_account")
+	}
+	p.acknowledge(t, got, 409)
+}
+
+// A user made again without the boundary can't be revoked with the admin key: its entry shows why
+// the revocation of the key whose name it took keeps failing.
+func TestAUserMadeAgainWithoutTheBoundaryShowsWhyItsRevocationFails(t *testing.T) {
+	k := newKeysFixture(t)
+	var d api.BackupDestination
+	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
+	k.idle(t)
+	user, id := d.Keys[0].UserName, d.Keys[0].Id
+	k.aws.DeleteUser(user)
+	k.aws.CreateUser(user, awskeys.Path(k.ws.String()), "", nil, "")
+	k.check(t)
+	if state, last := k.keyState(t, id); state != "revoking" || last == "" || last == "user_replaced" {
+		t.Fatalf("the key whose name an unbounded user took is %s (%s)", state, last)
+	}
+	got, ok := foundUser(storageAccount(t, k.b, k.base), user)
+	if !ok || !got.Recreated || got.Bounded || !got.Revoking || got.LastError == nil {
+		t.Fatalf("a user made again without the boundary shows %+v", got)
 	}
 }

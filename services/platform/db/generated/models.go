@@ -246,6 +246,7 @@ type BackupStorageAccount struct {
 	DeletingKeys        []string    `json:"deleting_keys"`
 	CheckFailures       int32       `json:"check_failures"`
 	LapsesAt            *time.Time  `json:"lapses_at"`
+	ReportedKeys        []string    `json:"reported_keys"`
 }
 
 type BackupStorageAcknowledgement struct {

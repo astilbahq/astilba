@@ -94,10 +94,11 @@ WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim F
 -- A check, or a revocation, is about to delete extra access keys, each user/id. They are counted
 -- whichever claim a check holds, as a fact about the account, so they are shown until a check
 -- confirms them gone, even if this one never reports, and each once, however many checks and
--- revocations try. The account's row lock orders it with a report's hold, which reads the keys,
--- and its record, which takes off those it confirmed gone.
+-- revocations try: one a check already reported isn't counted again. The account's row lock
+-- orders it with a report's hold, which reads the keys, and its record, which takes off those it
+-- confirmed gone.
 UPDATE backup_storage_accounts SET deleting_keys = deleting_keys || array(
-    SELECT DISTINCT k FROM unnest(@keys::text[]) k WHERE NOT k = ANY(deleting_keys) ORDER BY k)
+    SELECT DISTINCT k FROM unnest(@keys::text[]) k WHERE NOT k = ANY(deleting_keys) AND NOT k = ANY(reported_keys) ORDER BY k)
 WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: UncountBackupStorageAccountDeletedKey :exec
@@ -111,9 +112,11 @@ WHERE workspace_id = @workspace_id AND id = @id;
 -- at AWS while keys are being deleted, which may still work, is due again as one that failed in
 -- management is (see ReleaseBackupStorageAccountCheck), rather than a day on, unless a check has
 -- been asked for since; any other reaching AWS ends a run of failures. A failed check carries
--- none, so the keys still being deleted are those the hold read.
+-- none, so the keys still being deleted are those the hold read. The keys it carries are kept as
+-- reported, so none is counted again.
 UPDATE backup_storage_accounts SET check_error = sqlc.narg(check_error),report = @report,reported_at = clock_timestamp(),reported_claim = check_claim,
     lapses_at = NULL,deleting_keys = array(SELECT k FROM unnest(deleting_keys) k WHERE NOT k = ANY(@carried::text[])),
+    reported_keys = (@carried::text[] || reported_keys)[1:500],
     checked_at = CASE WHEN sqlc.narg(check_error)::text IS NULL OR cardinality(deleting_keys) = 0 OR checked_at IS NULL THEN checked_at
         ELSE clock_timestamp() - interval '1 day' + make_interval(secs => least(60 * power(2, least(check_failures, 6)), 3600)) END,
     check_failures = CASE WHEN sqlc.narg(check_error)::text IS NULL OR cardinality(deleting_keys) = 0 THEN 0 ELSE least(check_failures + 1, 1000) END
@@ -138,10 +141,15 @@ UPDATE backup_storage_accounts SET
 WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim AND reported_claim < check_claim;
 
 -- name: RevokingFoundBackupStorageKeys :many
--- The found users management is revoking, for the accounts' views.
-SELECT account_id,user_name,found_tags,last_error FROM backup_storage_keys
-WHERE workspace_id = @workspace_id AND purpose = 'found' AND state = 'revoking'
-ORDER BY account_id,user_name LIMIT 1000;
+-- The found users management is revoking, for the accounts' views: those with found rows, and
+-- those the latest check found made again under the name of another row, which it latched.
+SELECT k.account_id,k.user_name,k.purpose,k.found_tags,k.last_error,k.attempts FROM backup_storage_keys k
+WHERE k.workspace_id = @workspace_id AND k.state = 'revoking' AND (k.purpose = 'found' OR EXISTS(
+    SELECT 1 FROM backup_storage_accounts a
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.report->'found') = 'array' THEN a.report->'found' ELSE '[]'::jsonb END) AS u(value)
+    WHERE a.workspace_id = k.workspace_id AND a.id = k.account_id
+        AND u.value->>'userName' = k.user_name AND u.value->>'recreated' = 'true'))
+ORDER BY k.account_id,k.user_name LIMIT 1000;
 
 -- name: InsertBackupStorageKey :exec
 INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,recovery_request,recovery_policy_id,recovery_snapshot)
@@ -613,8 +621,9 @@ WHERE a.workspace_id = @workspace_id AND (a.check_error IS NOT NULL OR COALESCE(
         AND k.state = 'revoking' AND k.attempts >= 3 AND (k.purpose = 'found' OR k.encrypted_secret IS NOT NULL)));
 
 -- name: RelatchRevokedBackupStorageKey :execrows
--- A key recorded revoked whose user the account check still finds an hour later is revoked again.
--- Only the account's records say a user is gone; IAM is the source of truth for whether it is.
+-- A key recorded revoked whose user the account check still finds an hour later is revoked again,
+-- as is one whose name the check finds a user made again under, at once. Only the account's
+-- records say a user is gone; IAM is the source of truth for whether it is.
 UPDATE backup_storage_keys SET state='revoking',revoked_at=NULL,next_attempt_at=clock_timestamp()
 WHERE workspace_id = @workspace_id AND id = @id AND state = 'revoked';
 
@@ -649,10 +658,12 @@ VALUES(@workspace_id,@id,@account_id,@identity,@user_name,@iam_user_id,@access_k
 -- The users each account's latest check found with its boundary and tagged with one of its peers,
 -- as the account lists them now, that no acknowledgement covers. One covers a user when it has the
 -- user's identity and holds every access key the check found on it. Management writes a peer's
--- tag as the UUID's canonical text, so a tag in any other form isn't a peer's.
+-- tag as the UUID's canonical text, so a tag in any other form isn't a peer's. A user made again
+-- under one of management's names is never a peer's: it raises backup_account instead.
 SELECT (u.value->>'id')::uuid AS id FROM backup_storage_accounts a
 CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.report->'found') = 'array' THEN a.report->'found' ELSE '[]'::jsonb END) AS u(value)
 WHERE a.workspace_id = @workspace_id AND u.value->>'bounded' = 'true' AND u.value->>'id' IS NOT NULL
+    AND u.value->>'recreated' IS DISTINCT FROM 'true'
     AND u.value->>'installationId' = ANY(a.peers::text[])
     AND NOT EXISTS(SELECT 1 FROM backup_storage_acknowledgements k
         WHERE k.workspace_id = a.workspace_id AND k.account_id = a.id AND k.identity = (u.value->>'id')::uuid

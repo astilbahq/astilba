@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	db "github.com/astilbahq/astilba/services/platform/db/generated"
@@ -252,9 +253,9 @@ func (s *Service) revokeDueKeys(ctx context.Context) error {
 // revoked only once the admin credential is confirmed to answer for the account the key was
 // minted in: another account's credential would find every user missing.
 func (s *Service) revokeKey(ctx context.Context, k db.ClaimDueBackupStorageKeyRow) error {
-	counted := false
-	err := s.revokeAtAWS(ctx, k, &counted)
-	if ctx.Err() != nil && err != nil && !counted {
+	var keys revocationKeys
+	err := s.revokeAtAWS(ctx, k, &keys)
+	if ctx.Err() != nil && err != nil && !keys.counted {
 		// The pass ran out of time; the key keeps its claim's short delay and is tried again.
 		return nil
 	}
@@ -262,9 +263,13 @@ func (s *Service) revokeKey(ctx context.Context, k db.ClaimDueBackupStorageKeyRo
 	work := context.WithoutCancel(ctx)
 	return s.Store.WorkspaceWriteTransaction(work, k.WorkspaceID, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		// Keys the revocation counted are confirmed gone by a check that runs once its outcome
-		// is recorded, so it finds the user as the revocation left it and the key revoked.
-		if counted {
+		// Keys being deleted on the user, as the revocation counted, are confirmed gone by a check
+		// that runs once its outcome is recorded, so it finds the user as the revocation left it
+		// and the key revoked. A revocation recorded revoked asks for it too while keys being
+		// deleted on its user are still shown, as after a retry of one whose record failed, which
+		// counts nothing, its user gone. One that failed and counted nothing asks for none, so a
+		// revocation that keeps failing doesn't hold its account to the check's cooldown.
+		if keys.counted || err == nil && keys.pending {
 			if err := q.RequestBackupStorageAccountCheck(work, db.RequestBackupStorageAccountCheckParams{WorkspaceID: k.WorkspaceID, ID: k.AccountID}); err != nil {
 				return err
 			}
@@ -290,11 +295,19 @@ func (s *Service) revokeKey(ctx context.Context, k db.ClaimDueBackupStorageKeyRo
 	})
 }
 
-func (s *Service) revokeAtAWS(ctx context.Context, k db.ClaimDueBackupStorageKeyRow, counted *bool) error {
+// revocationKeys is what a revocation found of the extra access keys on its user: whether it
+// counted any, and whether keys on the user were being deleted when it began.
+type revocationKeys struct{ counted, pending bool }
+
+func (s *Service) revokeAtAWS(ctx context.Context, k db.ClaimDueBackupStorageKeyRow, keys *revocationKeys) error {
 	account, err := s.Store.Queries.BackupStorageAccount(ctx, db.BackupStorageAccountParams{WorkspaceID: k.WorkspaceID, ID: k.AccountID})
 	if err != nil {
 		return err
 	}
+	keys.pending = slices.ContainsFunc(account.DeletingKeys, func(key string) bool {
+		user, _, ok := splitDeletingKey(key)
+		return ok && user == k.UserName
+	})
 	admin, err := s.adminCredential(ctx, keySweepPrincipal, k.WorkspaceID, account.ID, account.EncryptedCredential, "revoke")
 	if err != nil {
 		return err
@@ -307,7 +320,7 @@ func (s *Service) revokeAtAWS(ctx context.Context, k db.ClaimDueBackupStorageKey
 	if id.Account != account.AwsAccount {
 		return errAccountMoved
 	}
-	err = s.AWS.Revoke(ctx, admin, awskeys.Path(k.WorkspaceID.String()), k.UserName, s.revocationDeleting(ctx, k, account, counted))
+	err = s.AWS.Revoke(ctx, admin, awskeys.Path(k.WorkspaceID.String()), k.UserName, s.revocationDeleting(ctx, k, account, &keys.counted))
 	if errors.Is(err, awskeys.ErrUnlisted) {
 		return s.settleUnlisted(ctx, k, err)
 	}

@@ -559,7 +559,7 @@ func (q *Queries) ClearServerBackupRemints(ctx context.Context, arg ClearServerB
 
 const countBackupStorageAccountDeletedKeys = `-- name: CountBackupStorageAccountDeletedKeys :exec
 UPDATE backup_storage_accounts SET deleting_keys = deleting_keys || array(
-    SELECT DISTINCT k FROM unnest($1::text[]) k WHERE NOT k = ANY(deleting_keys) ORDER BY k)
+    SELECT DISTINCT k FROM unnest($1::text[]) k WHERE NOT k = ANY(deleting_keys) AND NOT k = ANY(reported_keys) ORDER BY k)
 WHERE workspace_id = $2 AND id = $3
 `
 
@@ -572,8 +572,9 @@ type CountBackupStorageAccountDeletedKeysParams struct {
 // A check, or a revocation, is about to delete extra access keys, each user/id. They are counted
 // whichever claim a check holds, as a fact about the account, so they are shown until a check
 // confirms them gone, even if this one never reports, and each once, however many checks and
-// revocations try. The account's row lock orders it with a report's hold, which reads the keys,
-// and its record, which takes off those it confirmed gone.
+// revocations try: one a check already reported isn't counted again. The account's row lock
+// orders it with a report's hold, which reads the keys, and its record, which takes off those it
+// confirmed gone.
 func (q *Queries) CountBackupStorageAccountDeletedKeys(ctx context.Context, arg CountBackupStorageAccountDeletedKeysParams) error {
 	_, err := q.db.Exec(ctx, countBackupStorageAccountDeletedKeys, arg.Keys, arg.WorkspaceID, arg.ID)
 	return err
@@ -1361,6 +1362,7 @@ func (q *Queries) RecordBackupRemintFailure(ctx context.Context, arg RecordBacku
 const recordBackupStorageAccountCheck = `-- name: RecordBackupStorageAccountCheck :exec
 UPDATE backup_storage_accounts SET check_error = $1,report = $2,reported_at = clock_timestamp(),reported_claim = check_claim,
     lapses_at = NULL,deleting_keys = array(SELECT k FROM unnest(deleting_keys) k WHERE NOT k = ANY($3::text[])),
+    reported_keys = ($3::text[] || reported_keys)[1:500],
     checked_at = CASE WHEN $1::text IS NULL OR cardinality(deleting_keys) = 0 OR checked_at IS NULL THEN checked_at
         ELSE clock_timestamp() - interval '1 day' + make_interval(secs => least(60 * power(2, least(check_failures, 6)), 3600)) END,
     check_failures = CASE WHEN $1::text IS NULL OR cardinality(deleting_keys) = 0 THEN 0 ELSE least(check_failures + 1, 1000) END
@@ -1382,7 +1384,8 @@ type RecordBackupStorageAccountCheckParams struct {
 // at AWS while keys are being deleted, which may still work, is due again as one that failed in
 // management is (see ReleaseBackupStorageAccountCheck), rather than a day on, unless a check has
 // been asked for since; any other reaching AWS ends a run of failures. A failed check carries
-// none, so the keys still being deleted are those the hold read.
+// none, so the keys still being deleted are those the hold read. The keys it carries are kept as
+// reported, so none is counted again.
 func (q *Queries) RecordBackupStorageAccountCheck(ctx context.Context, arg RecordBackupStorageAccountCheckParams) error {
 	_, err := q.db.Exec(ctx, recordBackupStorageAccountCheck,
 		arg.CheckError,
@@ -1583,8 +1586,9 @@ type RelatchRevokedBackupStorageKeyParams struct {
 	ID          uuid.UUID `json:"id"`
 }
 
-// A key recorded revoked whose user the account check still finds an hour later is revoked again.
-// Only the account's records say a user is gone; IAM is the source of truth for whether it is.
+// A key recorded revoked whose user the account check still finds an hour later is revoked again,
+// as is one whose name the check finds a user made again under, at once. Only the account's
+// records say a user is gone; IAM is the source of truth for whether it is.
 func (q *Queries) RelatchRevokedBackupStorageKey(ctx context.Context, arg RelatchRevokedBackupStorageKeyParams) (int64, error) {
 	result, err := q.db.Exec(ctx, relatchRevokedBackupStorageKey, arg.WorkspaceID, arg.ID)
 	if err != nil {
@@ -1760,19 +1764,26 @@ func (q *Queries) RetryBackupStorageKeys(ctx context.Context, arg RetryBackupSto
 }
 
 const revokingFoundBackupStorageKeys = `-- name: RevokingFoundBackupStorageKeys :many
-SELECT account_id,user_name,found_tags,last_error FROM backup_storage_keys
-WHERE workspace_id = $1 AND purpose = 'found' AND state = 'revoking'
-ORDER BY account_id,user_name LIMIT 1000
+SELECT k.account_id,k.user_name,k.purpose,k.found_tags,k.last_error,k.attempts FROM backup_storage_keys k
+WHERE k.workspace_id = $1 AND k.state = 'revoking' AND (k.purpose = 'found' OR EXISTS(
+    SELECT 1 FROM backup_storage_accounts a
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.report->'found') = 'array' THEN a.report->'found' ELSE '[]'::jsonb END) AS u(value)
+    WHERE a.workspace_id = k.workspace_id AND a.id = k.account_id
+        AND u.value->>'userName' = k.user_name AND u.value->>'recreated' = 'true'))
+ORDER BY k.account_id,k.user_name LIMIT 1000
 `
 
 type RevokingFoundBackupStorageKeysRow struct {
 	AccountID uuid.UUID   `json:"account_id"`
 	UserName  string      `json:"user_name"`
+	Purpose   string      `json:"purpose"`
 	FoundTags []byte      `json:"found_tags"`
 	LastError pgtype.Text `json:"last_error"`
+	Attempts  int32       `json:"attempts"`
 }
 
-// The found users management is revoking, for the accounts' views.
+// The found users management is revoking, for the accounts' views: those with found rows, and
+// those the latest check found made again under the name of another row, which it latched.
 func (q *Queries) RevokingFoundBackupStorageKeys(ctx context.Context, workspaceID uuid.UUID) ([]RevokingFoundBackupStorageKeysRow, error) {
 	rows, err := q.db.Query(ctx, revokingFoundBackupStorageKeys, workspaceID)
 	if err != nil {
@@ -1785,8 +1796,10 @@ func (q *Queries) RevokingFoundBackupStorageKeys(ctx context.Context, workspaceI
 		if err := rows.Scan(
 			&i.AccountID,
 			&i.UserName,
+			&i.Purpose,
 			&i.FoundTags,
 			&i.LastError,
+			&i.Attempts,
 		); err != nil {
 			return nil, err
 		}
@@ -1910,6 +1923,7 @@ const unacknowledgedPeerBackupStorageUsers = `-- name: UnacknowledgedPeerBackupS
 SELECT (u.value->>'id')::uuid AS id FROM backup_storage_accounts a
 CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.report->'found') = 'array' THEN a.report->'found' ELSE '[]'::jsonb END) AS u(value)
 WHERE a.workspace_id = $1 AND u.value->>'bounded' = 'true' AND u.value->>'id' IS NOT NULL
+    AND u.value->>'recreated' IS DISTINCT FROM 'true'
     AND u.value->>'installationId' = ANY(a.peers::text[])
     AND NOT EXISTS(SELECT 1 FROM backup_storage_acknowledgements k
         WHERE k.workspace_id = a.workspace_id AND k.account_id = a.id AND k.identity = (u.value->>'id')::uuid
@@ -1920,7 +1934,8 @@ ORDER BY 1 LIMIT 10000
 // The users each account's latest check found with its boundary and tagged with one of its peers,
 // as the account lists them now, that no acknowledgement covers. One covers a user when it has the
 // user's identity and holds every access key the check found on it. Management writes a peer's
-// tag as the UUID's canonical text, so a tag in any other form isn't a peer's.
+// tag as the UUID's canonical text, so a tag in any other form isn't a peer's. A user made again
+// under one of management's names is never a peer's: it raises backup_account instead.
 func (q *Queries) UnacknowledgedPeerBackupStorageUsers(ctx context.Context, workspaceID uuid.UUID) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, unacknowledgedPeerBackupStorageUsers, workspaceID)
 	if err != nil {

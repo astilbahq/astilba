@@ -348,14 +348,16 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 		if !inspected(k) || k.State != "active" && u.Boundary != account.Boundary {
 			continue
 		}
-		ids, exists, err := s.listedUserKeys(ctx, admin, ws, u.Name, listedKeys)
+		// The row's own key on the user proves the user listed is the one management made only
+		// in a listing of its keys made after the user listing: a user deleted and made again
+		// since keys listed before it, as settleDeletingKeys's, would take the proof.
+		ids, exists, err := s.listedUserKeys(ctx, admin, ws, u.Name, listedKeys, !k.IamUserID.Valid)
 		if err != nil {
 			return l, err
 		} else if !exists {
 			gone[u.Name] = true
 			continue
 		}
-		// The row's own key on the user proves the user is the one management made.
 		if !k.IamUserID.Valid && slices.Contains(ids, k.AccessKeyID.String) {
 			l.proven[u.Name] = u.ID
 		}
@@ -385,7 +387,7 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 		if u.Boundary != account.Boundary {
 			continue
 		}
-		ids, exists, err := s.listedUserKeys(ctx, admin, ws, u.Name, listedKeys)
+		ids, exists, err := s.listedUserKeys(ctx, admin, ws, u.Name, listedKeys, false)
 		if err != nil {
 			return l, err
 		} else if !exists {
@@ -400,9 +402,10 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 
 // listedUserKeys lists the access keys of a user the check listed, or reports it gone when it was
 // deleted since, however IAM answers for it by name. Keys settleDeletingKeys already listed, less
-// those it deleted, are taken from listedKeys.
-func (s *Service) listedUserKeys(ctx context.Context, admin awskeys.Credential, ws uuid.UUID, user string, listedKeys map[string][]string) ([]string, bool, error) {
-	if ids, ok := listedKeys[user]; ok {
+// those it deleted, are taken from listedKeys, unless fresh asks for a listing made after the
+// user listing.
+func (s *Service) listedUserKeys(ctx context.Context, admin awskeys.Credential, ws uuid.UUID, user string, listedKeys map[string][]string, fresh bool) ([]string, bool, error) {
+	if ids, ok := listedKeys[user]; ok && !fresh {
 		return ids, true, nil
 	}
 	ids, err := s.AWS.AccessKeys(ctx, admin, user)
@@ -467,13 +470,15 @@ func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.Backu
 		if ids, ok := l.found[u.Name]; ok {
 			found.AccessKeyIds = ids
 		}
-		found.Peer = isPeer(found.InstallationId, account.Peers)
+		// A user made again under one of management's names is never a peer's, whatever its tags.
+		found.Recreated = ok
+		found.Peer = !ok && isPeer(found.InstallationId, account.Peers)
 		switch {
 		case ok:
 			// A user made again under one of management's names is revoked without asking,
 			// whatever its tags say, as management's own user would have been: a key management
 			// holds on it would be dead, its user deleted. Whoever made it holds the admin key.
-			found.Recreated, found.Revoking, report.Alert = true, true, true
+			found.Revoking, report.Alert = true, true
 			var err error
 			switch k.State {
 			case "active":

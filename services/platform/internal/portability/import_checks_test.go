@@ -88,14 +88,13 @@ func TestImportRefusesACredentialThatCouldNotBeOpened(t *testing.T) {
 	}
 }
 
-// An archive's IAM user ID has the form AWS gives one, or is absent, as in an archive from before
-// version 26; the column has no CHECK of its own.
+// An archive's IAM user ID has the form AWS gives one, or is null, as an archive from before
+// version 26 has it once upgraded; the column has no CHECK of its own.
 func TestImportedKeyUserIDs(t *testing.T) {
 	for _, tc := range []struct {
 		value string
 		ok    bool
 	}{
-		{``, true},
 		{`null`, true},
 		{`"AIDAEXAMPLE000000001"`, true},
 		{`"aidaexample000000001"`, false},

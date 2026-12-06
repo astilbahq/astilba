@@ -115,11 +115,9 @@ func checkRecoveryResult(row Row) error {
 }
 
 // checkKeyUserID refuses a storage key's IAM user ID unless it has the form AWS gives one, or is
-// absent, as in an archive from before version 26. The column has no CHECK of its own.
+// null, as an archive from before version 26 has it once upgraded. The column has no CHECK of its
+// own.
 func checkKeyUserID(raw jsontext.Value) error {
-	if len(raw) == 0 {
-		return nil
-	}
 	var id *string
 	if json.Unmarshal(raw, &id) != nil || id != nil && !iamUserID.MatchString(*id) {
 		return ErrArchive

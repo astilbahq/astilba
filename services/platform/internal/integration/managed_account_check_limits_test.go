@@ -606,11 +606,22 @@ func TestAKeyOnAMovedUserIsReportedOnceTheUserIsDeleted(t *testing.T) {
 	if got := storageAccount(t, k.b, k.base); got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 2 || len(k.aws.Keys(user)) != 3 {
 		t.Fatalf("keys on a user moved off the path show %+v, the user has %v", got, k.aws.Keys(user))
 	}
-	k.aws.DeleteUser(user)
+	// A revocation that fails while the user is moved, its key still working, asks for no check,
+	// so one that keeps failing doesn't hold the account to the check's cooldown.
 	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+d.Keys[0].Id.String()+"/revoke", nil, 204, nil)
-	k.revoked(t, d.Keys[0].Id)
+	k.idle(t)
+	if s, e := k.keyState(t, d.Keys[0].Id); s != "revoking" || e != "moved_off_path" {
+		t.Fatalf("the moved user's key is %s (%s)", s, e)
+	}
+	var requested bool
+	if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT checked_at IS NULL FROM backup_storage_accounts WHERE id=$1`, k.account.Id).Scan(&requested); err != nil || requested {
+		t.Fatalf("a failed revocation asked for a check (%v)", err)
+	}
+	k.aws.DeleteUser(user)
+	// The revocation, which makes no GetUser call, is recorded once the user is gone, and asks
+	// for the check that confirms the keys being deleted on its user.
 	asked := k.aws.Calls("GetUser")
-	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	k.revoked(t, d.Keys[0].Id)
 	k.idle(t)
 	if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 2 || got.ExtraKeysPending != 0 {
 		t.Fatalf("keys on a deleted user show %+v", got)
