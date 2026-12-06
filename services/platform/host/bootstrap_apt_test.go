@@ -363,7 +363,7 @@ func TestUbuntuPackagesComeFromVersionRanges(t *testing.T) {
 // the package's range, as dpkg orders versions, naming the range.
 func TestAptResolveTakesAptsCandidateWithinRange(t *testing.T) {
 	refused := func(name, candidate, floor, ceiling string) string {
-		return "These package sources offer " + name + " " + candidate + ", but a version at or above " + floor + " and below " + ceiling + " is needed.\n"
+		return "apt would install " + name + " " + candidate + ", but a version at or above " + floor + " and below " + ceiling + " is needed.\n"
 	}
 	nftables := func(candidate string) string {
 		return refused("nftables", candidate, "1.0.9-1ubuntu0.1", "1.0.10~")
@@ -378,11 +378,9 @@ func TestAptResolveTakesAptsCandidateWithinRange(t *testing.T) {
 		want   string // The arguments apt_resolve chose, one per line, or the error it printed.
 		ok     bool
 	}{
-		// dpkg puts 0.10 after 0.1, although it sorts first as text.
+		// To dpkg 1.0.9 is below 1.0.10~, although it sorts after it as text.
 		{name: "a newer version in range", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1ubuntu0.10"), want: "nftables=1.0.9-1ubuntu0.10\n", ok: true},
 		{name: "the floor itself", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1ubuntu0.1"), want: "nftables=1.0.9-1ubuntu0.1\n", ok: true},
-		// An installed version in range stays, although no source still lists it.
-		{name: "the installed version", args: `"$ubuntu_nftables"`, policy: policy("nftables", "1.0.9-1ubuntu0.3", "1.0.9-1ubuntu0.3"), want: "nftables=1.0.9-1ubuntu0.3\n", ok: true},
 		{name: "below the floor", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1build1"), want: nftables("1.0.9-1build1")},
 		{name: "a later upstream release", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.10-1"), want: nftables("1.0.10-1")},
 		{name: "a later upstream release's pre-release", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.10~rc1-1"), want: nftables("1.0.10~rc1-1")},

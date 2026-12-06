@@ -26,7 +26,7 @@ apt_resolve() {
     policy=$(LC_ALL=C apt-cache "${apt_options[@]}" policy "$name") || return 1
     candidate=$(sed -n 's/^  Candidate: //p' <<< "$policy")
     if [[ -z "$candidate" || "$candidate" == '(none)' ]] || ! dpkg --compare-versions "$candidate" ge "$floor" || ! dpkg --compare-versions "$candidate" lt "$ceiling"; then
-      printf 'These package sources offer %s %s, but a version at or above %s and below %s is needed.\n' "$name" "${candidate:-(none)}" "$floor" "$ceiling" >&2
+      printf 'apt would install %s %s, but a version at or above %s and below %s is needed.\n' "$name" "${candidate:-(none)}" "$floor" "$ceiling" >&2
       return 1
     fi
     apt_resolved+=("$name=$candidate")
