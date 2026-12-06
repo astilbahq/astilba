@@ -3,6 +3,7 @@ package main
 
 import (
 	"github.com/astilbahq/astilba/services/platform/internal/lint/dberror"
+	"github.com/astilbahq/astilba/services/platform/internal/lint/jobdetach"
 	"github.com/astilbahq/astilba/services/platform/internal/lint/jsonguard"
 	"github.com/astilbahq/astilba/services/platform/internal/lint/jsontag"
 	"github.com/astilbahq/astilba/services/platform/internal/lint/operationview"
@@ -17,5 +18,5 @@ import (
 )
 
 func main() {
-	multichecker.Main(dberror.Analyzer, jsonguard.Analyzer, jsontag.Analyzer, operationview.Analyzer, requestbody.Analyzer, revisioninsert.Analyzer, secretkeys.Analyzer, testsupport.Analyzer, txnetwork.Analyzer, workspaceinsert.Analyzer, wsclose.Analyzer)
+	multichecker.Main(dberror.Analyzer, jobdetach.Analyzer, jsonguard.Analyzer, jsontag.Analyzer, operationview.Analyzer, requestbody.Analyzer, revisioninsert.Analyzer, secretkeys.Analyzer, testsupport.Analyzer, txnetwork.Analyzer, workspaceinsert.Analyzer, wsclose.Analyzer)
 }

@@ -135,7 +135,7 @@ func (s *Service) latchSupersededKeys(ctx context.Context) error {
 				// The progress is recorded even once latching's part of the pass has ended, as it
 				// may have ended this turn, so a workspace whose turn comes last isn't sent back to
 				// the same destinations each pass. It may overrun the part by a share at most.
-				record, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLatchShare)
+				record, cancel := detachedFor(ctx, keyLatchShare)
 				defer cancel()
 				failed = errors.Join(failed, s.Store.Queries.RecordKeyLatchProgress(record, db.RecordKeyLatchProgressParams{WorkspaceID: ws, DestinationID: last}))
 			}
@@ -255,8 +255,10 @@ func (s *Service) revokeKey(ctx context.Context, k db.ClaimDueBackupStorageKeyRo
 		// The pass ran out of time; the key keeps its claim's short delay and is tried again.
 		return nil
 	}
-	// What AWS answered is recorded even once the pass has run out of time.
-	work := context.WithoutCancel(ctx)
+	// What AWS answered is recorded even once the pass has run out of time, until the job's hard
+	// deadline; a key whose record that cuts off keeps its claim's short delay and is tried again.
+	work, cancel := detached(ctx)
+	defer cancel()
 	return s.Store.WorkspaceWriteTransaction(work, k.WorkspaceID, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		if err != nil {

@@ -95,8 +95,10 @@ func runRequested[T requestedJob](ctx context.Context, s *Service, job *river.Jo
 	if err := work(ctx); err != nil {
 		return err
 	}
-	// The work is done, so its outcome is kept even once the job's time is up.
-	done := context.WithoutCancel(ctx)
+	// The work is done, so its outcome is kept even once the job's time is up, until its hard
+	// deadline (see jobDeadline).
+	done, finished := detached(ctx)
+	defer finished()
 	tx, err := s.Store.Pool.BeginTx(done, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err

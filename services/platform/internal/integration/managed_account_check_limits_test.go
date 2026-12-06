@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -119,6 +120,75 @@ func TestAWorkspaceAskingForChecksWaitsItsTurn(t *testing.T) {
 	waitFor(t, "both accounts weren't checked", 30*time.Second, func() bool { return len(k.aws.Callers("ListUsers")) >= before+2 })
 	if order := k.aws.Callers("ListUsers")[before:]; order[0] != "second-workspace-admin" || order[1] != "astilba-admin" {
 		t.Fatalf("the accounts were checked in the order %v", order)
+	}
+}
+
+// A workspace whose owner asks for a check of every account it has, again and again, holds up
+// another workspace's due checks by at most one of its own each: a claim serves the workspace whose
+// turn came longest ago, and the asking workspace has had one since the other's last daily check.
+// So asking for checks can't keep a check that deletes unmanaged access keys from running for
+// another tenant (PLAT-675).
+func TestChecksAskedForAgainAndAgainDontHoldBackAnotherWorkspacesDueChecks(t *testing.T) {
+	k := newKeysFixture(t)
+	other := k.b.createWorkspaceWithoutMFARequirement("Second").Id
+	add := func(ws uuid.UUID, admin, awsAccount string) uuid.UUID {
+		t.Helper()
+		boundary := k.aws.AddPolicyIn(awsAccount, "astilba-backup-boundary", managedBoundary)
+		key := k.aws.AddAdmin(awsfake.Admin{Name: admin, Path: "/", Account: awsAccount, Within: awskeys.Path(ws.String()), Boundary: boundary})
+		var a api.BackupStorageAccount
+		k.b.call("POST", "/api/v1/workspaces/"+ws.String()+"/backup-storage-accounts", map[string]any{"name": admin, "accessKeyId": key.AccessKeyID, "secretAccessKey": key.SecretAccessKey, "boundary": boundary, "keyRotationDays": 90}, 201, &a)
+		return a.Id
+	}
+	add(k.ws, "asking-two", "000000000102")
+	add(k.ws, "asking-three", "000000000103")
+	due := []uuid.UUID{add(other, "due-one", "000000000201"), add(other, "due-two", "000000000202")}
+	ctx := context.Background()
+	waitFor(t, "the new accounts weren't checked", 30*time.Second, func() bool {
+		var unreported int
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM backup_storage_accounts WHERE checked_at IS NULL OR reported_claim < check_claim`).Scan(&unreported); err != nil {
+			t.Fatal(err)
+		}
+		return unreported == 0
+	})
+	k.idle(t)
+
+	// The second workspace's daily checks come due, a day after its last turn. While any account
+	// is listed, the first workspace asks for all of its own again, so each claim finds them asked
+	// for, as they would be if their owner kept pressing Check now.
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '2 days' WHERE id=ANY($1)`, due)
+	k.exec(t, `UPDATE backup_account_check_turns SET served_at=now()-interval '1 day' WHERE workspace_id=$1`, other)
+	var asking atomic.Bool
+	asking.Store(true)
+	t.Cleanup(func() { k.aws.Before(nil) })
+	k.aws.Before(func(action string) {
+		if action != "ListUsers" || !asking.Load() {
+			return
+		}
+		if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id=$1`, k.ws); err != nil {
+			t.Error(err)
+		}
+	})
+	before := len(k.aws.Callers("ListUsers"))
+	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	dueChecks := func() []int {
+		var at []int
+		for i, admin := range k.aws.Callers("ListUsers")[before:] {
+			if strings.HasPrefix(admin, "due-") {
+				at = append(at, i)
+			}
+		}
+		return at
+	}
+	waitFor(t, "the due accounts weren't checked", 60*time.Second, func() bool { return len(dueChecks()) == len(due) })
+	asking.Store(false)
+	k.idle(t)
+	// The due accounts' checks are the first and third, or the second and fourth: one of the
+	// asking workspace's at most before each.
+	at := dueChecks()
+	for n, i := range at {
+		if i > 2*n+1 {
+			t.Fatalf("the accounts were checked in the order %v", k.aws.Callers("ListUsers")[before:])
+		}
 	}
 }
 

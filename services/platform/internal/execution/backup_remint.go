@@ -44,10 +44,14 @@ type remintWorker struct {
 	service *Service
 }
 
-// A mint waits through IAM's propagation delay, up to its deadline.
+// A mint waits through IAM's propagation delay, up to its deadline, which is longer than River
+// leaves other jobs before rescuing them (see jobDeadline).
 func (w *remintWorker) Timeout(*river.Job[remintArgs]) time.Duration {
-	return mintDeadline + time.Minute
+	return rescuedAfter(w.budget())
 }
+
+// budget is the mint's deadline and a minute to record what it made.
+func (*remintWorker) budget() time.Duration { return mintDeadline + time.Minute }
 
 var remintPrincipal = secretbroker.System("backup-remint")
 
@@ -70,8 +74,10 @@ func (s *Service) remint(ctx context.Context, ws, destination uuid.UUID) error {
 		return s.remintFailed(ctx, ws, destination, err)
 	}
 	// Once the key is recorded, the job finishes it even if River stops the job: the key is either
-	// activated or latched, never left minting.
-	work := context.WithoutCancel(ctx)
+	// activated or latched, never left minting, unless the job reaches its hard deadline, as a
+	// process killed then would have, when the key sweep latches it once its mint deadline passes.
+	work, cancel := detached(ctx)
+	defer cancel()
 	m, err := s.mintKey(work, remintPrincipal, ws, key)
 	defer m.clear()
 	if err == nil {
@@ -108,7 +114,8 @@ func keyNeed(k db.BackupDestinationKeyStateRow) error {
 // so the failure is cleared rather than recorded. One revoked and renewed during the attempt is
 // recorded as failed, and its next attempt makes the renewed server's key.
 func (s *Service) remintFailed(ctx context.Context, ws, destination uuid.UUID, cause error) error {
-	work := context.WithoutCancel(ctx)
+	work, cancel := detached(ctx)
+	defer cancel()
 	return s.Store.WorkspaceWriteTransaction(work, ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		d, err := q.ManagedBackupDestination(work, db.ManagedBackupDestinationParams{WorkspaceID: ws, ID: destination})
