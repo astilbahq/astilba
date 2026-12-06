@@ -27,6 +27,8 @@ type mintedAccess struct {
 type minted struct {
 	key  uuid.UUID
 	cred awskeys.Credential
+	// user is the IAM user ID of the user the mint made or reused.
+	user string
 }
 
 func (m *minted) clear() { m.cred = awskeys.Credential{} }
@@ -70,7 +72,7 @@ func (s *Service) mintKey(ctx context.Context, principal secretbroker.Principal,
 	defer cancel()
 	spec := awskeys.Spec{User: row.UserName, Path: awskeys.Path(ws.String()), Boundary: account.Boundary, Bucket: d.Bucket, Region: d.Region, Scope: row.Scope.String,
 		Tags: map[string]string{"astilba:installation": installation.String(), "astilba:workspace": ws.String(), "astilba:server": row.HolderServerID.String(), "astilba:key": key.String()}}
-	cred, err := s.AWS.Mint(work, admin, spec)
+	cred, user, err := s.AWS.Mint(work, admin, spec)
 	if err != nil {
 		return minted{}, err
 	}
@@ -78,7 +80,7 @@ func (s *Service) mintKey(ctx context.Context, principal secretbroker.Principal,
 		clearCredential(&cred)
 		return minted{}, errors.Join(errKeyProbe, err)
 	}
-	return minted{key: key, cred: cred}, nil
+	return minted{key: key, cred: cred, user: user}, nil
 }
 
 var errKeyNotMinting = errors.New("the key is no longer minting")
@@ -120,7 +122,7 @@ func (s *Service) activateKey(ctx context.Context, tx pgx.Tx, session *secretbro
 	if err != nil {
 		return false, err
 	}
-	n, err := db.New(tx).ActivateBackupStorageKey(ctx, db.ActivateBackupStorageKeyParams{WorkspaceID: ws, ID: m.key, AccessKeyID: fixedText(m.cred.AccessKeyID), EncryptedSecret: secret, Installs: rawInstalls, RecoveryID: recovery})
+	n, err := db.New(tx).ActivateBackupStorageKey(ctx, db.ActivateBackupStorageKeyParams{WorkspaceID: ws, ID: m.key, AccessKeyID: fixedText(m.cred.AccessKeyID), IamUserID: iamUserID(m.user), EncryptedSecret: secret, Installs: rawInstalls, RecoveryID: recovery})
 	return err == nil && n == 1, err
 }
 

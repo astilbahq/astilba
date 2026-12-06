@@ -218,7 +218,7 @@ func TestDeletionCountsSurviveOverlappingReports(t *testing.T) {
 			for i := range each {
 				key := fmt.Sprintf("astilba-test/AKIATEST%d-%d", c, i)
 				if err := pgx.BeginFunc(ctx, k.f.st.Pool, func(tx pgx.Tx) error {
-					return db.New(tx).CountBackupStorageAccountDeletedKey(ctx, db.CountBackupStorageAccountDeletedKeyParams{WorkspaceID: k.ws, ID: id, Key: key})
+					return db.New(tx).CountBackupStorageAccountDeletedKeys(ctx, db.CountBackupStorageAccountDeletedKeysParams{WorkspaceID: k.ws, ID: id, Keys: []string{key}})
 				}); err != nil {
 					failures <- err
 					return
@@ -626,8 +626,8 @@ func TestAKeyOnAMovedUserIsReportedOnceTheUserIsDeleted(t *testing.T) {
 }
 
 // A revocation that deletes its user's access keys, or finds the user gone, deletes any key a
-// check is deleting on it too, so the next check confirms that key gone, whichever way IAM then
-// answers for the user, and reports it once.
+// check is deleting on it too, and asks for a check, which confirms that key gone, whichever way
+// IAM then answers for the user, and reports it once.
 func TestAKeyBeingDeletedIsReportedOnceItsUsersRevocationDeletesIt(t *testing.T) {
 	for _, report := range []bool{false, true} {
 		t.Run(fmt.Sprintf("NoSuchEntity=%v", report), func(t *testing.T) {
@@ -641,10 +641,14 @@ func TestAKeyBeingDeletedIsReportedOnceItsUsersRevocationDeletesIt(t *testing.T)
 			k.exec(t, `UPDATE backup_storage_accounts SET deleting_keys=ARRAY[$2] WHERE id=$1`, k.account.Id, user+"/"+extra.AccessKeyID)
 			k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+d.Keys[0].Id.String()+"/revoke", nil, 204, nil)
 			k.revoked(t, d.Keys[0].Id)
-			k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
 			k.idle(t)
 			if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
 				t.Fatalf("a key whose user was revoked shows %+v", got)
+			}
+			k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+			k.idle(t)
+			if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 0 {
+				t.Fatalf("the check after shows %+v", got)
 			}
 		})
 	}

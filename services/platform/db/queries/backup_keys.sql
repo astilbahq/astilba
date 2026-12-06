@@ -90,13 +90,14 @@ UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id = @workspa
 SELECT deleting_keys FROM backup_storage_accounts
 WHERE workspace_id = @workspace_id AND id = @id AND check_claim = @check_claim FOR UPDATE;
 
--- name: CountBackupStorageAccountDeletedKey :exec
--- A check is about to delete an extra access key, user/id. It is counted whichever claim the check
--- holds, as a fact about the account, so it is shown until a check confirms it gone, even if this
--- one never reports, and once, however many checks try. The account's row lock orders it with a
--- report's hold, which reads the keys, and its record, which takes off those it confirmed gone.
-UPDATE backup_storage_accounts SET deleting_keys = CASE WHEN @key::text = ANY(deleting_keys) THEN deleting_keys
-    ELSE array_append(deleting_keys, @key::text) END
+-- name: CountBackupStorageAccountDeletedKeys :exec
+-- A check, or a revocation, is about to delete extra access keys, each user/id. They are counted
+-- whichever claim a check holds, as a fact about the account, so they are shown until a check
+-- confirms them gone, even if this one never reports, and each once, however many checks and
+-- revocations try. The account's row lock orders it with a report's hold, which reads the keys,
+-- and its record, which takes off those it confirmed gone.
+UPDATE backup_storage_accounts SET deleting_keys = deleting_keys || array(
+    SELECT DISTINCT k FROM unnest(@keys::text[]) k WHERE NOT k = ANY(deleting_keys) ORDER BY k)
 WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: UncountBackupStorageAccountDeletedKey :exec
@@ -147,10 +148,10 @@ INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder
 VALUES(@id,@workspace_id,@account_id,@destination_id,@holder_server_id,@purpose,@scope,@user_name,sqlc.narg(recovery_request),sqlc.narg(recovery_policy_id),sqlc.narg(recovery_snapshot));
 
 -- name: InsertFoundBackupStorageKey :execrows
--- A user the account check found with no row, latched for the sweep to revoke. A name that already
--- has a row inserts nothing.
-INSERT INTO backup_storage_keys(id,workspace_id,account_id,purpose,user_name,found_tags,state)
-VALUES(@id,@workspace_id,@account_id,'found',@user_name,@found_tags,'revoking')
+-- A user the account check found with no row, latched for the sweep to revoke, with the IAM user
+-- ID the check listed. A name that already has a row inserts nothing.
+INSERT INTO backup_storage_keys(id,workspace_id,account_id,purpose,user_name,found_tags,state,iam_user_id)
+VALUES(@id,@workspace_id,@account_id,'found',@user_name,@found_tags,'revoking',sqlc.narg(iam_user_id))
 ON CONFLICT (user_name) DO NOTHING;
 
 -- name: BackupStorageKey :one
@@ -159,7 +160,8 @@ SELECT * FROM backup_storage_keys WHERE workspace_id = @workspace_id AND id = @i
 -- name: ActivateBackupStorageKey :execrows
 -- A key becomes active only while it is still minting and its holder isn't revoked: the sweep latches
 -- a key before it calls AWS, so a request that outlived its deadline can't activate a key being deleted.
-UPDATE backup_storage_keys k SET state='active',activated_at=clock_timestamp(),access_key_id = @access_key_id,encrypted_secret = @encrypted_secret,installs = @installs,recovery_id = sqlc.narg(recovery_id)
+-- It records the IAM user ID of the user the mint made or reused.
+UPDATE backup_storage_keys k SET state='active',activated_at=clock_timestamp(),access_key_id = @access_key_id,iam_user_id = @iam_user_id,encrypted_secret = @encrypted_secret,installs = @installs,recovery_id = sqlc.narg(recovery_id)
 FROM servers s
 WHERE k.workspace_id = @workspace_id AND k.id = @id AND k.state = 'minting'
     AND s.workspace_id = k.workspace_id AND s.id = k.holder_server_id AND NOT s.revoked;
@@ -224,7 +226,7 @@ WHERE id=(SELECT k.id FROM backup_storage_keys k
         AND (k.activated_at IS NOT NULL OR k.purpose = 'found' OR k.mint_deadline + interval '5 minutes' <= clock_timestamp())
         AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
     ORDER BY k.next_attempt_at,k.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id,account_id,user_name,purpose,encrypted_secret,created_at;
+RETURNING workspace_id,id,account_id,user_name,purpose,access_key_id,encrypted_secret,created_at;
 
 -- name: RecordBackupStorageKeyRevoked :one
 UPDATE backup_storage_keys SET state='revoked',revoked_at=clock_timestamp(),last_error=NULL
@@ -493,8 +495,15 @@ FROM backup_policies WHERE workspace_id = @workspace_id AND configuration->>'des
 ORDER BY id FOR UPDATE;
 
 -- name: AccountBackupStorageKeys :many
-SELECT id,purpose,state,user_name,access_key_id,activated_at,revoked_at,holder_server_id
+SELECT id,purpose,state,user_name,access_key_id,iam_user_id,activated_at,revoked_at,holder_server_id
 FROM backup_storage_keys WHERE workspace_id = @workspace_id AND account_id = @account_id;
+
+-- name: RecordBackupStorageKeyUserID :execrows
+-- The account check found the row's own access key on its user, whose IAM user ID the row didn't
+-- have, as one minted by an older release or imported from an older archive hasn't. An access key
+-- belongs to one user, so that is the user management made.
+UPDATE backup_storage_keys SET iam_user_id = @iam_user_id
+WHERE workspace_id = @workspace_id AND id = @id AND iam_user_id IS NULL AND access_key_id = @access_key_id::text;
 
 -- name: DestinationBackupStorageKeys :many
 -- The keys of a workspace's managed destinations, for their views: up to 20 for each, those not yet

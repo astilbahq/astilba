@@ -3,6 +3,7 @@ package awskeys
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ func reach(t *testing.T, client *s3.Client, bucket, name string) error {
 func TestMintedKeyReachesOnlyItsScope(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +102,7 @@ func TestMintedKeyReachesOnlyItsScope(t *testing.T) {
 func TestSessionCredentialsDoNothing(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,11 +123,11 @@ func TestSessionCredentialsDoNothing(t *testing.T) {
 func TestRevokeTakesTheKeyAway(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User); err != nil {
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, nil); err != nil {
 		t.Fatal(err)
 	}
 	if users := f.aws.Users("/astilba/"); len(users) != 0 {
@@ -136,20 +137,53 @@ func TestRevokeTakesTheKeyAway(t *testing.T) {
 		t.Fatalf("revoked key: %v", err)
 	}
 	// Under the path-scoped admin policy IAM refuses the missing user by name.
-	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User); !errors.Is(err, ErrUnlisted) {
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, nil); !errors.Is(err, ErrUnlisted) {
 		t.Fatalf("revoking again: %v", err)
+	}
+}
+
+// Revoke calls back with every access key on the user before deleting any, and deletes none when
+// the callback fails, so the caller can record what it is about to delete.
+func TestRevokeNamesTheKeysBeforeDeletingThem(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := f.aws.IssueKey(f.spec.User)
+	refused := errors.New("not recorded")
+	var named []string
+	deleting := func(ids []string) error {
+		named = ids
+		if len(f.aws.Keys(f.spec.User)) != 2 {
+			t.Error("a key was deleted before the callback")
+		}
+		return refused
+	}
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, deleting); !errors.Is(err, refused) {
+		t.Fatalf("a revocation whose callback failed: %v", err)
+	}
+	if want := []string{key.AccessKeyID, extra.AccessKeyID}; !slices.Equal(slices.Sorted(slices.Values(named)), slices.Sorted(slices.Values(want))) || len(f.aws.Keys(f.spec.User)) != 2 {
+		t.Fatalf("the callback was given %v, the user has %v", named, f.aws.Keys(f.spec.User))
+	}
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, func([]string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.aws.Users("/astilba/")) != 0 {
+		t.Fatal("the user should be gone")
 	}
 }
 
 func TestRevokeDeniesFirstAndResumes(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.aws.Fail("DeleteAccessKey", "ServiceFailure", "ServiceFailure", "ServiceFailure")
-	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User); !errors.Is(err, ErrUnavailable) {
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, nil); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("failing revocation: %v", err)
 	}
 	// The key still exists, but the deny-all policy already stops it.
@@ -159,7 +193,7 @@ func TestRevokeDeniesFirstAndResumes(t *testing.T) {
 	if err = reach(t, f.s3(key), "backups", "servers/one/data/1"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("half-revoked key: %v", err)
 	}
-	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User); err != nil {
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.aws.Users("/astilba/")) != 0 {
@@ -171,26 +205,30 @@ func TestMintAgainReplacesALostKey(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	f.aws.Fail("CreateAccessKey", "ServiceFailure", "ServiceFailure", "ServiceFailure")
-	if _, err := f.client.Mint(ctx, f.admin, f.spec); !errors.Is(err, ErrUnavailable) {
+	if _, _, err := f.client.Mint(ctx, f.admin, f.spec); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("failing mint: %v", err)
 	}
-	first, err := f.client.Mint(ctx, f.admin, f.spec)
+	first, firstUser, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := f.client.Mint(ctx, f.admin, f.spec)
+	second, secondUser, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if keys := f.aws.Keys(f.spec.User); len(keys) != 1 || keys[0] != second.AccessKeyID {
 		t.Fatalf("keys %v", keys)
 	}
+	// A mint that reuses the user an earlier attempt made gives that user's ID.
+	if id := f.aws.UserID(f.spec.User); firstUser != id || secondUser != id {
+		t.Fatalf("the mints gave IAM user IDs %q and %q, AWS has %q", firstUser, secondUser, id)
+	}
 	if err = reach(t, f.s3(first), "backups", "servers/one/data/1"); !errors.Is(err, ErrCredential) {
 		t.Fatalf("the lost key: %v", err)
 	}
 	other := f.spec
 	other.Tags = map[string]string{"astilba:server": "two"}
-	if _, err = f.client.Mint(ctx, f.admin, other); !errors.Is(err, ErrUnavailable) {
+	if _, _, err = f.client.Mint(ctx, f.admin, other); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a user with the same name but another server's tags: %v", err)
 	}
 }
@@ -200,12 +238,12 @@ func TestAdminPolicyConfinesTheAdmin(t *testing.T) {
 	ctx := context.Background()
 	outside := f.spec
 	outside.Path = Path("another")
-	if _, err := f.client.Mint(ctx, f.admin, outside); !errors.Is(err, ErrDenied) {
+	if _, _, err := f.client.Mint(ctx, f.admin, outside); !errors.Is(err, ErrDenied) {
 		t.Fatalf("another workspace's path: %v", err)
 	}
 	unbounded := f.spec
 	unbounded.Boundary = f.aws.AddPolicy("wide", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`)
-	if _, err := f.client.Mint(ctx, f.admin, unbounded); !errors.Is(err, ErrDenied) {
+	if _, _, err := f.client.Mint(ctx, f.admin, unbounded); !errors.Is(err, ErrDenied) {
 		t.Fatalf("another boundary: %v", err)
 	}
 	if err := f.client.CanList(ctx, f.admin, f.spec.Path); err != nil {
@@ -239,7 +277,7 @@ func TestProbeWaitsForPropagation(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	f.aws.Lag = 3
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +290,7 @@ func TestProbeWaitsForPropagation(t *testing.T) {
 		t.Fatalf("a missing bucket: %v", err)
 	}
 	f.aws.Lag = 1000
-	key, err = f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err = f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +307,7 @@ func TestUsersListsTagsAndBoundaries(t *testing.T) {
 	for _, name := range []string{"astilba-k1", "astilba-k2", "astilba-k3"} {
 		spec := f.spec
 		spec.User = name
-		if _, err := f.client.Mint(ctx, f.admin, spec); err != nil {
+		if _, _, err := f.client.Mint(ctx, f.admin, spec); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -314,7 +352,7 @@ func TestRevokeKeepsDenyingAUserItCantDelete(t *testing.T) {
 	ctx := context.Background()
 	// A user made outside management, with a policy of its own that DeleteUser trips over.
 	key := f.aws.CreateUser("astilba-found", f.spec.Path, f.spec.Boundary, nil, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["*"]}]}`)
-	if err := f.client.Revoke(ctx, f.admin, f.spec.Path, "astilba-found"); !errors.Is(err, ErrConflict) {
+	if err := f.client.Revoke(ctx, f.admin, f.spec.Path, "astilba-found", nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("revoking a user with another policy: %v", err)
 	}
 	if len(f.aws.Keys("astilba-found")) != 0 {
@@ -333,12 +371,12 @@ func TestRevokeKeepsDenyingAUserItCantDelete(t *testing.T) {
 func TestRevokeGoesOnWhenTheDenyAllIsRefused(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.aws.Fail("PutUserPolicy", "LimitExceeded")
-	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User); err != nil {
+	if err = f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, nil); err != nil {
 		t.Fatal(err)
 	}
 	if users := f.aws.Users("/astilba/"); len(users) != 0 {
@@ -361,13 +399,13 @@ func TestAMissingUserIsMissingWhateverIAMAnswers(t *testing.T) {
 		if report {
 			gone = ErrNotFound
 		}
-		if err := f.client.Revoke(ctx, f.admin, f.spec.Path, "astilba-never-made"); !errors.Is(err, gone) {
+		if err := f.client.Revoke(ctx, f.admin, f.spec.Path, "astilba-never-made", nil); !errors.Is(err, gone) {
 			t.Fatalf("reporting missing users %v, revoking one: %v", report, err)
 		}
 		if exists, err := f.client.UserExists(ctx, f.admin, f.spec.Path, "astilba-never-made"); err != nil || exists {
 			t.Fatalf("reporting missing users %v, a missing user exists %v: %v", report, exists, err)
 		}
-		if _, err := f.client.Mint(ctx, f.admin, f.spec); err != nil {
+		if _, _, err := f.client.Mint(ctx, f.admin, f.spec); err != nil {
 			t.Fatal(err)
 		}
 		if exists, err := f.client.UserExists(ctx, f.admin, f.spec.Path, f.spec.User); err != nil || !exists {
@@ -375,7 +413,7 @@ func TestAMissingUserIsMissingWhateverIAMAnswers(t *testing.T) {
 		}
 		// An admin policy that no longer allows the call refuses a user that is still listed.
 		f.aws.SetAdmin(awsfake.Admin{Name: "astilba-admin", Path: "/", Within: f.spec.Path, Boundary: f.spec.Boundary, Denied: map[string]bool{"PutUserPolicy": true, "ListAccessKeys": true, "GetUser": true}})
-		if err := f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User); !errors.Is(err, ErrDenied) || errors.Is(err, ErrUnlisted) {
+		if err := f.client.Revoke(ctx, f.admin, f.spec.Path, f.spec.User, nil); !errors.Is(err, ErrDenied) || errors.Is(err, ErrUnlisted) {
 			t.Fatalf("reporting missing users %v, revoking a listed user the policy refuses: %v", report, err)
 		}
 		if _, err := f.client.UserExists(ctx, f.admin, f.spec.Path, f.spec.User); !errors.Is(err, ErrDenied) {
@@ -389,7 +427,7 @@ func TestAMissingUserIsMissingWhateverIAMAnswers(t *testing.T) {
 func TestKeyWorksUntilTheKeyIsGone(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	key, err := f.client.Mint(ctx, f.admin, f.spec)
+	key, _, err := f.client.Mint(ctx, f.admin, f.spec)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -22,8 +22,8 @@
     "checkFailed": "The latest check failed: {{reason}}",
     "extraKeys_one": "The latest check that completed confirmed that {{count}} access key management didn’t make, found on one of its users, has been deleted. Someone holding the admin key may have made it.",
     "extraKeys_other": "The latest check that completed confirmed that {{count}} access keys management didn’t make, found on its users, have been deleted. Someone holding the admin key may have made them.",
-    "deletingKeys_one": "A check found {{count}} access key that management didn’t make on one of its users, and is deleting it. It may still work until a check confirms it’s gone. Someone holding the admin key may have made it.",
-    "deletingKeys_other": "Checks found {{count}} access keys that management didn’t make on its users, and are deleting them. They may still work until a check confirms they’re gone. Someone holding the admin key may have made them.",
+    "deletingKeys_one": "Management found {{count}} access key that it didn’t make on one of its users, and is deleting it. It may still work until a check confirms it’s gone. Someone holding the admin key may have made it.",
+    "deletingKeys_other": "Management found {{count}} access keys that it didn’t make on its users, and is deleting them. They may still work until a check confirms they’re gone. Someone holding the admin key may have made them.",
     "check": "Check now",
     "checking": "Checking…",
     "peers": "Peer installations",
@@ -50,6 +50,7 @@
     "unbounded": "It has no permissions boundary, so the admin key can’t revoke it. Delete it in the AWS console.",
     "revoking": "Management is revoking it.",
     "revokeFailing": "Management is revoking it, and its last attempt failed: {{reason}}",
+    "recreated": "It has the name of a user management made, but it isn’t that user, or management had already revoked that user. Only someone holding the admin key, or wider IAM rights, could have made it. Management revokes it without asking. Replace the admin key, since whoever made the user may hold it.",
     "revoke": "Revoke user",
     "revokeTitle": "Revoke {{name}}?",
     "revokeDescription": "Management takes away the user’s access and deletes it at AWS. Anything using its key, such as another installation’s backups, stops working. This can’t be undone. If nobody you know made it, replace the admin key too, since whoever made it may hold it.",
@@ -151,10 +152,12 @@
     "unavailable": "AWS couldn’t be reached or failed.",
     "superseded": "Replaced by a newer key.",
     "userMissing": "Its IAM user is gone at AWS.",
+    "userReplaced": "Its IAM user was deleted and made again at AWS, so the key no longer works. Someone holding the admin key may have done it.",
     "deleteConflict": "AWS won’t delete the user while something else is attached to it, such as a console password, an MFA device, a group or another policy. Management keeps it denied all access meanwhile. Remove those in the AWS console so management can delete it.",
     "notListed": "AWS refused the request for the user, and doesn’t list it under the workspace’s path, which is how IAM can answer for a user that no longer exists. Management counts it revoked once the user, if it existed, would be listed.",
     "movedOffPath": "The user is no longer under the workspace’s path, so the admin key can’t change it, but AWS still accepts its key. Someone with wider IAM rights moved it. Delete the user in the AWS console, or move it back so management can revoke it.",
     "managementFailed": "Management couldn’t finish the check. It tries again after a minute, then less often while it keeps failing, up to once an hour. Its logs give the kind of failure.",
+    "countFailed": "Management couldn’t record the access keys it was about to delete, so it deleted none. It keeps retrying. Its logs give the kind of failure.",
     "other": "Failure code {{code}}."
   }
 }

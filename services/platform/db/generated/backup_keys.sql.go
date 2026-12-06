@@ -14,7 +14,7 @@ import (
 )
 
 const accountBackupStorageKeys = `-- name: AccountBackupStorageKeys :many
-SELECT id,purpose,state,user_name,access_key_id,activated_at,revoked_at,holder_server_id
+SELECT id,purpose,state,user_name,access_key_id,iam_user_id,activated_at,revoked_at,holder_server_id
 FROM backup_storage_keys WHERE workspace_id = $1 AND account_id = $2
 `
 
@@ -29,6 +29,7 @@ type AccountBackupStorageKeysRow struct {
 	State          string      `json:"state"`
 	UserName       string      `json:"user_name"`
 	AccessKeyID    pgtype.Text `json:"access_key_id"`
+	IamUserID      pgtype.Text `json:"iam_user_id"`
 	ActivatedAt    *time.Time  `json:"activated_at"`
 	RevokedAt      *time.Time  `json:"revoked_at"`
 	HolderServerID *uuid.UUID  `json:"holder_server_id"`
@@ -49,6 +50,7 @@ func (q *Queries) AccountBackupStorageKeys(ctx context.Context, arg AccountBacku
 			&i.State,
 			&i.UserName,
 			&i.AccessKeyID,
+			&i.IamUserID,
 			&i.ActivatedAt,
 			&i.RevokedAt,
 			&i.HolderServerID,
@@ -92,14 +94,15 @@ func (q *Queries) AcknowledgeBackupStorageUser(ctx context.Context, arg Acknowle
 }
 
 const activateBackupStorageKey = `-- name: ActivateBackupStorageKey :execrows
-UPDATE backup_storage_keys k SET state='active',activated_at=clock_timestamp(),access_key_id = $1,encrypted_secret = $2,installs = $3,recovery_id = $4
+UPDATE backup_storage_keys k SET state='active',activated_at=clock_timestamp(),access_key_id = $1,iam_user_id = $2,encrypted_secret = $3,installs = $4,recovery_id = $5
 FROM servers s
-WHERE k.workspace_id = $5 AND k.id = $6 AND k.state = 'minting'
+WHERE k.workspace_id = $6 AND k.id = $7 AND k.state = 'minting'
     AND s.workspace_id = k.workspace_id AND s.id = k.holder_server_id AND NOT s.revoked
 `
 
 type ActivateBackupStorageKeyParams struct {
 	AccessKeyID     pgtype.Text `json:"access_key_id"`
+	IamUserID       pgtype.Text `json:"iam_user_id"`
 	EncryptedSecret []byte      `json:"encrypted_secret"`
 	Installs        []byte      `json:"installs"`
 	RecoveryID      *uuid.UUID  `json:"recovery_id"`
@@ -109,9 +112,11 @@ type ActivateBackupStorageKeyParams struct {
 
 // A key becomes active only while it is still minting and its holder isn't revoked: the sweep latches
 // a key before it calls AWS, so a request that outlived its deadline can't activate a key being deleted.
+// It records the IAM user ID of the user the mint made or reused.
 func (q *Queries) ActivateBackupStorageKey(ctx context.Context, arg ActivateBackupStorageKeyParams) (int64, error) {
 	result, err := q.db.Exec(ctx, activateBackupStorageKey,
 		arg.AccessKeyID,
+		arg.IamUserID,
 		arg.EncryptedSecret,
 		arg.Installs,
 		arg.RecoveryID,
@@ -260,7 +265,7 @@ func (q *Queries) BackupStorageAccount(ctx context.Context, arg BackupStorageAcc
 }
 
 const backupStorageKey = `-- name: BackupStorageKey :one
-SELECT id, workspace_id, account_id, destination_id, holder_server_id, purpose, recovery_request, recovery_policy_id, recovery_snapshot, recovery_id, scope, user_name, access_key_id, state, mint_deadline, handed_over, activated_at, revoked_at, next_attempt_at, attempts, last_error, installs, install_attempts, install_next_at, found_tags, encrypted_secret, created_at, lists_installs FROM backup_storage_keys WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, account_id, destination_id, holder_server_id, purpose, recovery_request, recovery_policy_id, recovery_snapshot, recovery_id, scope, user_name, access_key_id, state, mint_deadline, handed_over, activated_at, revoked_at, next_attempt_at, attempts, last_error, installs, install_attempts, install_next_at, found_tags, encrypted_secret, created_at, lists_installs, iam_user_id FROM backup_storage_keys WHERE workspace_id = $1 AND id = $2
 `
 
 type BackupStorageKeyParams struct {
@@ -300,6 +305,7 @@ func (q *Queries) BackupStorageKey(ctx context.Context, arg BackupStorageKeyPara
 		&i.EncryptedSecret,
 		&i.CreatedAt,
 		&i.ListsInstalls,
+		&i.IamUserID,
 	)
 	return i, err
 }
@@ -373,17 +379,18 @@ WHERE id=(SELECT k.id FROM backup_storage_keys k
         AND (k.activated_at IS NOT NULL OR k.purpose = 'found' OR k.mint_deadline + interval '5 minutes' <= clock_timestamp())
         AND k.workspace_id <> ALL($1::uuid[])
     ORDER BY k.next_attempt_at,k.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id,account_id,user_name,purpose,encrypted_secret,created_at
+RETURNING workspace_id,id,account_id,user_name,purpose,access_key_id,encrypted_secret,created_at
 `
 
 type ClaimDueBackupStorageKeyRow struct {
-	WorkspaceID     uuid.UUID `json:"workspace_id"`
-	ID              uuid.UUID `json:"id"`
-	AccountID       uuid.UUID `json:"account_id"`
-	UserName        string    `json:"user_name"`
-	Purpose         string    `json:"purpose"`
-	EncryptedSecret []byte    `json:"encrypted_secret"`
-	CreatedAt       time.Time `json:"created_at"`
+	WorkspaceID     uuid.UUID   `json:"workspace_id"`
+	ID              uuid.UUID   `json:"id"`
+	AccountID       uuid.UUID   `json:"account_id"`
+	UserName        string      `json:"user_name"`
+	Purpose         string      `json:"purpose"`
+	AccessKeyID     pgtype.Text `json:"access_key_id"`
+	EncryptedSecret []byte      `json:"encrypted_secret"`
+	CreatedAt       time.Time   `json:"created_at"`
 }
 
 // unscoped: the revocation sweep visits every workspace. Claiming moves the key's next attempt on,
@@ -400,6 +407,7 @@ func (q *Queries) ClaimDueBackupStorageKey(ctx context.Context, stalledWorkspace
 		&i.AccountID,
 		&i.UserName,
 		&i.Purpose,
+		&i.AccessKeyID,
 		&i.EncryptedSecret,
 		&i.CreatedAt,
 	)
@@ -549,24 +557,25 @@ func (q *Queries) ClearServerBackupRemints(ctx context.Context, arg ClearServerB
 	return err
 }
 
-const countBackupStorageAccountDeletedKey = `-- name: CountBackupStorageAccountDeletedKey :exec
-UPDATE backup_storage_accounts SET deleting_keys = CASE WHEN $1::text = ANY(deleting_keys) THEN deleting_keys
-    ELSE array_append(deleting_keys, $1::text) END
+const countBackupStorageAccountDeletedKeys = `-- name: CountBackupStorageAccountDeletedKeys :exec
+UPDATE backup_storage_accounts SET deleting_keys = deleting_keys || array(
+    SELECT DISTINCT k FROM unnest($1::text[]) k WHERE NOT k = ANY(deleting_keys) ORDER BY k)
 WHERE workspace_id = $2 AND id = $3
 `
 
-type CountBackupStorageAccountDeletedKeyParams struct {
-	Key         string    `json:"key"`
+type CountBackupStorageAccountDeletedKeysParams struct {
+	Keys        []string  `json:"keys"`
 	WorkspaceID uuid.UUID `json:"workspace_id"`
 	ID          uuid.UUID `json:"id"`
 }
 
-// A check is about to delete an extra access key, user/id. It is counted whichever claim the check
-// holds, as a fact about the account, so it is shown until a check confirms it gone, even if this
-// one never reports, and once, however many checks try. The account's row lock orders it with a
-// report's hold, which reads the keys, and its record, which takes off those it confirmed gone.
-func (q *Queries) CountBackupStorageAccountDeletedKey(ctx context.Context, arg CountBackupStorageAccountDeletedKeyParams) error {
-	_, err := q.db.Exec(ctx, countBackupStorageAccountDeletedKey, arg.Key, arg.WorkspaceID, arg.ID)
+// A check, or a revocation, is about to delete extra access keys, each user/id. They are counted
+// whichever claim a check holds, as a fact about the account, so they are shown until a check
+// confirms them gone, even if this one never reports, and each once, however many checks and
+// revocations try. The account's row lock orders it with a report's hold, which reads the keys,
+// and its record, which takes off those it confirmed gone.
+func (q *Queries) CountBackupStorageAccountDeletedKeys(ctx context.Context, arg CountBackupStorageAccountDeletedKeysParams) error {
+	_, err := q.db.Exec(ctx, countBackupStorageAccountDeletedKeys, arg.Keys, arg.WorkspaceID, arg.ID)
 	return err
 }
 
@@ -897,21 +906,22 @@ func (q *Queries) InsertBackupStorageKey(ctx context.Context, arg InsertBackupSt
 }
 
 const insertFoundBackupStorageKey = `-- name: InsertFoundBackupStorageKey :execrows
-INSERT INTO backup_storage_keys(id,workspace_id,account_id,purpose,user_name,found_tags,state)
-VALUES($1,$2,$3,'found',$4,$5,'revoking')
+INSERT INTO backup_storage_keys(id,workspace_id,account_id,purpose,user_name,found_tags,state,iam_user_id)
+VALUES($1,$2,$3,'found',$4,$5,'revoking',$6)
 ON CONFLICT (user_name) DO NOTHING
 `
 
 type InsertFoundBackupStorageKeyParams struct {
-	ID          uuid.UUID `json:"id"`
-	WorkspaceID uuid.UUID `json:"workspace_id"`
-	AccountID   uuid.UUID `json:"account_id"`
-	UserName    string    `json:"user_name"`
-	FoundTags   []byte    `json:"found_tags"`
+	ID          uuid.UUID   `json:"id"`
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	AccountID   uuid.UUID   `json:"account_id"`
+	UserName    string      `json:"user_name"`
+	FoundTags   []byte      `json:"found_tags"`
+	IamUserID   pgtype.Text `json:"iam_user_id"`
 }
 
-// A user the account check found with no row, latched for the sweep to revoke. A name that already
-// has a row inserts nothing.
+// A user the account check found with no row, latched for the sweep to revoke, with the IAM user
+// ID the check listed. A name that already has a row inserts nothing.
 func (q *Queries) InsertFoundBackupStorageKey(ctx context.Context, arg InsertFoundBackupStorageKeyParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertFoundBackupStorageKey,
 		arg.ID,
@@ -919,6 +929,7 @@ func (q *Queries) InsertFoundBackupStorageKey(ctx context.Context, arg InsertFou
 		arg.AccountID,
 		arg.UserName,
 		arg.FoundTags,
+		arg.IamUserID,
 	)
 	if err != nil {
 		return 0, err
@@ -1419,6 +1430,34 @@ func (q *Queries) RecordBackupStorageKeyRevoked(ctx context.Context, arg RecordB
 	var destination_id *uuid.UUID
 	err := row.Scan(&destination_id)
 	return destination_id, err
+}
+
+const recordBackupStorageKeyUserID = `-- name: RecordBackupStorageKeyUserID :execrows
+UPDATE backup_storage_keys SET iam_user_id = $1
+WHERE workspace_id = $2 AND id = $3 AND iam_user_id IS NULL AND access_key_id = $4::text
+`
+
+type RecordBackupStorageKeyUserIDParams struct {
+	IamUserID   pgtype.Text `json:"iam_user_id"`
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	ID          uuid.UUID   `json:"id"`
+	AccessKeyID string      `json:"access_key_id"`
+}
+
+// The account check found the row's own access key on its user, whose IAM user ID the row didn't
+// have, as one minted by an older release or imported from an older archive hasn't. An access key
+// belongs to one user, so that is the user management made.
+func (q *Queries) RecordBackupStorageKeyUserID(ctx context.Context, arg RecordBackupStorageKeyUserIDParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordBackupStorageKeyUserID,
+		arg.IamUserID,
+		arg.WorkspaceID,
+		arg.ID,
+		arg.AccessKeyID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const recordKeyInstallPass = `-- name: RecordKeyInstallPass :exec

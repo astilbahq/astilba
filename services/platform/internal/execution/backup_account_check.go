@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
-	"strings"
 	"time"
 
 	db "github.com/astilbahq/astilba/services/platform/db/generated"
@@ -238,11 +237,40 @@ type accountListing struct {
 	// gone are the extra access keys being deleted, user/id, that the check confirmed gone, by
 	// deleting them or finding them gone; its report carries those it held.
 	gone map[string]bool
+	// recreated are the listed users with the name of one of the account's rows that aren't the
+	// user management made (madeAgain). They are reported as found, with their keys in found.
+	recreated map[string]bool
+	// proven are the IAM user IDs, by name, of rows that had none, whose own access key the check
+	// found on their user.
+	proven map[string]string
+}
+
+// madeAgain says whether a listed user with the name of one of the account's rows isn't the user
+// management made, but one made again under its name, as someone holding the admin key can. IAM
+// gives each user it creates a new ID, and listing lag can only show the old one, so a row whose
+// ID management learned is compared by it, whatever the row's state. A revoked row without one,
+// minted or found by an older release, is compared by time: a user IAM still lists an hour after
+// management recorded it revoked, which listing lag can't explain, counts as made again. Without
+// an ID management can't tell it from its own user moved off the path and back, so it reports it
+// either way.
+func madeAgain(k db.AccountBackupStorageKeysRow, u awskeys.User, began time.Time) bool {
+	if k.IamUserID.Valid {
+		return k.IamUserID.String != u.ID
+	}
+	return k.State == "revoked" && k.RevokedAt != nil && k.RevokedAt.Before(began.Add(-time.Hour))
+}
+
+// inspected says whether the check looks for extra access keys on a row's listed user: any key
+// other than the row's own was never management's. A row still minting, or latched before its
+// mint finished, has no key of its own yet, and a mint may still be making one. A found user's
+// keys go with it, and the check reported them when it found it.
+func inspected(k db.AccountBackupStorageKeysRow) bool {
+	return k.Purpose != "found" && k.State != "minting" && k.AccessKeyID.Valid
 }
 
 func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccountRow) (accountListing, error) {
 	ws := account.WorkspaceID
-	l := accountListing{began: time.Now(), missing: map[string]bool{}, found: map[string][]string{}, gone: map[string]bool{}}
+	l := accountListing{began: time.Now(), missing: map[string]bool{}, found: map[string][]string{}, gone: map[string]bool{}, recreated: map[string]bool{}, proven: map[string]string{}}
 	var err error
 	if l.installed, err = s.Store.Queries.InstallationID(ctx); err != nil {
 		return l, err
@@ -277,219 +305,122 @@ func (s *Service) listAccount(ctx context.Context, account db.BackupStorageAccou
 	for _, u := range l.users {
 		listed[u.Name] = true
 	}
+	rows := map[string]db.AccountBackupStorageKeysRow{}
 	for _, k := range l.keys {
-		if k.State != "active" || !k.AccessKeyID.Valid {
+		rows[k.UserName] = k
+		if k.State != "active" || !k.AccessKeyID.Valid || listed[k.UserName] {
 			continue
 		}
-		if !listed[k.UserName] {
-			// A listing can lag a create, so only a key activated well before it began is
-			// asked about, and only IAM's answer for the user, confirmed by a second listing
-			// when IAM refuses it by name, counts. A user moved off the path seems missing too;
-			// the sweep revokes its key only once AWS no longer accepts it.
-			if l.truncated || k.ActivatedAt == nil || k.ActivatedAt.After(l.began.Add(-time.Hour)) {
-				continue
-			}
-			exists, err := s.AWS.UserExists(ctx, admin, awskeys.Path(ws.String()), k.UserName)
-			if err != nil {
-				return l, err
-			}
-			if !exists {
-				l.missing[k.UserName] = true
-			}
+		// A listing can lag a create, so only a key activated well before it began is asked
+		// about, and only IAM's answer for the user, confirmed by a second listing when IAM
+		// refuses it by name, counts. A user moved off the path seems missing too; the sweep
+		// revokes its key only once AWS no longer accepts it.
+		if l.truncated || k.ActivatedAt == nil || k.ActivatedAt.After(l.began.Add(-time.Hour)) {
 			continue
 		}
-		// Management mints one access key per user, so any other was never its own.
-		ids, ok := listedKeys[k.UserName]
-		if !ok {
-			if ids, err = s.AWS.AccessKeys(ctx, admin, k.UserName); err != nil {
-				return l, err
-			}
-		}
-		for _, other := range ids {
-			if other != k.AccessKeyID.String {
-				if err = s.deleteExtraKey(ctx, &l, account, admin, k.UserName, other); err != nil {
-					return l, err
-				}
-			}
-		}
-	}
-	// Any found user can belong to a peer, now or once its installation is added. An
-	// acknowledgement covers the keys it has, so one given another raises the alert again. A
-	// user without the boundary can't be acknowledged.
-	known := map[string]bool{}
-	for _, k := range l.keys {
-		known[k.UserName] = true
-	}
-	gone := map[string]bool{}
-	for _, u := range l.users {
-		if known[u.Name] || u.Boundary != account.Boundary {
-			continue
-		}
-		ids, ok := listedKeys[u.Name]
-		var err error
-		if !ok {
-			ids, err = s.AWS.AccessKeys(ctx, admin, u.Name)
-		}
-		if errors.Is(err, awskeys.ErrNotFound) || errors.Is(err, awskeys.ErrDenied) {
-			// A user deleted since the listing is left out, as the listing leaves out one
-			// deleted while it runs, however IAM answers for it by name.
-			exists, existsErr := s.AWS.UserExists(ctx, admin, awskeys.Path(ws.String()), u.Name)
-			if existsErr != nil {
-				return l, existsErr
-			}
-			if !exists {
-				gone[u.Name] = true
-				continue
-			}
-		}
+		exists, err := s.AWS.UserExists(ctx, admin, awskeys.Path(ws.String()), k.UserName)
 		if err != nil {
 			return l, err
 		}
-		ids = slices.Sorted(slices.Values(ids))
-		l.found[u.Name] = ids
+		if !exists {
+			l.missing[k.UserName] = true
+		}
+	}
+	// Management's own users are inspected first, so their extra keys are deleted before any
+	// found user's keys are listed. A user deleted since the listing is left out, as the listing
+	// leaves out one deleted while it runs.
+	gone := map[string]bool{}
+	again := map[string]bool{}
+	for _, u := range l.users {
+		k, known := rows[u.Name]
+		if !known {
+			continue
+		} else if madeAgain(k, u, l.began) {
+			again[u.Name] = true
+			continue
+		}
+		// Management mints one access key per user, so any other on a user it made, whatever
+		// the row's state, was never its own: a revocation that keeps failing leaves the user
+		// to whoever holds the admin key, as an active key does. The admin key can't reach a
+		// user without the boundary, whose revocation then keeps failing and raises the alert
+		// itself, so only an active key's user, which management still relies on, fails the
+		// check for it.
+		if !inspected(k) || k.State != "active" && u.Boundary != account.Boundary {
+			continue
+		}
+		ids, exists, err := s.listedUserKeys(ctx, admin, ws, u.Name, listedKeys)
+		if err != nil {
+			return l, err
+		} else if !exists {
+			gone[u.Name] = true
+			continue
+		}
+		// The row's own key on the user proves the user is the one management made.
+		if !k.IamUserID.Valid && slices.Contains(ids, k.AccessKeyID.String) {
+			l.proven[u.Name] = u.ID
+		}
+		for _, other := range ids {
+			if other == k.AccessKeyID.String {
+				continue
+			}
+			if err = s.deleteExtraKey(ctx, &l, account, admin, u.Name, other); errors.Is(err, errUserLeft) {
+				gone[u.Name] = true
+				break
+			} else if err != nil {
+				return l, err
+			}
+		}
+	}
+	for _, u := range l.users {
+		if _, known := rows[u.Name]; known && !again[u.Name] {
+			continue
+		}
+		// Any found user can belong to a peer, now or once its installation is added. An
+		// acknowledgement covers the keys it has, so one given another raises the alert again. A
+		// user without the boundary can't be acknowledged, or reached with the admin key. A user
+		// made again under one of management's names is reported with its keys too.
+		if again[u.Name] {
+			l.recreated[u.Name] = true
+		}
+		if u.Boundary != account.Boundary {
+			continue
+		}
+		ids, exists, err := s.listedUserKeys(ctx, admin, ws, u.Name, listedKeys)
+		if err != nil {
+			return l, err
+		} else if !exists {
+			gone[u.Name] = true
+			continue
+		}
+		l.found[u.Name] = slices.Sorted(slices.Values(ids))
 	}
 	l.users = slices.DeleteFunc(l.users, func(u awskeys.User) bool { return gone[u.Name] })
 	return l, nil
 }
 
-// settleDeletingKeys looks up the keys checks are deleting, by their users' names, before the
-// rest of the check: they may still work, and are few, so a check that runs out of time listing a
-// large account still deletes them first, though only a check that completes reports them. Each
-// user's keys it lists, less those it deletes, are kept in listedKeys for the rest of the check.
-func (s *Service) settleDeletingKeys(ctx context.Context, l *accountListing, account db.BackupStorageAccountRow, admin awskeys.Credential, listedKeys map[string][]string) error {
-	var revoked map[string]bool
-	unseen := map[string]bool{}
-	for _, key := range account.DeletingKeys {
-		user, id, ok := splitDeletingKey(key)
-		if !ok {
-			continue
+// listedUserKeys lists the access keys of a user the check listed, or reports it gone when it was
+// deleted since, however IAM answers for it by name. Keys settleDeletingKeys already listed, less
+// those it deleted, are taken from listedKeys.
+func (s *Service) listedUserKeys(ctx context.Context, admin awskeys.Credential, ws uuid.UUID, user string, listedKeys map[string][]string) ([]string, bool, error) {
+	if ids, ok := listedKeys[user]; ok {
+		return ids, true, nil
+	}
+	ids, err := s.AWS.AccessKeys(ctx, admin, user)
+	if errors.Is(err, awskeys.ErrNotFound) || errors.Is(err, awskeys.ErrDenied) {
+		exists, existsErr := s.AWS.UserExists(ctx, admin, awskeys.Path(ws.String()), user)
+		if existsErr != nil {
+			return nil, false, existsErr
+		} else if !exists {
+			return nil, false, nil
 		}
-		if unseen[user] {
-			l.gone[key] = revoked[user]
-			continue
-		}
-		ids, ok := listedKeys[user]
-		if !ok {
-			var err error
-			ids, err = s.AWS.AccessKeys(ctx, admin, user)
-			if errors.Is(err, awskeys.ErrDenied) {
-				// IAM may answer for a user gone from the path either way (see ErrUnlisted); a
-				// refusal for one it still lists fails the check. A key is being deleted only
-				// on a user management minted, whose revocation is recorded once it deleted the
-				// user's keys, found the user gone, or, for one IAM refuses by name and doesn't
-				// list, found management's own key no longer accepted (settleUnlisted): the
-				// user is gone, or someone with wider rights than the admin key's took it over,
-				// who can make keys no check sees. Until then, as for a user moved off the path,
-				// which keeps its keys, the key stays shown.
-				exists, existsErr := s.AWS.UserExists(ctx, admin, awskeys.Path(account.WorkspaceID.String()), user)
-				if existsErr != nil {
-					return existsErr
-				}
-				if !exists {
-					if revoked == nil {
-						if revoked, err = s.revokedUsers(ctx, account); err != nil {
-							return err
-						}
-					}
-					unseen[user] = true
-					l.gone[key] = revoked[user]
-					continue
-				}
-			}
-			if errors.Is(err, awskeys.ErrNotFound) {
-				l.gone[key] = true
-				continue
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if slices.Contains(ids, id) {
-			if err := s.deleteExtraKey(ctx, l, account, admin, user, id); err != nil {
-				return err
-			}
-			ids = slices.DeleteFunc(slices.Clone(ids), func(other string) bool { return other == id })
-		}
-		l.gone[key] = true
-		listedKeys[user] = ids
 	}
-	return nil
-}
-
-// revokedUsers are the account's users whose keys management recorded revoked.
-func (s *Service) revokedUsers(ctx context.Context, account db.BackupStorageAccountRow) (map[string]bool, error) {
-	keys, err := s.Store.Queries.AccountBackupStorageKeys(ctx, db.AccountBackupStorageKeysParams{WorkspaceID: account.WorkspaceID, AccountID: account.ID})
-	revoked := map[string]bool{}
-	for _, k := range keys {
-		revoked[k.UserName] = k.State == "revoked"
-	}
-	return revoked, err
-}
-
-// deleteExtraKey deletes an access key management never made on one of its users. It is counted
-// first, so the deletion is shown even if nothing can be written once it is made, until a check
-// confirms the key gone; one whose deletion fails, and so may have been made, stays counted, and
-// a later check confirms it gone or deletes it. One AWS refused is taken back, as the key is still
-// there.
-func (s *Service) deleteExtraKey(ctx context.Context, l *accountListing, account db.BackupStorageAccountRow, admin awskeys.Credential, user, id string) error {
-	key := deletingKey(user, id)
-	if err := s.countDeletedKey(ctx, account, user, key, true); err != nil {
-		return err
-	}
-	if err := s.AWS.DeleteAccessKey(ctx, admin, user, id); err != nil {
-		if refused(err) {
-			err = errors.Join(err, s.countDeletedKey(ctx, account, user, key, false))
-		}
-		return err
-	}
-	l.gone[key] = true
-	return nil
-}
-
-// deletingKey is how a key being deleted is kept: its user's name, which IAM doesn't let hold a
-// slash, and its id.
-func deletingKey(user, id string) string { return user + "/" + id }
-
-func splitDeletingKey(key string) (user, id string, ok bool) {
-	i := strings.LastIndexByte(key, '/')
-	return key[:max(i, 0)], key[i+1:], i > 0 && i < len(key)-1
-}
-
-// countDeletedKey counts an extra access key, user/id, the check is about to delete, so it is
-// shown until a check confirms it gone, whether or not this check reports, or takes back one AWS
-// refused to delete (counted false). It is written even once the check's time is up, and needs
-// no workspace lock: the account's row lock orders it with a report (see
-// CountBackupStorageAccountDeletedKey). A count that can't be written fails the check in
-// management, before the key is deleted; a refusal that can't be taken back leaves the key
-// counted, and the log names its user.
-func (s *Service) countDeletedKey(ctx context.Context, account db.BackupStorageAccountRow, user, key string, counted bool) error {
-	count, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRecord)
-	defer cancel()
-	var err error
-	if counted {
-		err = s.Store.Queries.CountBackupStorageAccountDeletedKey(count, db.CountBackupStorageAccountDeletedKeyParams{WorkspaceID: account.WorkspaceID, ID: account.ID, Key: key})
-	} else {
-		err = s.Store.Queries.UncountBackupStorageAccountDeletedKey(count, db.UncountBackupStorageAccountDeletedKeyParams{WorkspaceID: account.WorkspaceID, ID: account.ID, Key: key})
-	}
-	if err == nil {
-		return nil
-	}
-	slog.Error("backup account check couldn't count an access key it deletes", "workspace", account.WorkspaceID, "account", account.ID, "user", user, "counted", counted, diagnostic.Failure(err))
-	return errors.Join(errAccountCount, err)
-}
-
-// errAccountCount marks a failure to count a deleted key, which is management's, whatever error
-// the database gave (see providerFailure).
-var errAccountCount = errors.New("counting a deleted access key")
-
-// refused is an AWS answer that it didn't make a call, rather than a failure to answer.
-func refused(err error) bool {
-	return errors.Is(err, awskeys.ErrCredential) || errors.Is(err, awskeys.ErrDenied)
+	return ids, err == nil, err
 }
 
 // settleAccount records what a listing found, in the account's workspace's turn, and returns the
-// report: found users, latching those this installation's revoked servers held, known keys IAM no
-// longer has or still has, and the extra access keys it confirmed deleted.
+// report: found users, latching those this installation's revoked servers held and those made
+// again under management's names, known keys IAM no longer has or still has, the IAM user IDs
+// proven for rows that had none, and the extra access keys it confirmed deleted.
 func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.BackupStorageAccountRow, l accountListing, deleted int) (accountReport, error) {
 	ws, q := account.WorkspaceID, db.New(tx)
 	report := accountReport{Found: []api.BackupStorageFoundUser{}, ExtraKeysDeleted: deleted, Alert: deleted > 0}
@@ -514,8 +445,15 @@ func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.Backu
 	}
 	latched := false
 	for _, u := range l.users {
-		if k, ok := known[u.Name]; ok {
-			// A user recorded revoked over an hour ago that IAM still lists is revoked again.
+		k, ok := known[u.Name]
+		if ok && !l.recreated[u.Name] {
+			if id, proven := l.proven[u.Name]; proven {
+				if _, err := q.RecordBackupStorageKeyUserID(ctx, db.RecordBackupStorageKeyUserIDParams{WorkspaceID: ws, ID: k.ID, IamUserID: iamUserID(id), AccessKeyID: k.AccessKeyID.String}); err != nil {
+					return report, err
+				}
+			}
+			// A user recorded revoked over an hour ago that IAM still lists is revoked again: the
+			// user management made, moved off the path and back.
 			if k.State == "revoked" && k.RevokedAt != nil && k.RevokedAt.Before(l.began.Add(-time.Hour)) {
 				n, err := q.RelatchRevokedBackupStorageKey(ctx, db.RelatchRevokedBackupStorageKeyParams{WorkspaceID: ws, ID: k.ID})
 				if err != nil {
@@ -531,6 +469,22 @@ func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.Backu
 		}
 		found.Peer = isPeer(found.InstallationId, account.Peers)
 		switch {
+		case ok:
+			// A user made again under one of management's names is revoked without asking,
+			// whatever its tags say, as management's own user would have been: a key management
+			// holds on it would be dead, its user deleted. Whoever made it holds the admin key.
+			found.Recreated, found.Revoking, report.Alert = true, true, true
+			var err error
+			switch k.State {
+			case "active":
+				_, err = q.LatchBackupStorageKey(ctx, db.LatchBackupStorageKeyParams{WorkspaceID: ws, ID: k.ID, LastError: fixedText("user_replaced")})
+			case "revoked":
+				_, err = q.RelatchRevokedBackupStorageKey(ctx, db.RelatchRevokedBackupStorageKeyParams{WorkspaceID: ws, ID: k.ID})
+			}
+			if err != nil {
+				return report, err
+			}
+			latched = true
 		case !found.Bounded:
 			// A user without the boundary isn't confined to backups, whatever its tags say.
 			report.Alert = true
@@ -539,7 +493,7 @@ func (s *Service) settleAccount(ctx context.Context, tx pgx.Tx, account db.Backu
 			if err != nil {
 				return report, err
 			}
-			if _, err = q.InsertFoundBackupStorageKey(ctx, db.InsertFoundBackupStorageKeyParams{ID: uuid.New(), WorkspaceID: ws, AccountID: account.ID, UserName: u.Name, FoundTags: tags}); err != nil {
+			if _, err = q.InsertFoundBackupStorageKey(ctx, db.InsertFoundBackupStorageKeyParams{ID: uuid.New(), WorkspaceID: ws, AccountID: account.ID, UserName: u.Name, FoundTags: tags, IamUserID: iamUserID(u.ID)}); err != nil {
 				return report, err
 			}
 			found.Revoking, latched = true, true

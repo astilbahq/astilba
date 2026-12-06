@@ -58,6 +58,10 @@ func providerError(err error) error {
 // recorded or shown.
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, errAccountCount):
+		// A revocation that couldn't count the keys it was about to delete deleted none. A check
+		// that couldn't fails in management, which it records as accountCheckManagement.
+		return "count_failed"
 	case errors.Is(err, awskeys.ErrCredential):
 		return "credential_refused"
 	case errors.Is(err, awskeys.ErrDenied):
@@ -500,7 +504,7 @@ func (s *Service) RevokeFoundBackupStorageUser(ctx context.Context, p store.Prin
 		tags, _ := stablejson.Marshal(map[string]string{"astilba:installation": report.Found[j].InstallationId, "astilba:server": report.Found[j].ServerId})
 		// A user management already holds a row for, such as one a revocation already latched,
 		// isn't revoked again, so the audit never names a row that doesn't exist.
-		if n, err := q.InsertFoundBackupStorageKey(ctx, db.InsertFoundBackupStorageKeyParams{ID: key, WorkspaceID: ws, AccountID: account, UserName: user, FoundTags: tags}); err != nil {
+		if n, err := q.InsertFoundBackupStorageKey(ctx, db.InsertFoundBackupStorageKeyParams{ID: key, WorkspaceID: ws, AccountID: account, UserName: user, FoundTags: tags, IamUserID: iamUserID(report.Found[j].UserId)}); err != nil {
 			return err
 		} else if n == 0 {
 			return errFoundKnown

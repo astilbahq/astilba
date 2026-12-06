@@ -79,9 +79,9 @@ var version5Tables = func() []table {
 // server's backup snapshots onto another server; version 17 added each restore's latest discard;
 // version 19 added the server each backup destination is bound to; version 21 added managed backup
 // storage accounts and the keys management minted with them; version 24 added each storage
-// account's key rotation. Versions 10, 12, 14, 16, 18, 20, 22, 23 and 25 are recovery bases, so
-// the next export version is 26.
-const ArchiveVersion = 24
+// account's key rotation; version 26 added the IAM user ID of each managed key's user. Versions
+// 10, 12, 14, 16, 18, 20, 22, 23, 25 and 27 are recovery bases, so the next export version is 28.
+const ArchiveVersion = 26
 
 var version7Tables = func() []table {
 	out := append([]table{}, version5Tables...)
@@ -206,11 +206,23 @@ var version21Tables = func() []table {
 
 // Version 24 carries how old each storage account lets its managed destinations' keys grow before
 // management replaces them. Versions 22 and 23 are recovery bases.
-var tables = func() []table {
+var version24Tables = func() []table {
 	out := append([]table{}, version21Tables...)
 	for i := range out {
 		if out[i].Name == "backup_storage_accounts" {
 			out[i].Columns += ",key_rotation_days"
+		}
+	}
+	return out
+}()
+
+// Version 26 carries the IAM user ID of each managed key's user, so the account check tells a
+// user made again under a key's name from the one management made. Version 25 is a recovery base.
+var tables = func() []table {
+	out := append([]table{}, version24Tables...)
+	for i := range out {
+		if out[i].Name == "backup_storage_keys" {
+			out[i].Columns += ",iam_user_id"
 		}
 	}
 	return out

@@ -288,6 +288,7 @@ type BackupStorageKey struct {
 	EncryptedSecret  []byte      `json:"encrypted_secret"`
 	CreatedAt        time.Time   `json:"created_at"`
 	ListsInstalls    pgtype.Bool `json:"lists_installs"`
+	IamUserID        pgtype.Text `json:"iam_user_id"`
 }
 
 type BuildArtifact struct {
