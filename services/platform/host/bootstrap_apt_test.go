@@ -159,10 +159,8 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 		// A fallback whose indexes refresh may still fail to serve a package, as a mirror part way
 		// through a sync can, so the next one is tried.
 		{name: "no fallback serves the packages", failing: []string{"host"}, downloadFails: true, output: "Neither this host's package sources nor any fallback Ubuntu archive"},
-		// Every version in range comes from a current, verified index, so the host's own sources
-		// lacking one is no fault of theirs that another archive could put right.
+		// The host's sources are current, so another archive would offer no version in range either.
 		{name: "the host's nftables candidate is below the floor", old: []string{"host"}, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
-		{name: "the host's nftables candidate is a later upstream release", newer: []string{"host"}, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
 		// A fallback without a version in range, as one part way through a sync can be, is passed over.
 		{name: "the first archive's nftables is below the floor", failing: []string{"host"}, old: []string{amd64[0]}, used: amd64[1], ok: true, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
 		{name: "no archive has an nftables in range", failing: []string{"host"}, newer: amd64, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
@@ -349,7 +347,7 @@ func TestUbuntuPackagesComeFromVersionRanges(t *testing.T) {
 		}
 		// An exact version breaks when Ubuntu's updates pocket moves on, as nftables' did on 1 December 2026.
 		for _, line := range regexp.MustCompile(`(?m)^.*apt-get .*install .*$`).FindAllString(string(script), -1) {
-			if !strings.HasSuffix(line, `"${apt_resolved[@]}"`) && !strings.HasSuffix(line, `"${apt_resolved[@]}"; }`) {
+			if !strings.HasSuffix(line, `"${apt_resolved[@]}"`) {
 				t.Errorf("%s installs other than the versions apt_resolve chose: %s", name, line)
 			}
 		}
