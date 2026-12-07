@@ -218,7 +218,7 @@ func (w *submissionWorker) Work(ctx context.Context, job *river.Job[submissionAr
 	}
 	err := s.attemptSubmission(ctx, job)
 	if settlesSubmission(err, job.Attempt) {
-		settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		settle, cancel := detachedFor(ctx, recordTimeout)
 		defer cancel()
 		return errors.Join(err, s.settleSubmission(settle, job.Args.Workspace, job.Args.ID))
 	}
@@ -249,7 +249,7 @@ func (s *Service) attemptSubmission(ctx context.Context, job *river.Job[submissi
 	submitCtx, cancel := context.WithDeadline(ctx, deadline.Add(-recordTimeout))
 	result, err := work.provider.Submit(submitCtx, work.submission)
 	cancel()
-	record, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	record, cancel := detachedFor(ctx, recordTimeout)
 	defer cancel()
 	return s.finishSubmission(record, job, result, err)
 }
