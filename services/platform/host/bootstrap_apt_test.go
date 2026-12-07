@@ -27,6 +27,10 @@ import (
 //     "backports-resolute" for one that serves another release; "stale-mirror", a second Ubuntu
 //     repository whose security index is a month old; "release-file", a noble with a Release
 //     file rather than an InRelease.
+//
+// Installed as apt-cache, its policy gives apt's candidate for nftables: 1.0.9-1ubuntu0.2, from
+// noble-updates; noble's 1.0.9-1build1, below the floor, from sources in OLD; and a later upstream
+// release from sources in NEWER.
 const fakeAptGet = `#!/usr/bin/env bash
 source=host
 for argument in "$@"; do
@@ -46,6 +50,14 @@ extra() { [[ $source == host ]] && listed "$EXTRAS" "$1"; }
 index() { echo "$1 $2 $3 $4 ${lists}/$5_dists_$2_main_binary-amd64_Packages.lz4 main/binary-amd64/Packages $6"; }
 release() { printf 'Origin: Ubuntu\nDate: %s\n' "$3" > "$lists/$1_dists_$2_${4:-InRelease}"; }
 printf '%s %s %s\n' "$source" "$seeded" "$*" >> "$LOG"
+if [[ ${0##*/} == apt-cache ]]; then
+  [[ " $* " == *" policy nftables " ]] || exit 100
+  candidate=1.0.9-1ubuntu0.2
+  ! listed "$OLD" "$source" || candidate=1.0.9-1build1
+  ! listed "$NEWER" "$source" || candidate=1.0.10-1
+  printf 'nftables:\n  Installed: (none)\n  Candidate: %s\n  Version table:\n' "$candidate"
+  exit 0
+fi
 case " $* " in
   *" indextargets "*)
     for release in noble noble-updates noble-security; do
@@ -83,7 +95,7 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 	script := string(Bootstrap())
 	die := regexp.MustCompile(`(?m)^die\(\) .*$`).FindString(script)
 	apt := regexp.MustCompile(`(?ms)^ubuntu_keyring=.*?^apt_download\(\) \{.*?^\}$`).FindString(script)
-	install := regexp.MustCompile(`(?m)^ +(DEBIAN_FRONTEND=noninteractive apt-get "\$\{apt_options\[@\]\}" .*install .*"\$\{apt_packages\[@\]\}")$`).FindStringSubmatch(script)
+	install := regexp.MustCompile(`(?m)^ +(DEBIAN_FRONTEND=noninteractive apt-get "\$\{apt_options\[@\]\}" .*install .*"\$\{apt_resolved\[@\]\}")$`).FindStringSubmatch(script)
 	archives := regexp.MustCompile(`(?m)^ +fallback_archives=\(([^)]*)\) ;;$`).FindAllStringSubmatch(script, -1)
 	if die == "" || apt == "" || install == nil || len(archives) != 2 {
 		t.Fatal("the bootstrap no longer defines die, its apt functions, the runtime install and a fallback list per architecture")
@@ -103,6 +115,8 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 		stale         []string // Sources whose security index is a month old.
 		prePocket     []string // Sources that replay a pre-release noble.
 		dead          []string // Sources whose indexes are current but which no longer answer.
+		old           []string // Sources whose nftables candidate is below the floor.
+		newer         []string // Sources whose nftables candidate is a later upstream release.
 		extras        []string // What else the host's sources hold; see fakeAptGet.
 		hostOnly      bool     // The operator gave --use-host-package-sources.
 		absent        string   // Output that must not appear.
@@ -145,6 +159,11 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 		// A fallback whose indexes refresh may still fail to serve a package, as a mirror part way
 		// through a sync can, so the next one is tried.
 		{name: "no fallback serves the packages", failing: []string{"host"}, downloadFails: true, output: "Neither this host's package sources nor any fallback Ubuntu archive"},
+		// The host's sources are current, so another archive would offer no version in range either.
+		{name: "the host's nftables candidate is below the floor", old: []string{"host"}, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
+		// A fallback without a version in range, as one part way through a sync can be, is passed over.
+		{name: "the first archive's nftables is below the floor", failing: []string{"host"}, old: []string{amd64[0]}, used: amd64[1], ok: true, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
+		{name: "no archive has an nftables in range", failing: []string{"host"}, newer: amd64, output: "but a version at or above 1.0.9-1ubuntu0.1 and below 1.0.10~ is needed."},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -154,8 +173,10 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(filepath.Join(bin, "apt-get"), []byte(fakeAptGet), 0o700); err != nil {
-				t.Fatal(err)
+			for _, name := range []string{"apt-get", "apt-cache"} {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(fakeAptGet), 0o700); err != nil {
+					t.Fatal(err)
+				}
 			}
 			keyring := filepath.Join(dir, "ubuntu-archive-keyring.gpg")
 			if err := os.WriteFile(keyring, []byte("key"), 0o600); err != nil {
@@ -177,6 +198,8 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 				"((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404)) || exit 77",
 				// Production runs GNU date, which reads the dates in release files.
 				"date --date @0 >/dev/null 2>&1 || exit 77",
+				// dpkg itself orders package versions.
+				"command -v dpkg >/dev/null || exit 77",
 				die, apt,
 				// Without root, apt's own user can't be given its directories, and macOS has no timeout.
 				`install() { local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; command install "${a[@]}"; }`,
@@ -187,7 +210,7 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 				"host_lists=" + lists,
 				`trap 'rm -rf ${apt_root:+"$apt_root"}' EXIT`,
 				"host_sources_only=" + map[bool]string{true: "true", false: "false"}[test.hostOnly],
-				`apt_packages=(/tmp/docker.deb nftables=1.0.9-1ubuntu0.1)`,
+				`apt_packages=(/tmp/docker.deb "$ubuntu_nftables")`,
 				`apt_download "${apt_packages[@]}"`,
 				install[1],
 			}, "\n")
@@ -198,10 +221,10 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 				return ""
 			}
 			cmd := exec.Command("bash", "-c", harness)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "LOG="+log, "SAVED="+saved, "FAILING="+strings.Join(test.failing, " "), "PARTIAL="+strings.Join(test.partial, " "), "SUBSTITUTED="+strings.Join(test.substituted, " "), "STALE="+strings.Join(test.stale, " "), "PREPOCKET="+strings.Join(test.prePocket, " "), "DEAD="+strings.Join(test.dead, " "), "EXTRAS="+strings.Join(test.extras, " "), "DOWNLOAD_FAILS="+flag(test.downloadFails), "NOTHING_NEEDED="+flag(test.nothingNeeded))
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "LOG="+log, "SAVED="+saved, "FAILING="+strings.Join(test.failing, " "), "PARTIAL="+strings.Join(test.partial, " "), "SUBSTITUTED="+strings.Join(test.substituted, " "), "STALE="+strings.Join(test.stale, " "), "PREPOCKET="+strings.Join(test.prePocket, " "), "DEAD="+strings.Join(test.dead, " "), "OLD="+strings.Join(test.old, " "), "NEWER="+strings.Join(test.newer, " "), "EXTRAS="+strings.Join(test.extras, " "), "DOWNLOAD_FAILS="+flag(test.downloadFails), "NOTHING_NEEDED="+flag(test.nothingNeeded))
 			out, err := cmd.CombinedOutput()
 			if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 77 {
-				t.Skip("needs bash 4.4 or later and GNU date, as production has")
+				t.Skip("needs bash 4.4 or later, GNU date and dpkg, as production has")
 			}
 			if test.absent != "" && bytes.Contains(out, []byte(test.absent)) {
 				t.Fatalf("output names %q:\n%s", test.absent, out)
@@ -256,9 +279,17 @@ func TestBootstrapTriesPinnedArchivesOnlyWhenHostSourcesFail(t *testing.T) {
 			if !test.ok {
 				return
 			}
+			// apt's candidate, once checked against the range, is downloaded and then installed by
+			// that exact version.
+			const chosen = " --yes --no-remove --no-install-recommends /tmp/docker.deb nftables=1.0.9-1ubuntu0.2"
 			last := calls[len(calls)-1]
-			if source, _, _ := strings.Cut(last, " "); source != cmp.Or(test.used, "host") || !strings.HasSuffix(last, " install --yes --no-remove --no-install-recommends /tmp/docker.deb nftables=1.0.9-1ubuntu0.1") {
-				t.Fatalf("installed with %q, want the sources the download used (%q)", last, test.used)
+			if source, _, _ := strings.Cut(last, " "); source != cmp.Or(test.used, "host") || !strings.HasSuffix(last, " install"+chosen) {
+				t.Fatalf("installed with %q, want nftables=1.0.9-1ubuntu0.2 from the sources the download used (%q)", last, test.used)
+			}
+			if !test.nothingNeeded {
+				if download := calls[len(calls)-2]; !strings.HasSuffix(download, " install --download-only"+chosen) {
+					t.Fatalf("downloaded with %q, want the version the install uses", download)
+				}
 			}
 			if test.used == "" {
 				if bytes.Contains(out, []byte("Trying")) {
@@ -294,5 +325,109 @@ func TestBootstrapHostSourcesOnlyComesFromTheCommandLine(t *testing.T) {
 	sets := regexp.MustCompile(`(?m)^.*host_sources_only=true.*$`).FindAllString(string(Bootstrap()), -1)
 	if len(sets) != 1 || strings.TrimSpace(sets[0]) != "--use-host-package-sources) host_sources_only=true; shift ;;" {
 		t.Fatalf("host_sources_only is set by %q, not only by its command-line option", sets)
+	}
+}
+
+// Every host script chooses its Ubuntu package versions with apt_resolve: the served scripts carry
+// it inline, so an operator inspects a single file, and the CI-only script reads it from beside it.
+func TestUbuntuPackagesComeFromVersionRanges(t *testing.T) {
+	ci, err := os.ReadFile("network-test-tools.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(ci, []byte(`source "$(dirname -- "${BASH_SOURCE[0]}")/ubuntu-packages.sh"`)) {
+		t.Error("network-test-tools.sh doesn't read ubuntu-packages.sh")
+	}
+	for name, script := range map[string][]byte{"bootstrap.sh.tmpl": Bootstrap(), "network-tools.sh": NetworkPreparation(), "network-test-tools.sh": ci} {
+		if bytes.Contains(script, []byte("__ASTILBA_")) {
+			t.Errorf("%s has a placeholder left", name)
+		}
+		if name != "network-test-tools.sh" && !bytes.Contains(script, []byte(strings.TrimSpace(ubuntuPackages))) {
+			t.Errorf("%s doesn't carry ubuntu-packages.sh inline", name)
+		}
+		// An exact version breaks when Ubuntu's updates pocket moves on, as nftables' did on 1 December 2026.
+		for _, line := range regexp.MustCompile(`(?m)^.*apt-get .*install .*$`).FindAllString(string(script), -1) {
+			if !strings.HasSuffix(line, `"${apt_resolved[@]}"`) {
+				t.Errorf("%s installs other than the versions apt_resolve chose: %s", name, line)
+			}
+		}
+	}
+	if !bytes.Contains(NetworkPreparation(), []byte(`apt_resolve "$ubuntu_wireguard_tools" "$ubuntu_nftables" ||`)) || !bytes.Contains(ci, []byte(`apt_resolve "$ubuntu_wireguard_tools" "$ubuntu_nftables"`)) {
+		t.Error("the network scripts no longer choose WireGuard's and nftables' versions")
+	}
+}
+
+// apt_resolve takes apt's own candidate, so the host's pinning applies, and refuses one outside
+// the package's range, as dpkg orders versions, naming the range.
+func TestAptResolveTakesAptsCandidateWithinRange(t *testing.T) {
+	refused := func(name, candidate, floor, ceiling string) string {
+		return "apt would install " + name + " " + candidate + ", but a version at or above " + floor + " and below " + ceiling + " is needed.\n"
+	}
+	nftables := func(candidate string) string {
+		return refused("nftables", candidate, "1.0.9-1ubuntu0.1", "1.0.10~")
+	}
+	policy := func(name, installed, candidate string) string {
+		return name + ":\n  Installed: " + installed + "\n  Candidate: " + candidate + "\n  Version table:\n"
+	}
+	for _, test := range []struct {
+		name   string
+		args   string
+		policy string // What apt-cache policy prints for each package, in order, or "fail".
+		want   string // The arguments apt_resolve chose, one per line, or the error it printed.
+		ok     bool
+	}{
+		// To dpkg 1.0.9 is below 1.0.10~, although it sorts after it as text.
+		{name: "a newer version in range", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1ubuntu0.10"), want: "nftables=1.0.9-1ubuntu0.10\n", ok: true},
+		{name: "the floor itself", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1ubuntu0.1"), want: "nftables=1.0.9-1ubuntu0.1\n", ok: true},
+		{name: "below the floor", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.9-1build1"), want: nftables("1.0.9-1build1")},
+		{name: "a later upstream release", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.10-1"), want: nftables("1.0.10-1")},
+		{name: "a later upstream release's pre-release", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1.0.10~rc1-1"), want: nftables("1.0.10~rc1-1")},
+		{name: "an epoch", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "1:1.0.9-1ubuntu0.2"), want: nftables("1:1.0.9-1ubuntu0.2")},
+		{name: "no candidate", args: `"$ubuntu_nftables"`, policy: policy("nftables", "(none)", "(none)"), want: nftables("(none)")},
+		{name: "an unknown package", args: `"$ubuntu_nftables"`, want: nftables("(none)")},
+		{name: "WireGuard and nftables, with a local package passed through", args: `/tmp/docker.deb "$ubuntu_wireguard_tools" "$ubuntu_nftables"`, policy: policy("wireguard-tools", "(none)", "1.0.20210914-1ubuntu5") + "|" + policy("nftables", "(none)", "1.0.9-1ubuntu0.2"), want: "/tmp/docker.deb\nwireguard-tools=1.0.20210914-1ubuntu5\nnftables=1.0.9-1ubuntu0.2\n", ok: true},
+		{name: "WireGuard below its floor", args: `"$ubuntu_wireguard_tools"`, policy: policy("wireguard-tools", "(none)", "1.0.20210914-1ubuntu3"), want: refused("wireguard-tools", "1.0.20210914-1ubuntu3", "1.0.20210914-1ubuntu4", "1.0.20210915~")},
+		{name: "WireGuard's next upstream release", args: `"$ubuntu_wireguard_tools"`, policy: policy("wireguard-tools", "(none)", "1.0.20250521-1"), want: refused("wireguard-tools", "1.0.20250521-1", "1.0.20210914-1ubuntu4", "1.0.20210915~")},
+		{name: "apt-cache fails", args: `"$ubuntu_nftables"`, policy: "fail"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bin := t.TempDir()
+			// Prints the next of POLICY's |-separated answers on each call, and checks that apt's
+			// field names come untranslated.
+			fake := `#!/usr/bin/env bash
+[[ $1 == policy && $LC_ALL == C && $POLICY != fail ]] || exit 100
+IFS='|' read -r -d '' -a answers < <(printf '%s' "$POLICY")
+calls=$(cat "$COUNT" 2>/dev/null || echo 0)
+printf '%s' "${answers[calls]:-}"
+echo $((calls + 1)) > "$COUNT"
+`
+			if err := os.WriteFile(filepath.Join(bin, "apt-cache"), []byte(fake), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			harness := strings.Join([]string{
+				"set -euo pipefail",
+				"((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404)) || exit 77",
+				"command -v dpkg >/dev/null || exit 77",
+				"apt_options=()",
+				ubuntuPackages,
+				"apt_resolve " + test.args,
+				`printf '%s\n' "${apt_resolved[@]}"`,
+			}, "\n")
+			cmd := exec.Command("bash", "-c", harness)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "POLICY="+test.policy, "COUNT="+filepath.Join(bin, "count"), "LC_ALL=C.UTF-8")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 77 {
+				t.Skip("needs bash 4.4 or later and dpkg, as production has")
+			}
+			got := stdout.String()
+			if !test.ok {
+				got = stderr.String()
+			}
+			if (err == nil) != test.ok || got != test.want {
+				t.Fatalf("apt_resolve ok=%v, want %v, printed %q, want %q; stderr %q", err == nil, test.ok, got, test.want, stderr.String())
+			}
+		})
 	}
 }
