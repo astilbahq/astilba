@@ -92,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [a-to-b, c-to-k, l-to-p, q-to-r, s-to-z, operations, crosshost, preview, network, revoked-host]
+        lane: [a, b, c, d-to-l, m-to-o, p, q-to-r, s-to-z, operations, automation, crosshost, preview, network, revoked-host, revoked-primary, managed-keys, account-checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -113,8 +113,8 @@ jobs:
             busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
             traefik:v3.7.19@sha256:aa942a00bce033c909bf1f7e861d93761be4b31a035f10d2410d33e38a8f41cf
       - name: Pull the pinned Gitea and OpenBao images
-        # Only the operations lane runs the tests against a real Gitea and a real OpenBao.
-        if: matrix.lane == 'operations'
+        # Only the automation lane runs the tests against a real Gitea and a real OpenBao.
+        if: matrix.lane == 'automation'
         uses: ./.github/actions/pull-images
         with:
           images: |

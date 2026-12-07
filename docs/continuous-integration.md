@@ -15,7 +15,7 @@ check is a final `always()` gate, so it is reported on every run.
 | `git-providers.yml`        | Git provider verification        | GitLab/Gitea and source-preserving Compose edits                                                                                  |
 | `ci.yml`                   | Native verification              | Selected amd64 and arm64 host suites: fresh bootstrap, Docker, builds, PostgreSQL restore, systemd agent, deployment and recovery |
 | `canvas.yml`               | Canvas browser verification      | Type/lint/build, domain tests and Chromium/WebKit journeys                                                                        |
-| `application.yml`          | Application verification         | `make verify-app-build` and ten parallel Go race lanes, image smoke test, corresponding-source archive and selected vulnerability scan                             |
+| `application.yml`          | Application verification         | `make verify-app-build` and seventeen parallel Go race lanes, image smoke test, corresponding-source archive and selected vulnerability scan                             |
 | `application-browsers.yml` | Application browser verification | Every Chromium/WebKit dashboard journey against a real API/PostgreSQL fixture                                                     |
 | `workshop.yml`             | Workshop verification            | Standalone Storybook scenarios and accessibility audits in both browsers                                                          |
 
@@ -222,16 +222,22 @@ bootstraps. Native verification remains the required check.
 
 ## Application Go verification
 
-Application verification runs eleven jobs in parallel: `make verify-app-build`
+Application verification runs eighteen jobs in parallel: `make verify-app-build`
 (application checks, agent/CLI and dashboard builds and packaging, followed by
-the image smoke test and source archive) and ten Go race lanes. Five family lanes
-take named groups of tests: `crosshost` for the coordinated placement journey,
+the image smoke test and source archive) and seventeen Go race lanes. Nine family
+lanes take named groups of tests: `crosshost` for the coordinated placement journey,
 `preview` for preview checkpoint recovery, `network` for the private network
 generation tests named by `APP_NETWORK_TESTS`, `revoked-host` for moving off a
-revoked server (`APP_REVOKED_HOST_TESTS`) and `operations` for tests named by
-`APP_OPERATIONS_TESTS`. Five name lanes split every other test by the letter after
-`Test`: `a-to-b`, `c-to-k`, `l-to-p`, `q-to-r` and `s-to-z`, which also takes any
-name outside those letters.
+revoked server (`APP_REVOKED_HOST_TESTS`), `revoked-primary` for replacing a revoked
+primary and restoring what a lost server held (`APP_REVOKED_PRIMARY_TESTS`),
+`managed-keys` for managed AWS keys (`APP_MANAGED_KEY_TESTS`), `account-checks` for
+managed AWS account checks and the jobs owners ask to run now
+(`APP_ACCOUNT_CHECK_TESTS`), and `operations` and
+`automation` for tests whose names have one of the prefixes in
+`APP_OPERATIONS_TESTS` and `APP_AUTOMATION_TESTS`. The automation lane alone runs
+the tests against a real Gitea and a real OpenBao. Eight name lanes split every
+other test by the letter after `Test`: `a`, `b`, `c`, `d-to-l`, `m-to-o`, `p`,
+`q-to-r` and `s-to-z`, which also takes any name outside those letters.
 Each retains race detection, uncached execution and a fifteen-minute process
 timeout, and any failure fails the Application verification gate. Locally,
 `make verify-app-core` runs the build target and then the lanes concurrently.
@@ -247,13 +253,15 @@ coordinated placement; both are isolated from the remaining tests.
 
 The Makefile selects tests by name. `-run` reaches only the packages on its own
 command line, while `s-to-z` applies its `-skip` to every package, so a name it
-skips must be selected in that package too; `operations` and the other name lanes
-run against `./...` for that reason. `make check-ci` runs `scripts/app-lanes.mjs`,
+skips must be selected in that package too; the name lanes, `operations` and
+`automation` run against `./...` for that reason. `make check-ci` runs `scripts/app-lanes.mjs`,
 which fails when a test in the platform module is selected by no lane or by more than
 one, when a selection matches no test, when `verify-app-core` and the workflow's
 matrix differ from the lanes, or when a lane named for letters runs a name outside
 them. A new test needs no lane change: it lands in a name lane by its name's first
-letter, or in `operations` if its name has one of that lane's prefixes.
+letter, or in `operations` or `automation` if its name has one of that lane's
+prefixes. A family named test by test takes only the tests it lists, so a new test in
+one of its files lands in a name lane until it is added there.
 
 The lanes run `go test -v`, so the job log has each test's time, in `--- PASS`
 lines. One commit's package time has differed by 28% between hosted runners, so a
