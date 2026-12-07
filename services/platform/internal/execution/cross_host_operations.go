@@ -236,6 +236,14 @@ func (s *Service) coordinate(ctx context.Context, tx pgx.Tx, keys *passKeys, job
 			units = p.ActiveUnits()
 		}
 		descriptor, err := s.createRecoveryBase(ctx, tx, keys, ws, c, p, units)
+		if errors.Is(err, errRecoveryRefit) {
+			// The base didn't fit. What this pass measured is kept, and the next pass seals a
+			// shorter window.
+			if err = tx.Commit(ctx); err != nil {
+				return err
+			}
+			return river.JobSnooze(2 * time.Second)
+		}
 		if errors.Is(err, portability.ErrArchive) || errors.Is(err, errRecoverySize) {
 			if command.Maintenance == nil {
 				if err := s.retireCrossHostGrants(ctx, tx, ws, p, true); err != nil {

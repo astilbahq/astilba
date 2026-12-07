@@ -399,7 +399,7 @@ func recoveryWindowStart(ctx context.Context, tx pgx.Tx, ws uuid.UUID, start tim
 
 // recoveryLedger reads each carried environment's floor and its applied history from it.
 // identities holds command identities already computed, by operation, and gains the ones it
-// computes, so a base sealed again reads each command once.
+// computes, so a capture that narrows its window reads each command once.
 func recoveryLedger(ctx context.Context, tx pgx.Tx, ws uuid.UUID, start time.Time, identities map[uuid.UUID]string) ([]RecoveryEnvironment, []AppliedEntry, error) {
 	environments := []RecoveryEnvironment{}
 	rows, err := tx.Query(ctx, recoveryFloors, pgx.QueryExecModeDescribeExec, ws, start)

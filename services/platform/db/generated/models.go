@@ -375,6 +375,7 @@ type CrossHostOperation struct {
 	PlanID        uuid.UUID `json:"plan_id"`
 	Phase         string    `json:"phase"`
 	Receipts      []byte    `json:"receipts"`
+	RecoveryFit   []byte    `json:"recovery_fit"`
 }
 
 type CrossHostRecovery struct {

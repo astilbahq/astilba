@@ -110,6 +110,14 @@ WHERE workspace_id = @workspace_id AND parent_id = @parent_id AND sequence = @se
 INSERT INTO cross_host_checkpoints(id,workspace_id,parent_id,sequence,descriptor,envelope)
 VALUES(@id,@workspace_id,@parent_id,0,@descriptor,@envelope);
 
+-- name: RecoveryFit :one
+-- What the root's earlier checkpoint passes measured of bases that didn't fit.
+SELECT recovery_fit FROM cross_host_operations WHERE workspace_id = @workspace_id AND id = @id;
+
+-- name: SetRecoveryFit :exec
+-- Records what a checkpoint pass measured, or clears it once the root's base is registered.
+UPDATE cross_host_operations SET recovery_fit = sqlc.narg(fit) WHERE workspace_id = @workspace_id AND id = @id;
+
 -- name: RegisterRecoveryBase :exec
 -- The base's root is still being coordinated, so its primary hasn't closed it.
 INSERT INTO recovery_bases(workspace_id,id,parent_id,environment_id,primary_server_id,captured_at,window_start)

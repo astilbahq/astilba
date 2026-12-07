@@ -71,7 +71,7 @@ func (s *Service) createRecoveryBase(ctx context.Context, tx pgx.Tx, keys *passK
 	for _, unit := range units {
 		d.Participants = append(d.Participants, unit.Plan.ServerID)
 	}
-	capture, envelope, compressed, err := sealRecoveryBase(ctx, tx, keys, ws, d)
+	capture, envelope, compressed, err := sealRecoveryBase(ctx, tx, keys, ws, root.Id, d)
 	if err != nil {
 		return d, err
 	}
@@ -98,66 +98,157 @@ func (s *Service) createRecoveryBase(ctx context.Context, tx pgx.Tx, keys *passK
 	if err := q.InsertRecoveryBaseCheckpoint(ctx, db.InsertRecoveryBaseCheckpointParams{ID: id, WorkspaceID: ws, ParentID: root.Id, Descriptor: descriptor, Envelope: envelope}); err != nil {
 		return d, err
 	}
+	// The base fits, so what earlier passes measured is no longer needed.
+	if err := q.SetRecoveryFit(ctx, db.SetRecoveryFitParams{WorkspaceID: ws, ID: root.Id}); err != nil {
+		return d, err
+	}
 	// The root's primary holds the base until it closes the root (recovery_bases).
 	return d, q.RegisterRecoveryBase(ctx, db.RegisterRecoveryBaseParams{WorkspaceID: ws, ID: id, ParentID: root.Id, EnvironmentID: root.EnvironmentId, PrimaryServerID: root.ServerId, CapturedAt: capture.CapturedAt, WindowStart: &capture.WindowStart})
 }
 
-// recoverySeals is how many times a base is sealed before it is refused. A seal that doesn't fit
-// is followed by one with fewer changes and settled operations in its window, so a workspace whose history compresses
-// worse than the capture's estimate still gets a base inside the coordinate job's time.
+// recoverySeals is how many times a root's base is sealed before it is refused. A seal that
+// doesn't fit is followed by one with fewer changes and settled operations in its window, so a
+// workspace whose history compresses worse than the capture's estimate still gets a base.
 const recoverySeals = 3
 
-// sealRecoveryBase captures and seals a base whose envelope fits, shortening the window when it
-// doesn't. A base that doesn't compress and read back exactly is refused like one too large to
-// seal, so the root fails before any host effect rather than retrying forever.
-//
-// The envelope grows about linearly with what the window holds. The first overflow scales them
-// down by it; later ones fit a line through the sizes measured so far, which also finds the part
-// of the base that doesn't shrink with the window.
-func sealRecoveryBase(ctx context.Context, tx pgx.Tx, keys *passKeys, ws uuid.UUID, d deployment.RecoveryDescriptor) (portability.RecoveryCapture, []byte, []byte, error) {
-	limit := portability.AllChanges
-	budget := float64(deployment.RecoveryEnvelopeLimit) * 0.95
-	capturing := &portability.RecoveryCapturing{}
-	var changes, sizes []float64
-	for range recoverySeals {
-		capture, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, limit, capturing)
-		if err != nil {
-			return capture, nil, nil, err
-		}
-		compressed, err := portability.CompressRecovery(capture.Raw)
-		clear(capture.Raw)
-		capture.Raw = nil
-		if err != nil {
-			return capture, nil, nil, errors.Join(errRecoverySize, err)
-		}
-		envelope, err := sealCheckpoint(ctx, db.New(tx), keys, d, compressed)
-		size := len(envelope)
-		if errors.Is(err, secretbroker.ErrTooLarge) {
-			// The sealer refuses before writing anything: estimate its envelope from the input.
-			size, err = len(compressed)*4/3+1024, nil
-		}
-		if err != nil {
-			clear(compressed)
-			return capture, nil, nil, err
-		}
-		if size <= deployment.RecoveryEnvelopeLimit {
-			return capture, envelope, compressed, nil
-		}
-		clear(compressed)
-		if capture.Changes == 0 {
-			break
-		}
-		changes, sizes = append(changes, float64(capture.Changes)), append(sizes, float64(size))
-		next := changes[len(changes)-1] * budget / float64(size)
-		if n := len(changes); n > 1 && changes[n-2] != changes[n-1] {
-			if per := (sizes[n-2] - sizes[n-1]) / (changes[n-2] - changes[n-1]); per > 0 {
-				next = (budget - (sizes[n-1] - per*changes[n-1])) / per
-			}
-		}
-		// At least one fewer than last time, and no fewer than none.
-		limit = max(min(int(next), capture.Changes-1), 0)
+// errRecoveryRefit says a checkpoint pass sealed a base that didn't fit and recorded what it
+// measured. The pass commits that and ends, and the root's next pass seals a shorter window.
+var errRecoveryRefit = errors.New("recovery base needs a shorter window")
+
+// recoveryFit is what a root's earlier checkpoint passes measured of the bases they couldn't
+// seal, oldest first (cross_host_operations.recovery_fit). It is kept with the root rather than in
+// the pass: each pass that measures a base commits the measure, so a retry, on whichever
+// management process runs it and after any restart, starts from it rather than from the whole
+// window again.
+type recoveryFit []recoverySize
+
+// recoverySize is one base that didn't fit: how many changes its window held and how large its
+// envelope was, or would have been.
+type recoverySize struct {
+	Changes int `json:"changes"`
+	Bytes   int `json:"bytes"`
+}
+
+// recoveryFitBytes is more than any base's envelope can be: a capture holds at most
+// portability.MaxArchiveBytes, and compressing and sealing it adds less than as much again.
+const recoveryFitBytes = 2 * portability.MaxArchiveBytes
+
+// valid says whether f is a fit sealRecoveryBase could have recorded: at least one base and fewer
+// than recoverySeals, each with at least one change, no more than a capture can hold, and an
+// envelope larger than the limit but no larger than any can be.
+func (f recoveryFit) valid() bool {
+	if len(f) == 0 || len(f) >= recoverySeals {
+		return false
 	}
-	return portability.RecoveryCapture{}, nil, nil, errRecoverySize
+	for _, s := range f {
+		if s.Changes < 1 || s.Changes > portability.MaxArchiveBytes || s.Bytes <= deployment.RecoveryEnvelopeLimit || s.Bytes > recoveryFitBytes {
+			return false
+		}
+	}
+	return true
+}
+
+// readRecoveryFit is the fit stored for the root parent. Only sealRecoveryBase writes it, but it
+// is read as any stored value is: one that isn't a fit sealRecoveryBase could have written is
+// logged and ignored, and the pass captures the whole window as though nothing had been measured,
+// which is where a root whose measures were lost starts anyway.
+func readRecoveryFit(ctx context.Context, q *db.Queries, ws, parent uuid.UUID) (recoveryFit, error) {
+	raw, err := q.RecoveryFit(ctx, db.RecoveryFitParams{WorkspaceID: ws, ID: parent})
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	fit, err := decodeRecoveryFit(raw)
+	if err != nil {
+		slog.WarnContext(ctx, "ignoring a recovery fit that isn't one a checkpoint pass records", "workspace", ws, "parent", parent, "error", err)
+		return nil, nil
+	}
+	return fit, nil
+}
+
+func decodeRecoveryFit(raw []byte) (recoveryFit, error) {
+	var fit recoveryFit
+	if err := json.Unmarshal(raw, &fit, json.RejectUnknownMembers(true)); err != nil {
+		return nil, err
+	}
+	if !fit.valid() {
+		return nil, errors.New("recovery fit out of range")
+	}
+	return fit, nil
+}
+
+// limit is how many changes the next base's window may hold: all of them before any base has
+// overflowed. The envelope grows about linearly with what the window holds. The first overflow
+// scales them down by it; later ones fit a line through the sizes measured so far, which also
+// finds the part of the base that doesn't shrink with the window.
+func (f recoveryFit) limit() int {
+	n := len(f)
+	if n == 0 {
+		return portability.AllChanges
+	}
+	budget := float64(deployment.RecoveryEnvelopeLimit) * 0.95
+	last := f[n-1]
+	next := float64(last.Changes) * budget / float64(last.Bytes)
+	if n > 1 && f[n-2].Changes != last.Changes {
+		if per := float64(f[n-2].Bytes-last.Bytes) / float64(f[n-2].Changes-last.Changes); per > 0 {
+			next = (budget - (float64(last.Bytes) - per*float64(last.Changes))) / per
+		}
+	}
+	// Every measure overflowed the budget, so the window always shrinks; a fixed part larger than
+	// the budget leaves it no changes at all.
+	return max(int(next), 0)
+}
+
+// sealRecoveryBase captures and seals a base for the root parent whose envelope fits, with a
+// window no longer than the root's earlier passes measured would fit. It captures once: a base
+// that doesn't fit is recorded on the root and errRecoveryRefit returned, so that no pass spends
+// more than one capture of the workspace while it holds the workspace's lock, and the pass's
+// commit keeps what it measured for the next. A base that doesn't compress and read back exactly is
+// refused like one too large to seal, so the root fails before any host effect rather than
+// retrying forever.
+func sealRecoveryBase(ctx context.Context, tx pgx.Tx, keys *passKeys, ws, parent uuid.UUID, d deployment.RecoveryDescriptor) (portability.RecoveryCapture, []byte, []byte, error) {
+	q := db.New(tx)
+	fit, err := readRecoveryFit(ctx, q, ws, parent)
+	if err != nil {
+		return portability.RecoveryCapture{}, nil, nil, err
+	}
+	capture, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, fit.limit())
+	if err != nil {
+		return capture, nil, nil, err
+	}
+	compressed, err := portability.CompressRecovery(capture.Raw)
+	clear(capture.Raw)
+	capture.Raw = nil
+	if err != nil {
+		return capture, nil, nil, errors.Join(errRecoverySize, err)
+	}
+	envelope, err := sealCheckpoint(ctx, q, keys, d, compressed)
+	size := len(envelope)
+	if errors.Is(err, secretbroker.ErrTooLarge) {
+		// The sealer refuses before writing anything: estimate its envelope from the input.
+		size, err = len(compressed)*4/3+1024, nil
+	}
+	if err != nil {
+		clear(compressed)
+		return capture, nil, nil, err
+	}
+	if size <= deployment.RecoveryEnvelopeLimit {
+		return capture, envelope, compressed, nil
+	}
+	clear(compressed)
+	// A fit the next pass would ignore would start the root over, so one is refused instead: after
+	// recoverySeals bases, or a base with no changes left to shorten.
+	fit = append(fit, recoverySize{Changes: capture.Changes, Bytes: size})
+	if !fit.valid() {
+		return capture, nil, nil, errRecoverySize
+	}
+	raw, err := stablejson.Marshal(fit)
+	if err != nil {
+		return capture, nil, nil, err
+	}
+	if err = q.SetRecoveryFit(ctx, db.SetRecoveryFitParams{Fit: raw, WorkspaceID: ws, ID: parent}); err != nil {
+		return capture, nil, nil, err
+	}
+	return capture, nil, nil, errRecoveryRefit
 }
 
 func reserveRecoveryGeneration(ctx context.Context, tx pgx.Tx, ws uuid.UUID, parent api.ExecutionCommand, phase string) (int64, error) {
