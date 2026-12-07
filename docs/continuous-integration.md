@@ -664,6 +664,7 @@ one-sentence explanation:
 | `requestbody` | Code reads `(*http.Request).Body`, or calls a method that reads it as a form such as `FormValue`, outside `httpapi.decode`, other than to bound it with `http.MaxBytesReader`, in a webhook that checks a signature over the raw bytes, or in `pipelinetest`'s fake Git provider, which `testsupport` keeps to tests. The body would skip decode's refusal of unknown members and its check for NUL, which PostgreSQL cannot store ([JSON encoding](json-encoding.md#text-postgresql-cannot-store)). | PLAT-312 |
 | `testsupport` | A non-test file imports a test-support package, `internal/pipeline/pipelinetest`, `internal/secretbroker/brokertest` or `internal/custody/custodytest`, other than from another test-support package. `requestbody`, `jsonguard` and `secretkeys` exempt these fakes because only tests run them, so a product import would inherit those exemptions. | PLAT-406 |
 | `revisioninsert` | Code outside `internal/store` calls `(*db.Queries).InsertRevision`. `store.InsertRevision` refuses a specification over the size limit, measured as the table's check measures it, before the check can fail and abort the transaction. | PLAT-286 |
+| `jobdetach` | Code in `internal/execution` calls `context.WithoutCancel` other than in `detached`. Work detached that way in a job outlives the job's hard deadline, so River's rescuer could take the job while it still runs and start another beside it. Use `detached`, `detachedFor` or `detachedUntil`, which end at that deadline in a job and behave as before elsewhere. | PLAT-679 |
 | `workspaceinsert` | Code other than `store.CreateWorkspace` calls `(*db.Queries).InsertWorkspace`. The constructor stores the workspace's keys, made by `Broker.Create` before the transaction, with the workspace, so no new workspace is without them. | PLAT-245 |
 
 These catch the shapes the defects took, so a clean run does not rule a defect out.
@@ -815,7 +816,16 @@ Ubuntu packages from them or their Ubuntu indexes aren't current; see [server on
 the Ubuntu indexes it uses itself, for the host's sources and fallbacks alike, unless the
 operator gives `--use-host-package-sources`.
 
-`TestBootstrapOnDisposableHost` covers each path the bootstrap's Ubuntu packages can take:
+The host scripts install Ubuntu packages by version range, not by one exact version; see
+[server onboarding](server-onboarding.md). Ubuntu's updates pocket lists only the newest
+version of each package, so when nftables `1.0.9-1ubuntu0.2` replaced `1.0.9-1ubuntu0.1`
+on 1 December 2026, the exact version every Host job installed left the index, and each
+job failed. `scripts/ci-ubuntu-archive.sh` names no package. The Host steps install
+WireGuard's tools and nftables with `services/platform/host/network-test-tools.sh`, which
+takes the same ranges from `ubuntu-packages.sh` as the scripts served to hosts.
+
+`TestBootstrapOnDisposableHost` covers each path the bootstrap's Ubuntu packages can take,
+and checks that the nftables it installs is in nftables' range:
 
 | Lanes | What the fresh installation does |
 | --- | --- |

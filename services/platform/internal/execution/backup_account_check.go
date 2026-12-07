@@ -37,16 +37,25 @@ type accountCheckWorker struct {
 	service *Service
 }
 
-// A check lists a workspace's users and asks IAM about each one, which can take minutes.
+// A check lists a workspace's users and asks IAM about each one, which can take minutes, so a pass
+// runs for longer than River leaves other jobs before rescuing them (see jobDeadline), and River
+// rescues one only once it has ended.
 func (w *accountCheckWorker) Timeout(*river.Job[accountCheckArgs]) time.Duration {
-	return accountCheckPass + accountCheckItem + accountCheckRelease
+	return rescuedAfter(w.budget())
+}
+
+// budget is the longest a pass runs: the last check it starts may take its item's time, and
+// overrun its listing's limit by the count of a key it was deleting; one that fails then gives its
+// claim back. The requests the pass answered are completed in what the pass leaves.
+func (*accountCheckWorker) budget() time.Duration {
+	return accountCheckPass + accountCheckItem + accountCheckRecord + accountCheckRelease
 }
 
 const (
 	accountCheckPass     = 5 * time.Minute  // no account check starts after this
 	accountCheckLimit    = 3 * time.Minute  // one account's listing
 	accountCheckRecord   = 30 * time.Second // recording what a check found, or a key it deleted
-	accountCheckLease    = 10 * time.Minute // an unreported claim lapses, longer than the job's timeout
+	accountCheckLease    = 10 * time.Minute // an unreported claim lapses, longer than a pass's budget
 	accountCheckRelease  = 30 * time.Second // giving a claim back
 	accountCheckCooldown = time.Minute      // an account is checked at most once in this
 	accountUserLimit     = 1000             // users listed per account
@@ -135,7 +144,7 @@ func (s *Service) checkAccount(ctx context.Context, claim db.ClaimDueBackupStora
 		code = pgtype.Text{}
 	}
 	// A claim that can't be given back lapses (see accountCheckLease).
-	release, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRelease)
+	release, cancel := detachedFor(ctx, accountCheckRelease)
 	defer cancel()
 	if err = s.Store.WorkspaceWriteTransaction(release, claim.WorkspaceID, func(tx pgx.Tx) error {
 		return db.New(tx).ReleaseBackupStorageAccountCheck(release, db.ReleaseBackupStorageAccountCheckParams{WorkspaceID: claim.WorkspaceID, ID: claim.ID, CheckClaim: claim.CheckClaim, CheckError: code})
@@ -165,7 +174,7 @@ func (s *Service) checkClaimed(ctx context.Context, ws, id uuid.UUID, claim int6
 	}
 	// What the check found is recorded even once its pass has ended, but a held lock can cost the
 	// other workspaces only accountCheckRecord.
-	record, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRecord)
+	record, cancelRecord := detachedFor(ctx, accountCheckRecord)
 	defer cancelRecord()
 	return s.Store.WorkspaceWriteTransaction(record, ws, func(tx pgx.Tx) error {
 		q := db.New(tx)
@@ -463,7 +472,7 @@ func splitDeletingKey(key string) (user, id string, ok bool) {
 // management, before the key is deleted; a refusal that can't be taken back leaves the key
 // counted, and the log names its user.
 func (s *Service) countDeletedKey(ctx context.Context, account db.BackupStorageAccountRow, user, key string, counted bool) error {
-	count, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRecord)
+	count, cancel := detachedFor(ctx, accountCheckRecord)
 	defer cancel()
 	var err error
 	if counted {

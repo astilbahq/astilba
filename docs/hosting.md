@@ -470,7 +470,7 @@ Only you can see the failure, in the server log, and no log line names the email
 | --- | --- | --- |
 | `password reset mail could not be sent` | warning | One attempt failed and will be retried. |
 | `password reset mail could not be prepared` | warning | The database stopped one attempt before sending, and it will be retried. |
-| `password reset mail abandoned` | error | The request ran out of time, so whoever asked got no mail. It appears at the next attempt, normally within 20 minutes of the request, or about an hour after a server was killed during the send. |
+| `password reset mail abandoned` | error | The request ran out of time, so whoever asked got no mail. It appears at the next attempt, normally within 20 minutes of the request. |
 | `password reset link could not be saved after sending` | error | Mail went out with a link that does not work. A retry sends another, unless the limit of 3 is spent. |
 | `password reset charge could not be refunded` | error | That email can send fewer links until its 15 minutes end. |
 | `password reset request could not be opened` | error | The request cannot be read, for example because its key was removed, so it was dropped. |
@@ -478,9 +478,9 @@ Only you can see the failure, in the server log, and no log line names the email
 
 Without SMTP, every request for an account ends in `password reset mail abandoned`. A request for
 an email with no account logs nothing, so test with a real account. If the server is killed during
-a send rather than stopped, that one request is dropped, because Astilba finds it only about an
-hour later, and it counts towards the limit until its 15 minutes end. Asking again works straight
-away, because each request is its own job. A flood of requests from thousands of addresses can
+a send rather than stopped, Astilba finds that request a few minutes later and tries it again, as
+after a failed attempt, and the attempt that was cut off counts towards the limit until its 15
+minutes end. Asking again works straight away, because each request is its own job. A flood of requests from thousands of addresses can
 delay this mail, and requests that wait over 15 minutes are dropped. Deployments and other
 background work have their own queue and are not delayed by it.
 
@@ -1022,6 +1022,13 @@ failure's category rather than its text, which can contain stored values. Alert 
 message. The workspace's owner also sees an [operational alert](operational-alerts.md) if a
 network or coordinated backup stays blocked, unless a held workspace lock is the cause: that
 stops alert evaluation for the workspace too, so only the log shows it.
+
+A background job left running by a management process that was killed, or lost its host, holds
+its place until a running process takes it back: after three minutes for most jobs, eight for a
+backup key re-mint and ten and a half for a backup account check. Each job is made to end a minute
+before then, timed from when the database recorded its start, so keep management's clock and
+the database host's synchronised. A management clock ahead of the database's shortens every job
+by the difference, and one more than a minute ahead can stop jobs before they finish.
 
 Each class of retention cleanup commits separately, so one that fails does not stop the
 others, and logs `retention cleanup failed` with the class. The preview sweep takes every workspace's oldest due work before any

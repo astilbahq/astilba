@@ -144,7 +144,7 @@ func (s *Service) latchSupersededKeys(ctx context.Context) error {
 				// The progress is recorded even once latching's part of the pass has ended, as it
 				// may have ended this turn, so a workspace whose turn comes last isn't sent back to
 				// the same destinations each pass. It may overrun the part by a share at most.
-				record, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLatchShare)
+				record, cancel := detachedFor(ctx, keyLatchShare)
 				defer cancel()
 				failed = errors.Join(failed, s.Store.Queries.RecordKeyLatchProgress(record, db.RecordKeyLatchProgressParams{WorkspaceID: ws, DestinationID: last}))
 			}

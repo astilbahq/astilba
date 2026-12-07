@@ -5,5 +5,9 @@ set -euo pipefail
 source /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 ]]
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends wireguard-tools=1.0.20210914-1ubuntu4 nftables=1.0.9-1ubuntu0.1
+# The same version ranges as network-tools.sh, which ships to hosts.
+apt_options=()
+source "$(dirname -- "${BASH_SOURCE[0]}")/ubuntu-packages.sh"
+apt_resolve "$ubuntu_wireguard_tools" "$ubuntu_nftables"
+DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends "${apt_resolved[@]}"
 modprobe wireguard
