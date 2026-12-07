@@ -63,7 +63,8 @@ func (s *Service) startRecoveryKey(ctx context.Context, tx pgx.Tx, ws, id uuid.U
 func (s *Service) finishRecoveryKey(ctx context.Context, p store.Principal, ws, pid, env, id uuid.UUID, in api.BackupRecoveryRequest, k recoveryKeyStart) (api.Operation, error) {
 	m, err := s.mintKey(ctx, p.Secrets(), ws, k.key)
 	defer m.clear()
-	work := context.WithoutCancel(ctx)
+	work, cancel := detached(ctx)
+	defer cancel()
 	var out api.Operation
 	var session *secretbroker.Session
 	if err == nil {

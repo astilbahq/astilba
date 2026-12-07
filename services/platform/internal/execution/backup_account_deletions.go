@@ -159,7 +159,7 @@ func splitDeletingKey(key string) (user, id string, ok bool) {
 // caller in management, before any key is deleted; a refusal that can't be taken back leaves the
 // key counted, and the log names it.
 func (s *Service) countDeletedKeys(ctx context.Context, account db.BackupStorageAccountRow, keys []string, counted bool) error {
-	count, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountCheckRecord)
+	count, cancel := detachedFor(ctx, accountCheckRecord)
 	defer cancel()
 	var err error
 	if counted {

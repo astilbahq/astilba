@@ -208,7 +208,8 @@ func (s *Service) CreateManagedBackupDestination(ctx context.Context, p store.Pr
 	}
 	// Once the key is recorded, the create finishes even if the owner's request ends: the key is
 	// either activated or latched, never left minting.
-	work := context.WithoutCancel(ctx)
+	work, cancel := detached(ctx)
+	defer cancel()
 	m, err := s.mintKey(work, p.Secrets(), ws, key)
 	defer m.clear()
 	var session *secretbroker.Session

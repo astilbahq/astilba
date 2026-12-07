@@ -21,9 +21,9 @@ ALTER TABLE backup_storage_keys ADD COLUMN iam_user_id text;
 -- id to another key, so each is reported once. Like deleting_keys, it isn't in an archive.
 ALTER TABLE backup_storage_accounts ADD COLUMN reported_keys text[] NOT NULL DEFAULT '{}';
 
-INSERT INTO schema_additive_migrations (version) VALUES (85);
+INSERT INTO schema_additive_migrations (version) VALUES (86);
 
 -- +goose Down
-DELETE FROM schema_additive_migrations WHERE version = 85;
+DELETE FROM schema_additive_migrations WHERE version = 86;
 ALTER TABLE backup_storage_accounts DROP COLUMN reported_keys;
 ALTER TABLE backup_storage_keys DROP COLUMN iam_user_id;

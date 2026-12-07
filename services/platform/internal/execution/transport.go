@@ -50,7 +50,7 @@ func (s *Service) poll(ctx context.Context, a Identity, out *api.AgentPoll) (*ap
 		defer cancel()
 		_, _ = s.Store.Pool.Exec(cleanup, "UPDATE servers SET poll_id=NULL,poll_until=NULL WHERE id=$1 AND poll_id=$2", a.ID, id)
 	}()
-	claim, claimed := context.WithTimeout(context.WithoutCancel(ctx), pollLeaseWait)
+	claim, claimed := detachedFor(ctx, pollLeaseWait)
 	n, err := s.Store.Pool.Exec(claim, `UPDATE servers SET poll_id=$2,poll_until=now()+interval '30 seconds' WHERE id=$1 AND (poll_until IS NULL OR poll_until<now())`, a.ID, id)
 	claimed()
 	if err != nil {

@@ -43,9 +43,10 @@ func TestUniqueOrderInsertsInKeyOrder(t *testing.T) {
 }
 
 // A claim lapses only once its check can no longer be running, so a slow check's result isn't
-// taken for a dead one's.
+// taken for a dead one's. A pass ends at its hard deadline, its budget after it began (see
+// jobDeadline), before any claim it made lapses.
 func TestAnAccountCheckEndsWithinItsLease(t *testing.T) {
-	if timeout := (&accountCheckWorker{}).Timeout(nil); timeout >= accountCheckLease {
-		t.Fatalf("a check may run %s, longer than its %s lease", timeout, accountCheckLease)
+	if budget := (&accountCheckWorker{}).budget(); budget >= accountCheckLease {
+		t.Fatalf("a check may run %s, longer than its %s lease", budget, accountCheckLease)
 	}
 }

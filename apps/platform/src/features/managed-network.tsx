@@ -141,9 +141,9 @@ export function ManagedNetwork({
           <p>
             Install the current signed agent, download and inspect this optional
             preparation script, then run its check and apply commands on the
-            server. It installs pinned WireGuard and firewall tools and grants
-            the agent the network permission it needs. Restart the agent while
-            it is idle.
+            server. It installs WireGuard and firewall tools, in checked version
+            ranges, and grants the agent the network permission it needs.
+            Restart the agent while it is idle.
           </p>
           <Anchor
             href="/onboarding/network-prepare.sh"

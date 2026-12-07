@@ -175,8 +175,8 @@ WHERE k.workspace_id = @workspace_id AND k.id = @id AND k.state = 'minting'
     AND s.workspace_id = k.workspace_id AND s.id = k.holder_server_id AND NOT s.revoked;
 
 -- name: LatchBackupStorageKey :execrows
--- revoking is a latch: nothing moves a key back. ClaimDueBackupStorageKey holds back a key latched
--- while minting until no create call for it can still be in flight.
+-- revoking is a latch: nothing moves a key back. A key latched while minting isn't revoked until no
+-- create call for it can still be in flight (backup_key_revocation_not_before).
 UPDATE backup_storage_keys SET state='revoking',last_error=COALESCE(sqlc.narg(last_error),last_error),
     next_attempt_at=clock_timestamp()
 WHERE workspace_id = @workspace_id AND id = @id AND state IN ('minting','active');
@@ -184,10 +184,11 @@ WHERE workspace_id = @workspace_id AND id = @id AND state IN ('minting','active'
 -- name: LatchExpiredMintingKeys :execrows
 -- unscoped: a key still minting past its deadline was left by a mint that stopped before it could
 -- activate or latch the key, such as one cut off by a restart. No create call for it starts after
--- the deadline, and ClaimDueBackupStorageKey still waits five minutes more before revoking it.
--- Latching wakes the keys' destinations, which brings their workspaces' re-mint turns forward as
--- the latch commits, so it takes those turns first, and its keys, skipping any a write holds: a
--- workspace's write, however long, holds up only that workspace's expired keys, to a later pass.
+-- the deadline, and its revocation still waits five minutes more (backup_key_revocation_not_before).
+-- Latching wakes the keys' destinations and brings the keys due, which brings their workspaces'
+-- re-mint and revocation turns forward as the latch commits, so it takes those turns first, and its
+-- keys, skipping any a write holds: a workspace's write, however long, holds up only that
+-- workspace's expired keys, to a later pass, and the latch never waits on a turn as it commits.
 -- Only a mint cut off by a restart leaves one, and an import can't bring one in, so there are few;
 -- a statement still latches at most 1,000, the oldest first, and the next pass goes on.
 WITH expired AS MATERIALIZED (
@@ -195,10 +196,14 @@ WITH expired AS MATERIALIZED (
 ), turns AS MATERIALIZED (
     SELECT t.workspace_id FROM backup_remint_turns t WHERE t.workspace_id IN (SELECT workspace_id FROM expired)
     FOR UPDATE SKIP LOCKED
+), revocations AS MATERIALIZED (
+    SELECT t.workspace_id FROM backup_key_revocation_turns t WHERE t.workspace_id IN (SELECT workspace_id FROM expired)
+    FOR UPDATE SKIP LOCKED
 ), latched AS (
     SELECT k.id FROM backup_storage_keys k JOIN expired e ON e.id = k.id
     WHERE k.state = 'minting' AND (e.workspace_id IN (SELECT workspace_id FROM turns)
         OR NOT EXISTS(SELECT FROM backup_remint_turns t WHERE t.workspace_id = e.workspace_id))
+        AND e.workspace_id IN (SELECT workspace_id FROM revocations)
     ORDER BY k.mint_deadline,k.id LIMIT 1000
     FOR UPDATE OF k SKIP LOCKED
 )
@@ -222,19 +227,50 @@ WHERE k.workspace_id = @workspace_id AND k.holder_server_id = @server_id AND k.p
     AND s.workspace_id = k.workspace_id AND s.id = k.holder_server_id AND s.revoked
 RETURNING k.id;
 
--- name: ClaimDueBackupStorageKey :one
--- unscoped: the revocation sweep visits every workspace. Claiming moves the key's next attempt on,
--- so a pass that dies keeps its place without retrying at once; the result is recorded in the
--- key's own workspace. A key that never activated may still have a create call in flight, so it
--- waits until its mint deadline has passed by five minutes; an active key's mint has finished, and
--- a found user was never minted here.
-UPDATE backup_storage_keys SET next_attempt_at=clock_timestamp() + interval '2 minutes'
-WHERE id=(SELECT k.id FROM backup_storage_keys k
-    WHERE k.state = 'revoking' AND k.next_attempt_at <= clock_timestamp()
-        AND (k.activated_at IS NOT NULL OR k.purpose = 'found' OR k.mint_deadline + interval '5 minutes' <= clock_timestamp())
-        AND k.workspace_id <> ALL(@stalled_workspaces::uuid[])
-    ORDER BY k.next_attempt_at,k.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING workspace_id,id,account_id,user_name,purpose,access_key_id,encrypted_secret,created_at;
+-- name: TakeRevocationTurn :one
+-- unscoped: the revocation sweep visits every workspace. It takes the turn of the workspace that
+-- is readiest (ready_at: when it next has a key due, never before its last turn), reading one turn
+-- however many keys any workspace has due, and moves the turn to now, behind every workspace
+-- already waiting, before the claim: a claim or revocation that fails or runs out of time leaves
+-- the workspace's keys for its next turn, not at the head of the queue.
+UPDATE backup_key_revocation_turns t SET ready_at = clock_timestamp()
+WHERE t.workspace_id = (SELECT r.workspace_id FROM backup_key_revocation_turns r
+    WHERE r.ready_at <= now() AND r.workspace_id <> ALL(@stalled_workspaces::uuid[])
+    ORDER BY r.ready_at,r.workspace_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING t.workspace_id;
+
+-- name: LockRevocationTurn :one
+-- Holds a workspace's revocation turn for the rest of the transaction, so ClaimTurnRevocation, in a
+-- statement of its own, claims with a snapshot that has every write that committed before; a later
+-- one brings the turn forward as it commits, after the claim.
+SELECT workspace_id FROM backup_key_revocation_turns WHERE workspace_id = @workspace_id FOR UPDATE;
+
+-- name: ClaimTurnRevocation :one
+-- In the transaction that holds the workspace's turn (LockRevocationTurn): claims the workspace's
+-- key due longest, moving its next attempt on, so a pass that dies keeps its place without
+-- retrying at once; the result is recorded in the key's own workspace. The turn moves to the
+-- workspace's next due key, but no earlier than now, so each workspace with a key due has one
+-- claimed before any has a second, in a pass and across passes: however many keys an import
+-- latched in a workspace, another waits only for the workspaces ahead of it to have a turn each.
+-- A key that never activated may still have a create call in flight until five minutes past its
+-- mint deadline, which its next attempt is never before (backup_key_revocation_not_before), so
+-- the oldest due key is always one the claim can take. A turn with no key it can take,
+-- because none is due yet or the one due is held, has its readiness put right and claims nothing.
+WITH claimed AS (
+    UPDATE backup_storage_keys u SET next_attempt_at=clock_timestamp() + interval '2 minutes'
+    WHERE u.workspace_id = @workspace_id AND u.id = (SELECT k.id FROM backup_storage_keys k
+        WHERE k.workspace_id = @workspace_id AND k.state = 'revoking' AND k.next_attempt_at <= now()
+        ORDER BY k.next_attempt_at,k.id LIMIT 1 FOR UPDATE SKIP LOCKED)
+    RETURNING u.workspace_id,u.id,u.account_id,u.user_name,u.purpose,u.access_key_id,u.encrypted_secret,u.created_at,u.next_attempt_at
+), served AS (
+    UPDATE backup_key_revocation_turns t SET ready_at = GREATEST(clock_timestamp(),LEAST(
+        COALESCE((SELECT k.next_attempt_at FROM backup_storage_keys k
+            WHERE k.workspace_id = @workspace_id AND k.state = 'revoking' AND NOT EXISTS(SELECT FROM claimed c WHERE c.id = k.id)
+            ORDER BY k.next_attempt_at,k.id LIMIT 1),'infinity'::timestamptz),
+        COALESCE((SELECT c.next_attempt_at FROM claimed c),'infinity'::timestamptz)))
+    WHERE t.workspace_id = @workspace_id
+)
+SELECT c.workspace_id,c.id,c.account_id,c.user_name,c.purpose,c.access_key_id,c.encrypted_secret,c.created_at FROM claimed c;
 
 -- name: RecordBackupStorageKeyRevoked :one
 UPDATE backup_storage_keys SET state='revoked',revoked_at=clock_timestamp(),last_error=NULL
@@ -285,13 +321,34 @@ SELECT id,state,recovery_id,recovery_policy_id,recovery_snapshot,holder_server_i
 WHERE workspace_id = @workspace_id AND purpose = 'recovery' AND recovery_request = @recovery_request
 ORDER BY created_at DESC,id DESC LIMIT 1;
 
--- name: LatchEndedRecoveryKeys :many
+-- name: LatchEndedRecoveryKeys :execrows
 -- unscoped: the sweep revokes every recovery key whose operation has ended, however it ended.
+-- Latching brings the keys due, which brings their workspaces' revocation turns forward as the
+-- latch commits, so it takes those turns first, and its keys, skipping any a write holds: a
+-- workspace's write holds up only that workspace's keys, to a later pass, and the latch never
+-- waits on a turn as it commits. An import can bring in thousands of recovery keys whose operation
+-- has ended, so a statement latches at most 1,000, and the next pass goes on: however many there
+-- are, each pass latches some, rather than running out of latching's part of the pass and latching
+-- none. Each workspace's oldest comes before any workspace's second, so however many an import
+-- brought in, or however early it dated them, another workspace's key waits only while more than
+-- 1,000 workspaces have keys ahead of it.
+WITH ended AS MATERIALIZED (
+    SELECT k.id,k.workspace_id,row_number() OVER (PARTITION BY k.workspace_id ORDER BY k.created_at,k.id) AS n
+    FROM backup_storage_keys k
+    JOIN backup_recoveries r ON r.workspace_id = k.workspace_id AND r.id = k.recovery_id
+    JOIN execution_operations o ON o.workspace_id = r.workspace_id AND o.id = r.operation_id
+    WHERE k.purpose = 'recovery' AND k.state = 'active' AND o.state IN ('succeeded','failed','cancelled')
+), revocations AS MATERIALIZED (
+    SELECT t.workspace_id FROM backup_key_revocation_turns t WHERE t.workspace_id IN (SELECT workspace_id FROM ended)
+    FOR UPDATE SKIP LOCKED
+), latched AS (
+    SELECT k.id FROM backup_storage_keys k JOIN ended e ON e.id = k.id
+    WHERE k.purpose = 'recovery' AND k.state = 'active' AND e.workspace_id IN (SELECT workspace_id FROM revocations)
+    ORDER BY e.n,k.created_at,k.id LIMIT 1000
+    FOR UPDATE OF k SKIP LOCKED
+)
 UPDATE backup_storage_keys k SET state='revoking',next_attempt_at=clock_timestamp()
-FROM backup_recoveries r JOIN execution_operations o ON o.workspace_id = r.workspace_id AND o.id = r.operation_id
-WHERE k.purpose = 'recovery' AND k.state = 'active' AND r.workspace_id = k.workspace_id AND r.id = k.recovery_id
-    AND o.state IN ('succeeded','failed','cancelled')
-RETURNING k.workspace_id,k.id;
+FROM latched l WHERE k.id = l.id;
 
 -- name: SupersessionCandidates :many
 -- unscoped: the destinations with more than one active server key, which supersession may latch

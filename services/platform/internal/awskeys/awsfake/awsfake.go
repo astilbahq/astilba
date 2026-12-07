@@ -111,9 +111,15 @@ func (a *AWS) SetAdmin(admin Admin) {
 
 // AddPolicy creates a customer-managed policy and returns its ARN.
 func (a *AWS) AddPolicy(name, document string) string {
+	return a.AddPolicyIn(Account, name, document)
+}
+
+// AddPolicyIn creates a customer-managed policy in account, as a boundary for an admin of that
+// account (Admin.Account), and returns its ARN.
+func (a *AWS) AddPolicyIn(account, name, document string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	arn := "arn:aws:iam::" + Account + ":policy/" + name
+	arn := "arn:aws:iam::" + account + ":policy/" + name
 	a.policies[arn] = document
 	return arn
 }

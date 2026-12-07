@@ -197,7 +197,7 @@ func (s *Service) CompleteGitHub(ctx context.Context, p store.Principal, session
 	if err == nil && !finished {
 		// The code is spent from here, so a browser going away must not leave a token GitHub
 		// issued unaccounted for: the exchange finishes, and the token is revoked below.
-		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), githubExchangeLimit)
+		finish, cancel := detachedFor(ctx, githubExchangeLimit)
 		defer cancel()
 		token, user, e := s.GitHub.Exchange(finish, code, verifier)
 		if e != nil {
@@ -247,7 +247,7 @@ func recordGitHubExchange(ctx context.Context, tx pgx.Tx, keys *secretbroker.Ses
 // revokeGitHubToken is best effort, and outlives a caller who has gone away, because a user
 // token that nothing stores would otherwise stay valid at GitHub.
 func (s *Service) revokeGitHubToken(ctx context.Context, token string) {
-	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	revokeCtx, cancel := detachedFor(ctx, 3*time.Second)
 	defer cancel()
 	_ = s.GitHub.RevokeUser(revokeCtx, token)
 }

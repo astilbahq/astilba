@@ -378,8 +378,9 @@ func TestAFailedMintLeavesNothingBehind(t *testing.T) {
 	if len(k.aws.Users(awskeys.Path(k.ws.String()))) != 1 {
 		t.Fatal("the refused mint made no user to clean up")
 	}
-	// The sweep waits out the mint's deadline, which a request still minting might be inside.
-	k.exec(t, `UPDATE backup_storage_keys SET mint_deadline=now() - interval '10 minutes'`)
+	// The sweep waits out the mint's deadline and five minutes more, which a request still minting
+	// might be inside.
+	k.exec(t, `UPDATE backup_storage_keys SET mint_deadline=now() - interval '10 minutes',next_attempt_at=now() - interval '5 minutes'`)
 	k.run(t, keySweep{})
 	if users := k.aws.Users(awskeys.Path(k.ws.String())); len(users) != 0 {
 		t.Fatalf("AWS still has %v", users)
