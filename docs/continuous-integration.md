@@ -231,7 +231,8 @@ generation tests named by `APP_NETWORK_TESTS`, `revoked-host` for moving off a
 revoked server (`APP_REVOKED_HOST_TESTS`), `revoked-primary` for replacing a revoked
 primary and restoring what a lost server held (`APP_REVOKED_PRIMARY_TESTS`),
 `managed-keys` for managed AWS keys (`APP_MANAGED_KEY_TESTS`), `account-checks` for
-managed AWS account checks (`APP_ACCOUNT_CHECK_TESTS`), and `operations` and
+managed AWS account checks and the jobs owners ask to run now
+(`APP_ACCOUNT_CHECK_TESTS`), and `operations` and
 `automation` for tests whose names have one of the prefixes in
 `APP_OPERATIONS_TESTS` and `APP_AUTOMATION_TESTS`. The automation lane alone runs
 the tests against a real Gitea and a real OpenBao. Eight name lanes split every
