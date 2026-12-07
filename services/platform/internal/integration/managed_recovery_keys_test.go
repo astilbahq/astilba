@@ -12,13 +12,27 @@ import (
 	"github.com/astilbahq/astilba/services/platform/internal/api"
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // A restore of a lost server's snapshot from a managed destination is given a key of its own,
 // minted for the new primary and reaching only the policy's repository, and the key is revoked
 // once the restore ends. A repeated request reuses the restore and its key.
 func TestARestoreFromAManagedDestinationGetsItsOwnKey(t *testing.T) {
-	g, a, l, recoveryKeys := restoreWithItsOwnKey(t)
+	// A write holds the workspace's revocation turn from before the restore can end, so no pass,
+	// asked for or periodic, latches the restore's key before the test's latch below: each skips it
+	// while the turn is held.
+	var holder pgx.Tx
+	g, a, l, recoveryKeys := restoreWithItsOwnKey(t, func(g *revokedGroup) {
+		var err error
+		if holder, err = g.f.st.Pool.Begin(g.ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { holder.Rollback(g.ctx) })
+		if _, err = holder.Exec(g.ctx, `SELECT FROM backup_key_revocation_turns WHERE workspace_id=$1 FOR UPDATE`, g.ws); err != nil {
+			t.Fatal(err)
+		}
+	})
 	key := recoveryKeys()[0]
 	var accessKey, scope string
 	if err := g.f.st.Pool.QueryRow(g.ctx, `SELECT access_key_id,scope FROM backup_storage_keys WHERE id=$1`, key.Id).Scan(&accessKey, &scope); err != nil {
@@ -33,16 +47,8 @@ func TestARestoreFromAManagedDestinationGetsItsOwnKey(t *testing.T) {
 	}
 	cred := awskeys.Credential{AccessKeyID: accessKey, SecretAccessKey: r.Installation.Access.SecretKey}
 
-	// While a write holds the workspace's revocation turn, the latch skips the restore's key rather
-	// than wait on the turn as it commits.
-	holder, err := g.f.st.Pool.Begin(g.ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer holder.Rollback(g.ctx)
-	if _, err = holder.Exec(g.ctx, `SELECT FROM backup_key_revocation_turns WHERE workspace_id=$1 FOR UPDATE`, g.ws); err != nil {
-		t.Fatal(err)
-	}
+	// While the write holds the workspace's revocation turn, the latch skips the restore's key
+	// rather than wait on the turn as it commits.
 	latch, cancel := context.WithTimeout(g.ctx, 5*time.Second)
 	n, err := g.f.st.Queries.LatchEndedRecoveryKeys(latch)
 	cancel()
@@ -76,8 +82,9 @@ func TestARestoreFromAManagedDestinationGetsItsOwnKey(t *testing.T) {
 
 // restoreWithItsOwnKey restores a lost server's snapshot from a managed destination, checks the
 // restore was given one key of its own, for the new primary, and waits for the restore to succeed.
-// recoveryKeys lists the restore's policy's destination's recovery keys.
-func restoreWithItsOwnKey(t *testing.T) (g *revokedGroup, a managedAccount, l lostFiles, recoveryKeys func() []api.BackupStorageKey) {
+// recoveryKeys lists the restore's policy's destination's recovery keys. before, if not nil, is
+// called just before the restore is asked for.
+func restoreWithItsOwnKey(t *testing.T, before func(*revokedGroup)) (g *revokedGroup, a managedAccount, l lostFiles, recoveryKeys func() []api.BackupStorageKey) {
 	t.Helper()
 	g = newRevokedGroup(t, 3)
 	a = newManagedAccount(t, g.f, g.b, g.ws)
@@ -89,6 +96,9 @@ func restoreWithItsOwnKey(t *testing.T) (g *revokedGroup, a managedAccount, l lo
 		c.RecoveryRestore = &yes
 	})
 
+	if before != nil {
+		before(g)
+	}
 	request := recoveryRequest(l.snapshot)
 	got := g.recover(l, l.policy, request)
 	var op api.Operation
@@ -129,7 +139,7 @@ const recoveryKeyColumns = "id,workspace_id,account_id,destination_id,holder_ser
 // likes. The latch takes at most 1,000 a statement, each workspace's oldest before any workspace's
 // second, so another workspace's key whose restore just ended is latched in the first statement.
 func TestManyEndedRecoveryKeysDontHoldUpAnotherWorkspacesLatch(t *testing.T) {
-	g, _, _, recoveryKeys := restoreWithItsOwnKey(t)
+	g, _, _, recoveryKeys := restoreWithItsOwnKey(t, nil)
 	key := recoveryKeys()[0]
 	other := g.b.createWorkspaceWithoutMFARequirement("Other").Id
 	// No sweep runs from here on, so only the test latches the clones. One may have latched the

@@ -36,27 +36,33 @@ func (k *keysFixture) revocationPair(t *testing.T) revocationPair {
 	return p
 }
 
-// latchedPair is a managed destination in each workspace whose active key is latched for
-// revocation, as a revocation of its server would, with the destinations' re-mints parked for a
-// day so a pass only revokes. The fixture's workspace's turn comes first.
+// latchedPair is a managed destination in each workspace and its active key, which latch latches
+// for revocation, as a revocation of its server would, with the destinations' re-mints parked for
+// a day so a pass only revokes. The fixture's workspace's turn comes first.
 type latchedPair struct {
 	destinations [2]uuid.UUID
 	keys         [2]api.BackupStorageKey
 }
 
-// latched makes the pair's destinations, the fixture's workspace's first, and latches their keys.
-func (k *keysFixture) latched(t *testing.T, p revocationPair) *latchedPair {
+// paired makes the pair's destinations, the fixture's workspace's first, with their keys active.
+func (k *keysFixture) paired(t *testing.T, p revocationPair) *latchedPair {
 	t.Helper()
 	var d, od api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	k.b.call("POST", p.o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": p.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": p.account}, 201, &od)
-	l := &latchedPair{destinations: [2]uuid.UUID{d.Id, od.Id}, keys: [2]api.BackupStorageKey{d.Keys[0], od.Keys[0]}}
+	return &latchedPair{destinations: [2]uuid.UUID{d.Id, od.Id}, keys: [2]api.BackupStorageKey{d.Keys[0], od.Keys[0]}}
+}
+
+// latched makes the pair's destinations and latches their keys.
+func (k *keysFixture) latched(t *testing.T, p revocationPair) *latchedPair {
+	t.Helper()
+	l := k.paired(t, p)
 	k.latch(t, p, l)
 	return l
 }
 
-// again re-mints the pair's destinations, whose keys are revoked, and latches their new keys.
-func (k *keysFixture) again(t *testing.T, p revocationPair, l *latchedPair) {
+// again re-mints the pair's destinations, whose keys are revoked, giving each a new active key.
+func (k *keysFixture) again(t *testing.T, l *latchedPair) {
 	t.Helper()
 	k.exec(t, `UPDATE backup_destinations SET remint_next_at=NULL WHERE id = ANY($1)`, l.destinations[:])
 	k.run(t, keySweep{})
@@ -74,7 +80,6 @@ func (k *keysFixture) again(t *testing.T, p revocationPair, l *latchedPair) {
 			return true
 		})
 	}
-	k.latch(t, p, l)
 }
 
 func (k *keysFixture) latch(t *testing.T, p revocationPair, l *latchedPair) {
@@ -97,7 +102,7 @@ func (k *keysFixture) atAWS(ws uuid.UUID, user string) bool {
 // claim, so a later pass asks AWS again and records it. This holds whether the lock is held through
 // the process's write turn or by another process holding the workspace's row.
 func TestAWorkspaceHoldingItsLockCantStopAnotherWorkspacesRevocation(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	p := k.revocationPair(t)
 	holds := []struct {
@@ -126,18 +131,36 @@ func TestAWorkspaceHoldingItsLockCantStopAnotherWorkspacesRevocation(t *testing.
 	var l *latchedPair
 	for i, h := range holds {
 		if i == 0 {
-			l = k.latched(t, p)
+			l = k.paired(t, p)
 		} else {
-			k.again(t, p, l)
+			k.again(t, l)
 		}
 		held, free := l.keys[0], l.keys[1]
+		// No pass may run between the latch and the hold, which the latch's writes, needing the row,
+		// can't be made under: one would revoke both keys. With the workers stopped from the latch
+		// until the lock is held, every pass that finds the keys due finds it held, each timed by its
+		// job: one waiting when the workers stopped, such as the minute's periodic one, which the
+		// restarted workers' start-up sweep is taken for, or else that start-up sweep. The re-mints
+		// and passes the test's writes asked for have finished first, so none runs once the workers
+		// restart, where it could wait on the held lock or ask for another pass.
+		k.idle(t)
+		start := stopWorkers(t, k.f)
+		k.latch(t, p, l)
+		var last int64
+		var waiting []int64
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT coalesce(max(id),0),coalesce(array_agg(id) FILTER (WHERE kind=$1 AND finalized_at IS NULL),'{}') FROM river_job`, keySweep{}.Kind()).Scan(&last, &waiting); err != nil {
+			t.Fatal(err)
+		}
 		release := sync.OnceFunc(h.hold())
 		defer release()
-		began := time.Now()
-		k.run(t, keySweep{})
-		took := time.Since(began)
+		start()
 		release()
-		t.Logf("with %s held, the pass took %s", h.name, took)
+		var passes int
+		var took time.Duration
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*),coalesce(max(finalized_at - attempted_at),'0') FROM river_job WHERE kind=$1 AND (id > $2 OR id = ANY($3)) AND state='completed'`, keySweep{}.Kind(), last, waiting).Scan(&passes, &took); err != nil || passes == 0 {
+			t.Fatalf("with %s held, no pass ran: %v", h.name, err)
+		}
+		t.Logf("with %s held, the longest of %d passes took %s", h.name, passes, took)
 		if state, _ := k.keyState(t, free.Id); state != "revoked" || k.atAWS(p.o.ws, free.UserName) {
 			t.Fatalf("with %s held, the other workspace's key is %s, at AWS %v; want revoked", h.name, state, k.atAWS(p.o.ws, free.UserName))
 		}
@@ -196,9 +219,15 @@ func takeRevocation(ctx context.Context, q *db.Queries) (uuid.UUID, uuid.UUID, e
 // one of them. Now each workspace with a key due has one claimed before any has a second, so the
 // other workspace's key is the second claimed and is revoked in the next pass.
 func TestManyDueKeysDelayAnotherWorkspacesRevocationByOneTurn(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	p := k.revocationPair(t)
+	// From the keys brought due to the claims below, no pass may run: one would take the turns the
+	// claims are meant to, and the sweep runs every minute, and whenever work asks for it. The
+	// other workspace's first check has run first, so the restarted workers run only the pass the
+	// test asserts on.
+	k.idle(t)
+	start := stopWorkers(t, k.f)
 	k.dueKeys(t, p.o.ws, p.account, 2000)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -232,9 +261,9 @@ func TestManyDueKeysDelayAnotherWorkspacesRevocationByOneTurn(t *testing.T) {
 	if err = tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	// A pass revokes the key, and the other workspace's found users in what is left of their share.
-	k.run(t, keySweep{})
+	// The next pass, the restarted workers' start-up sweep, or one waiting that it is taken for,
+	// revokes the key, and the other workspace's found users in what is left of their share.
+	start()
 	if state, _ := k.keyState(t, d.Keys[0].Id); state != "revoked" || k.atAWS(k.ws, d.Keys[0].UserName) {
 		t.Fatalf("the key behind 2,000 others is %s, want revoked", state)
 	}
@@ -252,9 +281,12 @@ func TestManyDueKeysDelayAnotherWorkspacesRevocationByOneTurn(t *testing.T) {
 // with any next attempt, queue their workspace no earlier than the import, and a stalled
 // workspace's turn is passed by, not its keys.
 func TestARevocationClaimReadsABoundedNumberOfRows(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	p := k.revocationPair(t)
+	// No pass may run from here on: one would take the turns and keys the claims below are meant
+	// to. The test ends with the workers stopped.
+	stopWorkers(t, k.f)
 	var od api.BackupDestination
 	k.b.call("POST", p.o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": p.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": p.account}, 201, &od)
 	var before time.Time
@@ -372,8 +404,11 @@ func TestARevocationClaimReadsABoundedNumberOfRows(t *testing.T) {
 // reads the workspace's keys only once it holds the turn, and the write brings the turn forward as
 // it commits, so it waits for the claim and does so after the claim has moved the turn on.
 func TestAKeyLatchedDuringARevocationClaimKeepsItsTurn(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
+	// No pass may run from here on: one would take the turn the claims below are meant to, or
+	// revoke the key before the last of them. The test ends with the workers stopped.
+	stopWorkers(t, k.f)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	k.exec(t, `UPDATE backup_destinations SET remint_next_at=clock_timestamp() + interval '1 day' WHERE id=$1`, d.Id)
@@ -438,9 +473,12 @@ func TestAKeyLatchedDuringARevocationClaimKeepsItsTurn(t *testing.T) {
 // holds up only that workspace's expired mints: the latch skips them, latches every other
 // workspace's at once, and never waits on the turn as it commits.
 func TestAHeldRevocationTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	p := k.revocationPair(t)
+	// No pass may run from here on: its latching would latch the expired mints the test latches.
+	// The test ends with the workers stopped.
+	stopWorkers(t, k.f)
 	var d, od api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	k.b.call("POST", p.o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": p.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": p.account}, 201, &od)
@@ -496,7 +534,7 @@ func TestAHeldRevocationTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
 // A mint's deadline can't be stored so late that adding to it fails, as one from an archive could
 // be: latching such a key would fail the statement that latches every workspace's ended restores.
 func TestAMintDeadlineNearTheLargestTimeIsRefused(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	_, err := k.f.st.Pool.Exec(context.Background(), `UPDATE backup_storage_keys SET mint_deadline='294276-12-31T23:57:00Z' WHERE id=$1`, d.Keys[0].Id)
@@ -515,7 +553,7 @@ func TestAMintDeadlineNearTheLargestTimeIsRefused(t *testing.T) {
 // the next workspace's key is revoked although its account takes that whole second to answer, and
 // a third workspace's key, whose turn comes with less than that left, isn't claimed.
 func TestASlowWorkspaceLeavesTheNextItsTimeToAskAWS(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	p := k.revocationPair(t)
 	third := k.workspaceAccount(t, "Third")

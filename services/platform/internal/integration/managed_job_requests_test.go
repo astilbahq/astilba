@@ -175,8 +175,8 @@ func jobsSettled(t *testing.T, f *fixture, kinds string, except ...int64) {
 // the workers stopped; River's periodic passes come every minute, and a test can't rule one out by
 // timing. Jobs asked for meanwhile wait, and run once start has started the workers again. start
 // returns once the restarted workers have queued their start-up runs and the backup jobs among
-// them, and any asked for meanwhile, have finished, as the fixture's had before its first step. A test that ends with the workers stopped
-// needn't call it.
+// them, and any asked for meanwhile, have finished, as the fixture's had before its first step. A
+// test that ends with the workers stopped needn't call it.
 func stopWorkers(t *testing.T, f *fixture) (start func()) {
 	t.Helper()
 	ctx := context.Background()
@@ -359,7 +359,6 @@ var requested = &river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{B
 // delete unmanaged keys run again.
 func TestAKilledJobFreesItsSlotWithinMinutes(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	if err := k.f.execution.Stop(ctx); err != nil {
 		t.Fatal(err)
