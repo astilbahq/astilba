@@ -37,14 +37,14 @@ Choose the starter or 250-service workspace. Each has separate browser-local sto
 | React / React DOM                     | 19.3.1        | MIT        |
 | React Flow (`@xyflow/react`)          | 12.12.0       | MIT        |
 | Panda dev, Vite plugin and presets    | 2.4.0         | MIT        |
-| Vite+ / React plugin                  | 1.4.0 / 6.1.2 | MIT        |
+| Vite+ / React plugin                  | 1.6.0 / 6.1.2 | MIT        |
 | TypeScript                            | 7.0.2         | Apache-2.0 |
 | Playwright test                       | 1.65.1        | Apache-2.0 |
 | axe Playwright integration / axe-core | 4.14.0        | MPL-2.0    |
 | React / React DOM type declarations   | 19.3.0        | MIT        |
 | Node type declarations                | 24.19.2       | MIT        |
 
-Vite+ supplies Vite 8.3.5, Oxlint/Oxfmt and type checking. Shared lint/format settings live in the root `vite.config.ts`; the local config keeps the Panda/React plugins and preview settings. See [frontend development](../../docs/frontend-development.md) for the toolchain conventions.
+Vite+ supplies Vite 8.3.7, Oxlint/Oxfmt and type checking. Shared lint/format settings live in the root `vite.config.ts`; the local config keeps the Panda/React plugins and preview settings. See [frontend development](../../docs/frontend-development.md) for the toolchain conventions.
 
 Direct dependencies are exact and transitive resolutions are in the root lockfile. The workspace retains its 24-hour release-age gate and explicit build-script permissions. Parcel watcher's source-build hook is denied: supported platforms use its optional prebuilt binary. No React Compiler or automatic layout engine is enabled. Panda's generated styles and the production build stay uncommitted.
 

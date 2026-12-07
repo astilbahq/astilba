@@ -429,7 +429,7 @@ export default interface Resources {
       "checkFailed": "The latest check failed: {{reason}}",
       "checked": "Last checked {{date}}.",
       "checking": "Checking…",
-      "deletingKeys": "A check found {{count}} access key that management didn’t make on one of its users, and is deleting it. It may still work until a check confirms it’s gone. Someone holding the admin key may have made it." | "Checks found {{count}} access keys that management didn’t make on its users, and are deleting them. They may still work until a check confirms they’re gone. Someone holding the admin key may have made them.",
+      "deletingKeys": "Management found {{count}} access key that it didn’t make on one of its users, and is deleting it. It may still work until a check confirms it’s gone. Someone holding the admin key may have made it." | "Management found {{count}} access keys that it didn’t make on its users, and is deleting them. They may still work until a check confirms they’re gone. Someone holding the admin key may have made them.",
       "extraKeys": "The latest check that completed confirmed that {{count}} access key management didn’t make, found on one of its users, has been deleted. Someone holding the admin key may have made it." | "The latest check that completed confirmed that {{count}} access keys management didn’t make, found on its users, have been deleted. Someone holding the admin key may have made them.",
       "installation": "This installation",
       "notChecked": "Not checked yet.",
@@ -485,6 +485,7 @@ export default interface Resources {
     "failure": {
       "accessDenied": "AWS refused the request. Check that the admin policy is still attached to the admin user.",
       "accountChanged": "The admin key now belongs to another AWS account. Replace it with a key of the account it was added with.",
+      "countFailed": "Management couldn’t record the access keys it was about to delete, so it deleted none. It keeps retrying. Its logs give the kind of failure.",
       "credentialRefused": "AWS no longer accepts the account’s admin key. Replace it.",
       "deleteConflict": "AWS won’t delete the user while something else is attached to it, such as a console password, an MFA device, a group or another policy. Management keeps it denied all access meanwhile. Remove those in the AWS console so management can delete it.",
       "managementFailed": "Management couldn’t finish the check. It tries again after a minute, then less often while it keeps failing, up to once an hour. Its logs give the kind of failure.",
@@ -496,7 +497,8 @@ export default interface Resources {
       "superseded": "Replaced by a newer key.",
       "timeout": "AWS didn’t answer in time.",
       "unavailable": "AWS couldn’t be reached or failed.",
-      "userMissing": "Its IAM user is gone at AWS."
+      "userMissing": "Its IAM user is gone at AWS.",
+      "userReplaced": "Its IAM user was deleted and made again at AWS, so the key no longer works. Someone holding the admin key may have done it."
     },
     "found": {
       "accessKeys": "Access keys: {{keys}}",
@@ -515,6 +517,7 @@ export default interface Resources {
       "peer": "Tagged by a peer installation, and acknowledged on {{date}}.",
       "peerUnacknowledged": "Tagged by a peer installation, and no acknowledgement covers it as the latest check found it. Someone holding the admin key can make a user with a peer’s tag, or give another access key to one you acknowledged, so it raises an alert until you acknowledge it. If that installation didn’t make it, revoke it and replace the admin key.",
       "peerUnrecorded": "Tagged by a peer installation. The next successful check records what you’d acknowledge.",
+      "recreated": "It has the name of a user management made, but it isn’t that user, or management had already revoked that user. Only someone holding the admin key, or wider IAM rights, could have made it. Replace the admin key, since whoever made the user may hold it.",
       "revoke": "Revoke user",
       "revokeDescription": "Management takes away the user’s access and deletes it at AWS. Anything using its key, such as another installation’s backups, stops working. This can’t be undone. If nobody you know made it, replace the admin key too, since whoever made it may hold it.",
       "revokeFailing": "Management is revoking it, and its last attempt failed: {{reason}}",

@@ -104,7 +104,7 @@ func (s *Service) releaseDNSLease(lease dnsLease) {
 // fn gets a context of its own: a job's lease is only taken over after the job's deadline has
 // passed, and the job must still find that out and record what the provider did.
 func (s *Service) underDNSLease(ctx context.Context, lease dnsLease, fn func(context.Context, pgx.Tx) error) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dnsWrite)
+	ctx, cancel := detachedFor(ctx, dnsWrite)
 	defer cancel()
 	tx, e := s.Store.Pool.Begin(ctx)
 	if e != nil {
@@ -135,7 +135,7 @@ func (s *Service) underDNSLease(ctx context.Context, lease dnsLease, fn func(con
 // finds the name too, should that job be lost. When this job's request got no answer, the name
 // is due only after the margin a kept lease would have given it.
 func (s *Service) recheckAfterLostLease(ctx context.Context, a domainArgs, published *db.DNSPublicationTargetRow, unanswered bool) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dnsWrite)
+	ctx, cancel := detachedFor(ctx, dnsWrite)
 	defer cancel()
 	var delay time.Duration
 	if unanswered {

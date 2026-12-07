@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/astilbahq/astilba/services/platform/internal/awskeys/awsfake"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 )
 
 // The owner's actions ask for the key sweep, the account check or a destination's re-mint to run
@@ -230,8 +233,15 @@ type secondAccount struct {
 
 func (k *keysFixture) secondAccount(t *testing.T) secondAccount {
 	t.Helper()
-	w := k.b.createWorkspaceWithoutMFARequirement("Second")
-	admin := k.aws.AddAdmin(awsfake.Admin{Name: "astilba-admin-second", Path: "/", Within: awskeys.Path(w.Id.String()), Boundary: k.boundary})
+	return k.workspaceAccount(t, "Second")
+}
+
+// workspaceAccount makes a workspace named name with a storage account of its own in the fixture's
+// AWS account.
+func (k *keysFixture) workspaceAccount(t *testing.T, name string) secondAccount {
+	t.Helper()
+	w := k.b.createWorkspaceWithoutMFARequirement(name)
+	admin := k.aws.AddAdmin(awsfake.Admin{Name: "astilba-admin-" + strings.ToLower(name), Path: "/", Within: awskeys.Path(w.Id.String()), Boundary: k.boundary})
 	o := secondAccount{ws: w.Id, base: "/api/v1/workspaces/" + w.Id.String()}
 	var a api.BackupStorageAccount
 	k.b.call("POST", o.base+"/backup-storage-accounts", map[string]any{"name": "Backups", "accessKeyId": admin.AccessKeyID, "secretAccessKey": admin.SecretAccessKey, "boundary": k.boundary, "keyRotationDays": 90}, 201, &a)
@@ -336,4 +346,75 @@ func TestARetryAskedForWhileAReMintRunsMintsOnceItEnds(t *testing.T) {
 	k.rotated(t, d.Id, old.Id)
 	// The re-mint records its success once the key it made is active.
 	waitFor(t, "after the retry, the destination still shows its failure", 30*time.Second, func() bool { return k.destinations()[d.Id].RemintError == nil })
+}
+
+// requested is how management inserts the key sweep and the account check (keySweepNow,
+// accountCheckNow): one try, and a slot that a job waiting to retry doesn't hold.
+var requested = &river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateScheduled}}}
+
+// A job whose process was killed stays running, holding its slot, until River's rescuer frees it.
+// That is a few minutes for a kind that runs each minute, such as the key sweep, rather than the
+// hour it was. The account check, whose pass may run for nine and a half minutes, is left alone
+// until its Timeout, a minute after the pass must have ended, and then freed, so the checks that
+// delete unmanaged keys run again.
+func TestAKilledJobFreesItsSlotWithinMinutes(t *testing.T) {
+	k := newKeysFixture(t)
+	k.idle(t)
+	ctx := context.Background()
+	if err := k.f.execution.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	killed := func(job river.JobArgs, ran time.Duration) int64 {
+		t.Helper()
+		inserted, err := k.f.execution.Queue.Insert(ctx, job, requested)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.exec(t, `UPDATE river_job SET state='running',attempt=1,attempted_at=now()-make_interval(secs => $2),attempted_by=ARRAY['killed'] WHERE id=$1`, inserted.Job.ID, ran.Seconds())
+		return inserted.Job.ID
+	}
+	state := func(id int64) string {
+		t.Helper()
+		var s string
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT state FROM river_job WHERE id=$1`, id).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	restart := func() {
+		t.Helper()
+		if err := k.f.execution.Stop(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.f.execution.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// River rescues the key sweep after three minutes, and the account check after ten and a half.
+	sweep := killed(keySweep{}, 4*time.Minute)
+	check := killed(accountCheck{}, 9*time.Minute)
+	restart()
+	waitFor(t, "the killed key sweep wasn't freed", 60*time.Second, func() bool { return state(sweep) == "discarded" })
+	if got := state(check); got != "running" {
+		t.Fatalf("an account check that may still be running is %s", got)
+	}
+	// Until then it holds the slot: a check asked for is taken for it, and no other is queued.
+	listings := k.aws.Calls("ListUsers")
+	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	var since int
+	if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind=$1 AND id>$2`, accountCheck{}.Kind(), check).Scan(&since); err != nil {
+		t.Fatal(err)
+	}
+	if since != 0 {
+		t.Fatalf("while the killed check holds its slot, %d checks were queued", since)
+	}
+
+	k.exec(t, `UPDATE river_job SET attempted_at=now()-interval '11 minutes' WHERE id=$1`, check)
+	restart()
+	waitFor(t, "the killed account check wasn't freed", 60*time.Second, func() bool { return state(check) == "discarded" })
+	// Once it is freed, the check asked for while it held the slot runs.
+	waitFor(t, "the check asked for while the slot was held never ran", 90*time.Second, func() bool { return k.aws.Calls("ListUsers") > listings })
+	if got := storageAccount(t, k.b, k.base); got.CheckError != nil {
+		t.Fatalf("the check asked for while the slot was held shows %+v", got)
+	}
 }

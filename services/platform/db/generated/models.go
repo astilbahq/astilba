@@ -183,6 +183,11 @@ type BackupKeyLatchTurn struct {
 	LastDestination *uuid.UUID `json:"last_destination"`
 }
 
+type BackupKeyRevocationTurn struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ReadyAt     time.Time `json:"ready_at"`
+}
+
 type BackupPolicy struct {
 	ID                   uuid.UUID `json:"id"`
 	WorkspaceID          uuid.UUID `json:"workspace_id"`
@@ -246,6 +251,7 @@ type BackupStorageAccount struct {
 	DeletingKeys        []string    `json:"deleting_keys"`
 	CheckFailures       int32       `json:"check_failures"`
 	LapsesAt            *time.Time  `json:"lapses_at"`
+	ReportedKeys        []string    `json:"reported_keys"`
 }
 
 type BackupStorageAcknowledgement struct {
@@ -288,6 +294,7 @@ type BackupStorageKey struct {
 	EncryptedSecret  []byte      `json:"encrypted_secret"`
 	CreatedAt        time.Time   `json:"created_at"`
 	ListsInstalls    pgtype.Bool `json:"lists_installs"`
+	IamUserID        pgtype.Text `json:"iam_user_id"`
 }
 
 type BuildArtifact struct {

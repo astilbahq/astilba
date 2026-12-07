@@ -309,49 +309,57 @@ const denyAll = `{"Version":"2012-10-17","Statement":[{"Sid":"Revoked","Effect":
 
 const policyName = "astilba-backup"
 
-// Mint creates spec's user, its policy and an access key, and returns the key. A user left by
-// an earlier attempt is reused if it is the same one, and any access key it already has is
-// deleted first, since its secret was lost with that attempt.
-func (c *Client) Mint(ctx context.Context, cred Credential, spec Spec) (Credential, error) {
+// Mint creates spec's user, its policy and an access key, and returns the key and the user's IAM
+// user ID, which a user made again under the same name doesn't share. A user left by an earlier
+// attempt is reused if it is the same one, and any access key it already has is deleted first,
+// since its secret was lost with that attempt.
+func (c *Client) Mint(ctx context.Context, cred Credential, spec Spec) (Credential, string, error) {
 	if !strings.HasSuffix(spec.Scope, "/") || spec.User == "" || !strings.HasPrefix(spec.Path, "/astilba/") || spec.Bucket == "" || !ValidRegion(spec.Region) {
-		return Credential{}, fmt.Errorf("awskeys: invalid spec")
+		return Credential{}, "", fmt.Errorf("awskeys: invalid spec")
 	}
 	client := c.iamClient(cred)
 	tags := make([]iamtypes.Tag, 0, len(spec.Tags))
 	for k, v := range spec.Tags {
 		tags = append(tags, iamtypes.Tag{Key: aws.String(k), Value: aws.String(v)})
 	}
-	_, err := client.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String(spec.User), Path: aws.String(spec.Path), PermissionsBoundary: aws.String(spec.Boundary), Tags: tags})
+	created, err := client.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String(spec.User), Path: aws.String(spec.Path), PermissionsBoundary: aws.String(spec.Boundary), Tags: tags})
 	var exists *iamtypes.EntityAlreadyExistsException
+	var userID string
 	if errors.As(err, &exists) {
-		if err = c.sameUser(ctx, client, spec); err != nil {
-			return Credential{}, err
+		if userID, err = c.sameUser(ctx, client, spec); err != nil {
+			return Credential{}, "", err
 		}
 	} else if err != nil {
-		return Credential{}, classify(err)
+		return Credential{}, "", classify(err)
+	} else if created.User != nil {
+		userID = aws.ToString(created.User.UserId)
+	}
+	if userID == "" {
+		return Credential{}, "", ErrUnavailable
 	}
 	if _, err = client.PutUserPolicy(ctx, &iam.PutUserPolicyInput{UserName: aws.String(spec.User), PolicyName: aws.String(policyName), PolicyDocument: aws.String(Policy(spec))}); err != nil {
-		return Credential{}, classify(err)
+		return Credential{}, "", classify(err)
 	}
-	if err = c.deleteKeys(ctx, client, spec.User); err != nil {
-		return Credential{}, err
+	if err = c.deleteKeys(ctx, client, spec.User, nil); err != nil {
+		return Credential{}, "", err
 	}
 	out, err := client.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(spec.User)})
 	if err != nil || out.AccessKey == nil {
-		return Credential{}, classify(err)
+		return Credential{}, "", classify(err)
 	}
-	return Credential{AccessKeyID: aws.ToString(out.AccessKey.AccessKeyId), SecretAccessKey: aws.ToString(out.AccessKey.SecretAccessKey)}, nil
+	return Credential{AccessKeyID: aws.ToString(out.AccessKey.AccessKeyId), SecretAccessKey: aws.ToString(out.AccessKey.SecretAccessKey)}, userID, nil
 }
 
-// sameUser checks that an existing user with spec's name is the one an earlier attempt made.
-func (c *Client) sameUser(ctx context.Context, client *iam.Client, spec Spec) error {
+// sameUser checks that an existing user with spec's name is the one an earlier attempt made, and
+// returns its IAM user ID.
+func (c *Client) sameUser(ctx context.Context, client *iam.Client, spec Spec) (string, error) {
 	out, err := client.GetUser(ctx, &iam.GetUserInput{UserName: aws.String(spec.User)})
 	if err != nil || out.User == nil {
-		return classify(err)
+		return "", classify(err)
 	}
 	u := out.User
 	if aws.ToString(u.Path) != spec.Path || u.PermissionsBoundary == nil || aws.ToString(u.PermissionsBoundary.PermissionsBoundaryArn) != spec.Boundary {
-		return ErrUnavailable
+		return "", ErrUnavailable
 	}
 	got := map[string]string{}
 	for _, t := range u.Tags {
@@ -359,16 +367,27 @@ func (c *Client) sameUser(ctx context.Context, client *iam.Client, spec Spec) er
 	}
 	for k, v := range spec.Tags {
 		if got[k] != v {
-			return ErrUnavailable
+			return "", ErrUnavailable
 		}
 	}
-	return nil
+	return aws.ToString(u.UserId), nil
 }
 
-func (c *Client) deleteKeys(ctx context.Context, client *iam.Client, user string) error {
+// deleteKeys deletes every access key user has. When deleting is set, it is called with the keys
+// listed before any is deleted, and an error from it deletes none.
+func (c *Client) deleteKeys(ctx context.Context, client *iam.Client, user string, deleting func(ids []string) error) error {
 	out, err := client.ListAccessKeys(ctx, &iam.ListAccessKeysInput{UserName: aws.String(user)})
 	if err != nil {
 		return classify(err)
+	}
+	if deleting != nil && len(out.AccessKeyMetadata) > 0 {
+		ids := make([]string, 0, len(out.AccessKeyMetadata))
+		for _, k := range out.AccessKeyMetadata {
+			ids = append(ids, aws.ToString(k.AccessKeyId))
+		}
+		if err := deleting(ids); err != nil {
+			return err
+		}
 	}
 	for _, k := range out.AccessKeyMetadata {
 		if _, err = client.DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{UserName: aws.String(user), AccessKeyId: k.AccessKeyId}); err != nil && classify(err) != ErrNotFound {
@@ -408,7 +427,9 @@ func (c *Client) Probe(ctx context.Context, key Credential, spec Spec) error {
 }
 
 // Revoke takes user's access away and deletes it: a deny-all policy first, so the user can do
-// nothing even while its keys are deleted, then its access keys, its policy and the user. It
+// nothing even while its keys are deleted, then its access keys, its policy and the user. When
+// deleting is set, Revoke calls it with the user's access keys as it lists them, before deleting
+// any, and deletes none if it fails, so the caller can record the keys it is about to delete. It
 // reports gone when the user no longer exists, and ErrUnlisted when IAM refused the user by name
 // and doesn't list it under path. A deny-all AWS refuses, for example because someone
 // with the admin key filled the user's inline policy quota, doesn't stop the rest: deleting the
@@ -416,7 +437,7 @@ func (c *Client) Probe(ctx context.Context, key Credential, spec Spec) error {
 // Revoke reports ErrConflict, so it stays unable to act until it is deleted. The caller must have
 // checked that cred belongs to the account the user was minted in, or a missing user proves
 // nothing.
-func (c *Client) Revoke(ctx context.Context, cred Credential, path, user string) error {
+func (c *Client) Revoke(ctx context.Context, cred Credential, path, user string, deleting func(ids []string) error) error {
 	client := c.iamClient(cred)
 	deny := func() error {
 		_, err := client.PutUserPolicy(ctx, &iam.PutUserPolicyInput{UserName: aws.String(user), PolicyName: aws.String(policyName), PolicyDocument: aws.String(denyAll)})
@@ -429,7 +450,7 @@ func (c *Client) Revoke(ctx context.Context, cred Credential, path, user string)
 	if errors.Is(denied, ErrNotFound) || errors.Is(denied, ErrUnlisted) {
 		return denied
 	}
-	if err := c.deleteKeys(ctx, client, user); err != nil {
+	if err := c.deleteKeys(ctx, client, user, deleting); err != nil {
 		return errors.Join(denied, err)
 	}
 	// With its access keys gone the user can sign nothing, deny-all or not.

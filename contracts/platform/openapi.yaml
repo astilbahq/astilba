@@ -10273,10 +10273,17 @@
         installationId: {type: string, maxLength: 128, description: "Its astilba:installation tag, as found."}
         serverId: {type: string, maxLength: 128, description: "Its astilba:server tag, as found."}
         bounded: {type: boolean, description: "Whether it has the account's permissions boundary."}
-        peer: {type: boolean, description: "Whether its installation is one of the account's peers."}
+        peer: {type: boolean, description: "Whether its installation is one of the account's peers. Never for a user made again (recreated)."}
         revoking: {type: boolean, description: "Whether management is revoking it."}
+        recreated:
+          type: boolean
+          description: >-
+            Whether it has the name of a user management made but isn't that user, by its IAM user ID, or management had
+            revoked that user over an hour before and didn't learn its ID. Someone holding the admin key, or wider IAM
+            rights, made it again under the name. Management revokes it without asking, whatever its tags say, though one
+            without the boundary has to be deleted in the AWS console; it is never a peer's, and it raises backup_account.
         lastError: {type: string, maxLength: 80, nullable: true, description: "While it is being revoked, why the last attempt failed."}
-      required: [id, userName, userId, accessKeyIds, installationId, serverId, bounded, peer, acknowledgedAt, revoking, lastError]
+      required: [id, userName, userId, accessKeyIds, installationId, serverId, bounded, peer, acknowledgedAt, revoking, recreated, lastError]
     BackupStorageAccount:
       type: object
       additionalProperties: false
@@ -10311,12 +10318,12 @@
         extraKeysDeleted:
           type: integer
           description: >-
-            Access keys that checks found on minted users that management never made and deleted, which the latest
+            Access keys that checks or revocations found on minted users that management never made and deleted, which the latest
             check that completed confirmed gone.
         extraKeysPending:
           type: integer
           description: >-
-            Access keys that checks found on minted users that management never made and set out to delete, which no
+            Access keys that checks or revocations found on minted users that management never made and set out to delete, which no
             check that completed has yet confirmed gone, so they may still work. A check that fails at AWS while any remain is tried
             again after a minute, then less often while it keeps failing, up to once an hour.
       required: [id, name, awsAccount, adminArn, boundary, path, installationId, generation, peers, keyRotationDays, checkedAt, checking, checkError, foundUsers, extraKeysDeleted, extraKeysPending]
