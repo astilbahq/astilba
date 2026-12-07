@@ -16,7 +16,7 @@ import (
 // woken in another workspace, one of which has no active key and 9,990 it never activated, older
 // than the one it did, and so does a claim in that workspace.
 func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -31,6 +31,9 @@ func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
 	}
 	var od api.BackupDestination
 	k.b.call("POST", o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": crafted.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": account}, 201, &od)
+	// From here on no pass may run: one would take the turns the claims below are meant to, and
+	// the sweep runs every minute, and again whenever its client is elected.
+	stopWorkers(t, k.f)
 	const destinations, keys = 2000, 9990
 	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,revoked_at,created_at)
 		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-unused-'||g,'revoked',clock_timestamp(),k.created_at - interval '1 day'
@@ -95,7 +98,7 @@ func TestARemintClaimReadsABoundedNumberOfRows(t *testing.T) {
 // than at every pass, and a change that could make it need one sooner, such as its account's
 // rotation period, wakes it.
 func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -138,11 +141,13 @@ func TestAHealthyDestinationWaitsForItsRotation(t *testing.T) {
 // otherwise the latch, holding the expired key, and a revocation of its server, holding the turn
 // and then revoking the key, would each wait on the other.
 func TestAnOpenRevocationDoesntHoldUpTheExpiredMintLatch(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	k.run(t, keySweep{})
+	// From here on no pass may run: its own latch would take the expired key this test's does.
+	stopWorkers(t, k.f)
 	var expired uuid.UUID
 	if err := k.f.st.Pool.QueryRow(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,mint_deadline)
 		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-expired','minting',clock_timestamp() - interval '1 minute'
@@ -187,7 +192,7 @@ func TestAnOpenRevocationDoesntHoldUpTheExpiredMintLatch(t *testing.T) {
 // only that workspace's expired mints: the latch skips them, latches every other workspace's at
 // once, and latches the held one's in a later pass.
 func TestAHeldTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -200,6 +205,8 @@ func TestAHeldTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
 	var od api.BackupDestination
 	k.b.call("POST", o.base+"/backup-destinations", map[string]any{"name": "Managed", "kind": "s3", "serverId": other.server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": account}, 201, &od)
 	k.run(t, keySweep{})
+	// From here on no pass may run: its own latch would take the expired keys this test's does.
+	stopWorkers(t, k.f)
 	expired := map[uuid.UUID]uuid.UUID{}
 	for _, key := range []uuid.UUID{d.Keys[0].Id, od.Keys[0].Id} {
 		var id, ws uuid.UUID
@@ -280,7 +287,7 @@ func TestAHeldTurnHoldsUpOnlyItsOwnExpiredMints(t *testing.T) {
 // pass's, and its turn has already moved behind every workspace waiting, so the next workspace's
 // destination is still looked at in that pass, and the held one is in the next.
 func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -295,7 +302,9 @@ func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
 	k.run(t, keySweep{})
 
 	// Both owners ask for a new key; the first workspace's turn is readiest, and its destination's
-	// wake is held by a write.
+	// wake is held by a write. Until the write holds it, no pass may run: asking readies both
+	// destinations, and one would claim the first before it is held.
+	start := stopWorkers(t, k.f)
 	k.exec(t, `UPDATE backup_destinations SET rekey_requested_at=clock_timestamp() WHERE id = ANY($1)`, []uuid.UUID{d.Id, od.Id})
 	k.exec(t, `UPDATE backup_remint_turns SET ready_at=clock_timestamp() - CASE WHEN workspace_id=$1 THEN interval '2 minutes' ELSE interval '1 minute' END WHERE workspace_id = ANY($2)`, k.ws, []uuid.UUID{k.ws, o.ws})
 	holder, err := k.f.st.Pool.Begin(ctx)
@@ -306,6 +315,7 @@ func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
 	if _, err = holder.Exec(ctx, `SELECT FROM backup_remint_wakes WHERE destination_id=$1 FOR UPDATE`, d.Id); err != nil {
 		t.Fatal(err)
 	}
+	start()
 	queued := func(destination uuid.UUID) bool {
 		t.Helper()
 		var queued bool
@@ -334,11 +344,13 @@ func TestAHeldUpRemintLookCostsOnlyItsWorkspacesTurn(t *testing.T) {
 // The latch of expired mints takes at most 1,000 keys a statement, those whose deadline passed
 // longest ago first, so however many a restart left, each pass makes progress within its part.
 func TestTheExpiredMintLatchTakesTheOldestThousandAtATime(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	k.run(t, keySweep{})
+	// From here on no pass may run: its own latch would take keys this test's latches count.
+	stopWorkers(t, k.f)
 	if _, err := k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,state,mint_deadline)
 		SELECT gen_random_uuid(),k.workspace_id,k.account_id,k.destination_id,k.holder_server_id,'server',k.scope,'astilba-expired-'||g,'minting',clock_timestamp() - make_interval(mins => g)
 		FROM backup_storage_keys k,generate_series(1,1001) g WHERE k.id=$1`, d.Keys[0].Id); err != nil {

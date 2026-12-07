@@ -17,7 +17,7 @@ import (
 // looked at yet. The key sweep's pass still installs another workspace's rotated key, rather than
 // spending itself on the imported keys, and a key with no install waiting is left for an hour.
 func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
 	var policy backup.Policy
@@ -36,6 +36,10 @@ func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
 	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
 		t.Fatal(err)
 	}
+	// From the crafted keys to the claims below, no pass may run: one would take the turns the
+	// claims are meant to, and the sweep runs every minute, and again whenever its client is
+	// elected.
+	start := stopWorkers(t, k.f)
 	installs := []map[string]any{}
 	for range 25 {
 		installs = append(installs, map[string]any{"policy": crafted.policy.ID.String(), "generation": crafted.policy.Generation})
@@ -86,8 +90,12 @@ func TestImportedKeyInstallsDontHoldUpAnotherWorkspacesInstall(t *testing.T) {
 	if err = tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	start()
 
-	// One pass queues the rotated key's install, which the server then takes.
+	// A pass queues the rotated key's install, which the server then takes: one since the claims,
+	// such as the restarted workers' start-up sweep, or the one the rotation asked for, if the
+	// re-mint finished while that ran. The claims above, rolled back, showed the order a pass takes
+	// the turns in.
 	b := k.installed(t)
 	if b.Installation.Policy.ID != policy.ID || b.Installation.Policy.Generation <= policy.Generation {
 		t.Fatalf("installed %s at generation %d, want %s past %d", b.Installation.Policy.ID, b.Installation.Policy.Generation, policy.ID, policy.Generation)
