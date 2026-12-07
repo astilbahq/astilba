@@ -259,10 +259,10 @@ func installRequestKey(key, policy uuid.UUID, generation int64, attempt int32) u
 // Installs are database work that takes milliseconds apiece. They come before revocation, which
 // waits on AWS, and may use keyInstallBudget of the key sweep's pass, and each workspace
 // keyInstallShare of that, so revocation keeps the rest of the pass and each pass gives at least
-// keyInstallBudget/keyInstallShare workspaces a turn.
+// keyInstallBudget/keyInstallShare (3) workspaces a turn.
 const (
-	keyInstallBudget = 1500 * time.Millisecond
-	keyInstallShare  = 500 * time.Millisecond
+	keyInstallBudget = 1200 * time.Millisecond
+	keyInstallShare  = 400 * time.Millisecond
 )
 
 // queueKeyInstalls queues the installs re-mints are waiting for, a key at a time, until no key's

@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -167,8 +168,15 @@ type secondAccount struct {
 
 func (k *keysFixture) secondAccount(t *testing.T) secondAccount {
 	t.Helper()
-	w := k.b.createWorkspaceWithoutMFARequirement("Second")
-	admin := k.aws.AddAdmin(awsfake.Admin{Name: "astilba-admin-second", Path: "/", Within: awskeys.Path(w.Id.String()), Boundary: k.boundary})
+	return k.workspaceAccount(t, "Second")
+}
+
+// workspaceAccount makes a workspace named name with a storage account of its own in the fixture's
+// AWS account.
+func (k *keysFixture) workspaceAccount(t *testing.T, name string) secondAccount {
+	t.Helper()
+	w := k.b.createWorkspaceWithoutMFARequirement(name)
+	admin := k.aws.AddAdmin(awsfake.Admin{Name: "astilba-admin-" + strings.ToLower(name), Path: "/", Within: awskeys.Path(w.Id.String()), Boundary: k.boundary})
 	o := secondAccount{ws: w.Id, base: "/api/v1/workspaces/" + w.Id.String()}
 	var a api.BackupStorageAccount
 	k.b.call("POST", o.base+"/backup-storage-accounts", map[string]any{"name": "Backups", "accessKeyId": admin.AccessKeyID, "secretAccessKey": admin.SecretAccessKey, "boundary": k.boundary, "keyRotationDays": 90}, 201, &a)
