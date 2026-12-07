@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,21 +33,19 @@ type keysFixture struct {
 	ws uuid.UUID
 }
 
+// newKeysFixture is ready once the workers' start-up runs have finished, so that no pass a test
+// didn't ask for starts after its first writes. The workers queue those runs together once their
+// client is elected, which can be seconds after the fixture starts, and a start-up key sweep or
+// account check that runs beside a test's steps can claim what the test's own pass was meant to:
+// that pass then finds nothing due, and the test asserts while the other is still under way. Once
+// the key job's start-up run has finished, the sweep's and the check's have been queued, and idle
+// waits for them. The next periodic runs come a minute on; a test whose steps must not overlap one
+// runs them with the workers stopped (see stopWorkers).
 func newKeysFixture(t *testing.T) *keysFixture {
 	t.Helper()
 	x := newBindingFixture(t)
 	a := newManagedAccount(t, x.f, x.b, x.first.ws)
-	return &keysFixture{bindingFixture: x, managedAccount: a, ws: x.first.ws}
-}
-
-// newSettledKeysFixture is newKeysFixture once the workers' start-up runs have finished, for a
-// test whose sweep passes must start after its own writes. The workers queue those runs together
-// once their client is elected, which can be after the test's first writes, and a pass the test
-// asks for while the start-up sweep runs is taken for that one, which began before them. Once the
-// key job's start-up run has finished, the sweep's has been queued, and idle waits for it.
-func newSettledKeysFixture(t *testing.T) *keysFixture {
-	t.Helper()
-	k := newKeysFixture(t)
+	k := &keysFixture{bindingFixture: x, managedAccount: a, ws: x.first.ws}
 	keysJobDone(t, k.f)
 	k.idle(t)
 	return k
@@ -93,22 +92,22 @@ func (k *keysFixture) managed(name string, server uuid.UUID) map[string]any {
 	return map[string]any{"name": name, "kind": "s3", "serverId": server, "root": "", "endpoint": "", "bucket": "managed-backups", "region": "eu-west-2", "accountId": k.account.Id}
 }
 
-// run queues job and waits for it, and any other job of its kind, to complete. Work the owner asks
-// for queues its own run of the job, which may hold what the test's run would otherwise do, such
-// as a key's claim, until after the test's has ended.
+// run queues job and waits for it, and then for every other job of its kind, to finish. A pass
+// that work asked for, or a periodic one, may run beside the test's and claim what the test's pass
+// was meant to do, such as revoking a key; the test's pass then finds nothing due and ends first.
+// Only once no pass of the kind is left is what the passes did settled, whichever did it. Jobs of
+// other kinds, such as the re-mints a sweep queues, may still be running: a test waits for what
+// they make, or calls idle.
 func (k *keysFixture) run(t *testing.T, job interface{ Kind() string }) {
 	t.Helper()
 	runJob(t, k.f, job)
-	waitFor(t, job.Kind()+" jobs didn't finish", 30*time.Second, func() bool {
-		var n int
-		if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM river_job WHERE kind=$1 AND state IN ('available','running')`, job.Kind()).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n == 0
-	})
+	jobsSettled(t, k.f, strings.ReplaceAll(job.Kind(), "_", `\_`))
 }
 
-// runJob queues job at f's management and waits for it to complete.
+// runJob queues job at f's management and waits for it to complete. It fails at once, with the
+// job's errors, if the job fails. Another job of its kind may still be running, and may have
+// done what this one would have: a test that asserts what the pass did uses k.run, or waits for
+// the state it expects.
 func runJob(t *testing.T, f *fixture, job interface{ Kind() string }) {
 	t.Helper()
 	ctx := context.Background()
@@ -117,9 +116,13 @@ func runJob(t *testing.T, f *fixture, job interface{ Kind() string }) {
 		t.Fatal(err)
 	}
 	waitFor(t, job.Kind()+" didn't complete", 30*time.Second, func() bool {
-		var state string
-		if err := f.st.Pool.QueryRow(ctx, `SELECT state FROM river_job WHERE id=$1`, inserted.Job.ID).Scan(&state); err != nil {
+		var state, failures string
+		if err := f.st.Pool.QueryRow(ctx, `SELECT state,coalesce(errors::text,'') FROM river_job WHERE id=$1`, inserted.Job.ID).Scan(&state, &failures); err != nil {
 			t.Fatal(err)
+		}
+		switch state {
+		case "retryable", "discarded", "cancelled":
+			t.Fatalf("%s %d is %s: %s", job.Kind(), inserted.Job.ID, state, failures)
 		}
 		return state == "completed"
 	})

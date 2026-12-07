@@ -129,13 +129,78 @@ func (k *keysFixture) idle(t *testing.T) {
 // backupJobsIdle is idle for f's installation.
 func backupJobsIdle(t *testing.T, f *fixture) {
 	t.Helper()
-	waitFor(t, "the key jobs didn't finish", 30*time.Second, func() bool {
-		var n int
-		if err := f.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM river_job WHERE kind LIKE 'platform\_backup\_%' AND state IN ('available','running')`).Scan(&n); err != nil {
+	jobsSettled(t, f, `platform\_backup\_%`)
+}
+
+// jobsSettled waits until no job whose kind is LIKE kinds, other than those in except, is waiting
+// to run, running or waiting to be retried. A job that work asks for again as one ends is
+// inserted in the transaction that completes the one ending, so the count never passes through
+// nothing between the two.
+func jobsSettled(t *testing.T, f *fixture, kinds string, except ...int64) {
+	t.Helper()
+	ctx := context.Background()
+	unsettled := func() (n int) {
+		if err := f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind LIKE $1 AND state IN ('available','pending','running','retryable','scheduled') AND id <> ALL($2::bigint[])`, kinds, append([]int64{}, except...)).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
-		return n == 0
-	})
+		return n
+	}
+	for deadline := time.Now().Add(30 * time.Second); unsettled() > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().Before(deadline) {
+			continue
+		}
+		rows, err := f.st.Pool.Query(ctx, `SELECT id,kind,state,attempt,coalesce(errors::text,'') FROM river_job WHERE kind LIKE $1 AND state IN ('available','pending','running','retryable','scheduled') AND id <> ALL($2::bigint[])`, kinds, append([]int64{}, except...))
+		if err == nil {
+			for rows.Next() {
+				var id int64
+				var kind, state, failures string
+				var attempt int
+				if rows.Scan(&id, &kind, &state, &attempt, &failures) == nil {
+					t.Logf("job %d %s %s attempt %d %s", id, kind, state, attempt, failures)
+				}
+			}
+			rows.Close()
+		}
+		t.Fatalf("the %s jobs didn't finish", kinds)
+	}
+}
+
+// stopWorkers stops f's workers, waiting for the jobs they are running, so that no job runs until
+// the returned start is called: neither a pass work asks for nor a periodic one, nor the start-up
+// runs a re-elected leader queues. A test whose steps read or move what the key sweep claims, such
+// as install or re-mint turns, between its own writes and its own claims, takes those steps with
+// the workers stopped; River's periodic passes come every minute, and a test can't rule one out by
+// timing. Jobs asked for meanwhile wait, and run once start has started the workers again. start
+// returns once the restarted workers have queued their start-up runs and the backup jobs among
+// them, and any asked for meanwhile, have finished, as the fixture's had before its first step. A test that ends with the workers stopped
+// needn't call it.
+func stopWorkers(t *testing.T, f *fixture) (start func()) {
+	t.Helper()
+	ctx := context.Background()
+	if err := f.execution.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		var last int64
+		if err := f.st.Pool.QueryRow(ctx, `SELECT coalesce(max(id),0) FROM river_job`).Scan(&last); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.execution.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The client queues its start-up runs in one transaction once it is elected again, each
+		// marked periodic; the key job's is never merged into another, so once it is there, so are
+		// the backup jobs', which idle then waits for.
+		waitFor(t, "the restarted workers queued no start-up runs", 30*time.Second, func() bool {
+			var queued bool
+			if err := f.st.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM river_job WHERE kind='platform_custody_keys_v1' AND metadata @> '{"periodic":true}' AND id > $1)`, last).Scan(&queued); err != nil {
+				t.Fatal(err)
+			}
+			return queued
+		})
+		backupJobsIdle(t, f)
+	}
 }
 
 // storageAccount is the one storage account of the workspace at base, once its check, if one is
@@ -179,7 +244,6 @@ func (k *keysFixture) secondAccount(t *testing.T) secondAccount {
 // does while the request's transaction has the account's row, runs once that job has ended.
 func TestACheckAskedForAsTheAccountCheckEndsRuns(t *testing.T) {
 	k := newKeysFixture(t)
-	storageAccount(t, k.b, k.base)
 	o := k.secondAccount(t)
 	listing, list := gate(t, k.aws, "ListUsers")
 	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
@@ -204,7 +268,6 @@ func TestACheckAskedForAsTheAccountCheckEndsRuns(t *testing.T) {
 // the user's row hasn't committed, is revoked once that pass has ended.
 func TestARevocationAskedForAsTheKeySweepEndsRuns(t *testing.T) {
 	k := newKeysFixture(t)
-	storageAccount(t, k.b, k.base)
 	o := k.secondAccount(t)
 	first, second := "astilba-"+uuid.NewString(), "astilba-"+uuid.NewString()
 	tags := map[string]string{"astilba:installation": uuid.NewString()}

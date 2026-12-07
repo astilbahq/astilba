@@ -27,7 +27,6 @@ import (
 // needs the owner's identity confirmed recently, as the account's other changes do.
 func TestCheckNowNeedsRecentAuthentication(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	later := time.Now().Add(16 * time.Minute)
 	k.f.auth.Now = func() time.Time { return later }
 	r := <-k.b.send("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil)
@@ -45,7 +44,6 @@ func TestCheckNowNeedsRecentAuthentication(t *testing.T) {
 // has passed. A pass with nothing to check calls AWS for nothing.
 func TestCheckRequestsAreMergedWithinTheCooldown(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	k.f.execution.SetAccountCheckCooldown(time.Hour)
 	check := k.base + "/backup-storage-accounts/" + k.account.Id.String() + "/check"
 	listings, identities := k.aws.Calls("ListUsers"), k.aws.Calls("GetCallerIdentity")
@@ -197,7 +195,6 @@ func TestAKeyACheckDeletedIsReportedThoughTheCheckDoesnt(t *testing.T) {
 // meanwhile waits for it and is left for the next.
 func TestDeletionCountsSurviveOverlappingReports(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	if err := k.f.execution.Stop(ctx); err != nil {
 		t.Fatal(err)
@@ -369,7 +366,6 @@ func TestAKeyBeingDeletedIsReportedOnceConfirmedGone(t *testing.T) {
 // that release, lapses the same way rather than a day on.
 func TestAPreviousReleasesUnreportedClaimLapsesAfterItsLease(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	restart := func(claimed string) {
 		t.Helper()
@@ -537,7 +533,6 @@ func (r noRow) Scan(...any) error {
 // checked_at and a few pages, however many accounts there are, rather than every account.
 func TestAClaimWithNothingDueReadsFewAccounts(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	if err := k.f.execution.Stop(ctx); err != nil {
 		t.Fatal(err)

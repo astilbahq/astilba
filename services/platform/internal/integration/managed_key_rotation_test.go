@@ -53,21 +53,35 @@ func (k *keysFixture) rotated(t *testing.T, destination uuid.UUID, old uuid.UUID
 	return minted
 }
 
-// installed has the first server take the install the sweep queued and report the policy at its
-// generation, returning the install.
+// installed has a pass queue the installs that are due, and then the first server take the install
+// and report the policy at its generation, returning the install.
 func (k *keysFixture) installed(t *testing.T) backup.Command {
 	t.Helper()
 	k.run(t, keySweep{})
+	b := k.install(t)
+	k.scheduled(t, b)
+	return b
+}
+
+// install has the first server take the install a pass queued and report it done, returning it.
+func (k *keysFixture) install(t *testing.T) backup.Command {
+	t.Helper()
 	status, c := k.poll(t, k.first)
 	var b backup.Command
 	if status != 200 || c == nil || c.Backup == nil || json.Unmarshal(*c.Backup, &b) != nil || b.Action != "install" {
 		t.Fatalf("polled %d %+v, want an install", status, c)
 	}
 	agentRequest(t, k.f.server.Client(), k.f.server.URL, "/agent/v1/report", k.first.token, api.AgentReport{Id: c.Id, Generation: c.Generation, PlanHash: c.PlanHash, Sequence: 1, State: "succeeded", Steps: []api.ExecutionStep{}}, 204, nil)
+	return b
+}
+
+// scheduled has the first server report its schedule at the policy generation install b carried,
+// which is what tells management the server holds the new key. It needs no workers.
+func (k *keysFixture) scheduled(t *testing.T, b backup.Command) {
+	t.Helper()
 	k.first.sequence++
 	raw, _ := stablejson.Marshal(backup.Status{Enabled: true, PolicyID: b.Installation.Policy.ID, Generation: b.Installation.Policy.Generation, Next: time.Now().Add(time.Hour), Runs: []backup.Run{}})
 	agentRequest(t, k.f.server.Client(), k.f.server.URL, "/agent/v1/schedule-reports", k.first.token, map[string]any{"sequence": k.first.sequence, "status": jsontext.Value(raw)}, 204, nil)
-	return b
 }
 
 // An owner's rotation mints the destination a new key and installs it on its policies while the
@@ -107,8 +121,14 @@ func TestAnOwnerRotatesAKeyWithoutRevokingItsServer(t *testing.T) {
 		t.Fatalf("a request during the rotation answered %d %s", reply.status, reply.body)
 	}
 
-	// The old key stays active until the server has installed the new one.
-	b := k.installed(t)
+	// The old key stays active until the server has installed the new one, and the schedule report
+	// alone doesn't change that. No pass may run between the report and the check, so the workers
+	// are stopped for them: the sweep runs every minute, and again whenever its client is elected.
+	// The install reaches the server through the workers, so they stop once it has.
+	k.run(t, keySweep{})
+	b := k.install(t)
+	start := stopWorkers(t, k.f)
+	k.scheduled(t, b)
 	if b.Installation.Policy.ID != policy.ID || b.Installation.Policy.Generation <= policy.Generation {
 		t.Fatalf("installed %s at generation %d, want %s past %d", b.Installation.Policy.ID, b.Installation.Policy.Generation, policy.ID, policy.Generation)
 	}
@@ -118,6 +138,7 @@ func TestAnOwnerRotatesAKeyWithoutRevokingItsServer(t *testing.T) {
 	if state, _ := k.keyState(t, old.Id); state != "active" {
 		t.Fatalf("before the next pass the old key is %s", state)
 	}
+	start()
 	k.run(t, keySweep{})
 	if state, _ := k.keyState(t, old.Id); state != "revoked" {
 		t.Fatalf("after the server installed the new key, the old one is %s", state)

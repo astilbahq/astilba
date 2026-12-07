@@ -33,7 +33,6 @@ var uniqueNow = &river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true, ByS
 // transaction holding the first rather than holding the second against it.
 func TestUniqueJobsAskedForTogetherTakeTheirSlotsInOneOrder(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	q := k.f.execution.Queue
 	probe, err := k.f.st.Pool.Begin(ctx)
@@ -243,12 +242,14 @@ func TestACheckThatFailsInManagementIsShownAndBacksOff(t *testing.T) {
 	}
 	// Due again and failing again, it waits twice as long.
 	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=checked_at-interval '1 hour' WHERE id=$1`, k.account.Id)
-	runJob(t, k.f, accountCheck{})
+	// Another pass, such as a periodic one, may claim the account first; the check's failure is
+	// recorded once every pass has ended, whichever claimed it.
+	k.run(t, accountCheck{})
 	if failures, wait := retry(); failures != 2 || wait < 90*time.Second || wait > 125*time.Second {
 		t.Fatalf("after two failures: %d failures, due in %s", failures, wait)
 	}
 	k.exec(t, `UPDATE backup_storage_accounts SET check_failures=20,checked_at=checked_at-interval '1 hour' WHERE id=$1`, k.account.Id)
-	runJob(t, k.f, accountCheck{})
+	k.run(t, accountCheck{})
 	if failures, wait := retry(); failures != 21 || wait < 55*time.Minute || wait > time.Hour+5*time.Second {
 		t.Fatalf("after many failures: %d failures, due in %s", failures, wait)
 	}
@@ -288,7 +289,6 @@ func accountAlerting(t *testing.T, b *browser, base string, id uuid.UUID) bool {
 // still running, so it is left alone.
 func TestAnUnreportedClaimLapsesAfterItsLease(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	reported := func() time.Time {
 		var at time.Time
@@ -306,8 +306,8 @@ func TestAnUnreportedClaimLapsesAfterItsLease(t *testing.T) {
 	// Its last report is stamped later than the claim, as it is once the clock has stepped back.
 	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '11 minutes',lapses_at=now()-interval '1 minute',check_claim=check_claim+1,reported_at=now()+interval '1 hour' WHERE id=$1`, k.account.Id)
 	lapsed := reported()
-	// Another pass, such as the one the workers run at start, may claim the account before this
-	// one, which then finds nothing due and finishes while that check is still under way.
+	// Another pass, such as a periodic one, may claim the account before this one, which then finds
+	// nothing due and finishes while that check is still under way.
 	waitFor(t, "a lapsed claim wasn't checked again", 30*time.Second, func() bool {
 		runJob(t, k.f, accountCheck{})
 		return !reported().Equal(lapsed)
@@ -370,7 +370,10 @@ func TestACheckOvertakenByANewerOneRecordsNothing(t *testing.T) {
 	p.aws.DeleteUser(name)
 	p.aws.CreateUser(name, p.path, p.boundary, tags, "")
 	p.exec(t, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE id=$1`, id)
+	// Another check, such as a periodic one, may claim the account first and report for this one,
+	// which then finds nothing due: the report is in once every check but the stalled one has ended.
 	runJob(t, p.f, accountCheck{})
+	jobsSettled(t, p.f, `platform\_backup\_account\_check\_v1`, first.Job.ID)
 	p.exec(t, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE id=$1`, id)
 	resume()
 	waitFor(t, "the first check didn't finish", 30*time.Second, func() bool {
@@ -480,7 +483,6 @@ func (g *callGate) reached(t *testing.T) {
 // than a claim, as one is once the clock has stepped back, doesn't replace it.
 func TestAReleasedClaimIsAskedForOrDueAgain(t *testing.T) {
 	k := newKeysFixture(t)
-	k.idle(t)
 	ctx := context.Background()
 	// The claims below are made by hand, so no pass may claim the account between them.
 	if err := k.f.execution.Stop(ctx); err != nil {

@@ -94,7 +94,7 @@ func (k *keysFixture) activeKeys(t *testing.T, ws, destination uuid.UUID) int {
 // pass latches all the imported workspace's older keys, a thousand at a time within its share of
 // latching's part, and still revokes the other workspace's next rotated key.
 func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -208,7 +208,7 @@ func TestAnImportsKeysCantHoldUpAnotherWorkspacesRevocation(t *testing.T) {
 // due, with any install_next_at, queue their workspace no earlier than the import, behind
 // workspaces already waiting.
 func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -223,6 +223,14 @@ func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
 	crafted := newReportingPolicy(t, k.f, k.b, o.ws, "Crafted")
 	var account uuid.UUID
 	if err := k.f.st.Pool.QueryRow(ctx, `SELECT id FROM backup_storage_accounts WHERE workspace_id=$1`, o.ws).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	// From here on no pass may run: one would take the turns the claims below are meant to, and
+	// the sweep runs every minute, and again whenever its client is elected.
+	stopWorkers(t, k.f)
+	// The rotated key's installs are due, and its workspace waits, whether or not a pass the
+	// rotation asked for queued them already, as it does if the re-mint finished while it ran.
+	if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_keys SET install_next_at=NULL WHERE workspace_id=$1 AND state='active' AND lists_installs`, k.ws); err != nil {
 		t.Fatal(err)
 	}
 	listed, err := stablejson.Marshal([]map[string]any{{"policy": crafted.policy.ID.String(), "generation": crafted.policy.Generation}})
@@ -284,7 +292,7 @@ func TestAKeyInstallClaimReadsABoundedNumberOfRows(t *testing.T) {
 // turn finds no key, puts its readiness right, and leaves the next claim to another workspace, so a
 // stale turn costs one claim and can't hold the claim up.
 func TestAStaleInstallTurnDoesntHoldUpTheClaim(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -304,6 +312,8 @@ func TestAStaleInstallTurnDoesntHoldUpTheClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// From here on no pass may run: one would take the turns the claims below are meant to.
+	stopWorkers(t, k.f)
 	stale := uuid.New()
 	if _, err = k.f.st.Pool.Exec(ctx, `INSERT INTO backup_storage_keys(id,workspace_id,account_id,destination_id,holder_server_id,purpose,scope,user_name,access_key_id,state,activated_at,encrypted_secret,installs)
 		VALUES($1,$2,$3,$4,$5,'server',$6,'astilba-stale','AKIASTALE0000000','active',clock_timestamp(),'\x00'::bytea,$7::jsonb)`,
@@ -348,7 +358,7 @@ func TestAStaleInstallTurnDoesntHoldUpTheClaim(t *testing.T) {
 // claim reads the workspace's keys only once it holds the turn, so a write it doesn't see waits
 // for the turn and brings it forward after the claim has moved it on.
 func TestAKeyBroughtDueDuringAClaimKeepsItsTurn(t *testing.T) {
-	k := newSettledKeysFixture(t)
+	k := newKeysFixture(t)
 	ctx := context.Background()
 	var d api.BackupDestination
 	k.b.call("POST", k.base+"/backup-destinations", k.managed("Managed", k.first.server), 201, &d)
@@ -357,6 +367,8 @@ func TestAKeyBroughtDueDuringAClaimKeepsItsTurn(t *testing.T) {
 	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/rotate", nil, 204, nil)
 	k.run(t, keySweep{})
 	minted := k.rotated(t, d.Id, d.Keys[0].Id)
+	// From here on no pass may run: one would take the turn the claims below are meant to.
+	stopWorkers(t, k.f)
 	// The workspace's key isn't due for an hour, but its turn says it's ready.
 	if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_keys SET install_next_at=clock_timestamp() + interval '1 hour' WHERE workspace_id=$1 AND state='active' AND lists_installs`, k.ws); err != nil {
 		t.Fatal(err)

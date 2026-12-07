@@ -446,6 +446,13 @@ func TestTemplatePurgeSeesAPreviewChangedWhileItWaits(t *testing.T) {
 	ctx := t.Context()
 	preview := retiredTemplateWithoutPreviews(t, h)
 
+	// A background job that wants this workspace's write lock would take the process's turn for it
+	// and wait for the holder below, and the purge would then wait for its turn in the process,
+	// where no database session shows it. With the workers stopped, the purge is the only session
+	// that can queue for the lock.
+	if err := h.f.execution.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// This transaction stands in for any change to a preview: it holds the workspace write lock and
 	// brings the preview back.
 	tx, err := h.f.st.Pool.Begin(ctx)
@@ -460,15 +467,15 @@ func TestTemplatePurgeSeesAPreviewChangedWhileItWaits(t *testing.T) {
 	if _, err = tx.Exec(ctx, "UPDATE preview_requests SET state='blocked',note='Brought back while the purge waited.' WHERE workspace_id=$1 AND id=$2", h.ws, preview.Id); err != nil {
 		t.Fatal(err)
 	}
-	waiting := func() int {
+	// waiting says whether a session waits for the holder to lock the workspace.
+	waiting := func() bool {
 		t.Helper()
-		var n int
-		if err := h.f.st.Pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))", holder).Scan(&n); err != nil {
+		var found bool
+		if err := h.f.st.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid)) AND query LIKE '%-- name: LockWorkspaceByID%')`, holder).Scan(&found); err != nil {
 			t.Fatal(err)
 		}
-		return n
+		return found
 	}
-	before := waiting()
 	type answer struct {
 		status int
 		body   []byte
@@ -494,7 +501,7 @@ func TestTemplatePurgeSeesAPreviewChangedWhileItWaits(t *testing.T) {
 		body, err := io.ReadAll(response.Body)
 		answered <- answer{response.StatusCode, body, err}
 	}()
-	for deadline := time.Now().Add(10 * time.Second); waiting() <= before; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(30 * time.Second); !waiting(); time.Sleep(10 * time.Millisecond) {
 		select {
 		case a := <-answered:
 			t.Fatalf("the purge answered without waiting for the workspace lock: %d %s %v", a.status, a.body, a.err)
