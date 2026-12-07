@@ -17,7 +17,7 @@ import (
 // credential ciphertext and must be sealed with the management keyring before leaving the
 // management process. It is an internal offline-recovery source, never a browser archive response.
 func CaptureRecovery(ctx context.Context, tx pgx.Tx, ws uuid.UUID) ([]byte, error) {
-	capture, err := CaptureRecoveryBase(ctx, tx, ws, RecoveryWindowTarget, AllChanges, nil)
+	capture, err := CaptureRecoveryBase(ctx, tx, ws, RecoveryWindowTarget, AllChanges)
 	return capture.Raw, err
 }
 
@@ -31,12 +31,6 @@ type RecoveryCapture struct {
 	Changes     int
 }
 
-// RecoveryCapturing carries what one capture learns into the next, when a base is captured again
-// with a shorter window: the command identities it computed, by operation.
-type RecoveryCapturing struct {
-	identities map[uuid.UUID]string
-}
-
 // AllChanges asks CaptureRecoveryBase for everything in its window that fits.
 const AllChanges = -1
 
@@ -46,13 +40,8 @@ const AllChanges = -1
 // only the retired previews and history that window needs. It refuses a workspace whose
 // configuration and fixed history windows alone don't fit, or that can't fit a day of changes.
 // The base is decoded as recovery will decode it before it is returned.
-func CaptureRecoveryBase(ctx context.Context, tx pgx.Tx, ws uuid.UUID, window time.Duration, changes int, capturing *RecoveryCapturing) (RecoveryCapture, error) {
-	if capturing == nil {
-		capturing = &RecoveryCapturing{}
-	}
-	if capturing.identities == nil {
-		capturing.identities = map[uuid.UUID]string{}
-	}
+func CaptureRecoveryBase(ctx context.Context, tx pgx.Tx, ws uuid.UUID, window time.Duration, changes int) (RecoveryCapture, error) {
+	identities := map[uuid.UUID]string{}
 	archive := Archive{Version: RecoveryArchiveVersion, Workspace: ws}
 	header, err := db.New(tx).WorkspaceRecoveryHeader(ctx, ws)
 	if err != nil {
@@ -106,7 +95,7 @@ func CaptureRecoveryBase(ctx context.Context, tx pgx.Tx, ws uuid.UUID, window ti
 			continue
 		}
 		history.WindowStart = start
-		if history.Environments, history.Applied, err = recoveryLedger(ctx, tx, ws, start, capturing.identities); err != nil {
+		if history.Environments, history.Applied, err = recoveryLedger(ctx, tx, ws, start, identities); err != nil {
 			return RecoveryCapture{}, err
 		}
 		if history.Settled, err = recoverySettled(ctx, tx, ws, start, history.Applied); err != nil {

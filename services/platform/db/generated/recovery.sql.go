@@ -964,6 +964,23 @@ func (q *Queries) RecoveryChildCommand(ctx context.Context, arg RecoveryChildCom
 	return command, err
 }
 
+const recoveryFit = `-- name: RecoveryFit :one
+SELECT recovery_fit FROM cross_host_operations WHERE workspace_id = $1 AND id = $2
+`
+
+type RecoveryFitParams struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// What the root's earlier checkpoint passes measured of bases that didn't fit.
+func (q *Queries) RecoveryFit(ctx context.Context, arg RecoveryFitParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, recoveryFit, arg.WorkspaceID, arg.ID)
+	var recovery_fit []byte
+	err := row.Scan(&recovery_fit)
+	return recovery_fit, err
+}
+
 const recoveryFrame = `-- name: RecoveryFrame :one
 SELECT command,report_sequence FROM execution_operations WHERE workspace_id = $1 AND id = $2
 `
@@ -1572,6 +1589,22 @@ type SetRecoveryCheckpointAcknowledgedParams struct {
 
 func (q *Queries) SetRecoveryCheckpointAcknowledged(ctx context.Context, arg SetRecoveryCheckpointAcknowledgedParams) error {
 	_, err := q.db.Exec(ctx, setRecoveryCheckpointAcknowledged, arg.Acknowledged, arg.WorkspaceID, arg.ID)
+	return err
+}
+
+const setRecoveryFit = `-- name: SetRecoveryFit :exec
+UPDATE cross_host_operations SET recovery_fit = $1 WHERE workspace_id = $2 AND id = $3
+`
+
+type SetRecoveryFitParams struct {
+	Fit         []byte    `json:"fit"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	ID          uuid.UUID `json:"id"`
+}
+
+// Records what a checkpoint pass measured, or clears it once the root's base is registered.
+func (q *Queries) SetRecoveryFit(ctx context.Context, arg SetRecoveryFitParams) error {
+	_, err := q.db.Exec(ctx, setRecoveryFit, arg.Fit, arg.WorkspaceID, arg.ID)
 	return err
 }
 

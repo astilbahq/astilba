@@ -3,7 +3,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"path"
 	"slices"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/astilbahq/astilba/services/platform/internal/api"
+	"github.com/astilbahq/astilba/services/platform/internal/deployment"
 	"github.com/astilbahq/astilba/services/platform/internal/portability"
 	"github.com/astilbahq/astilba/services/platform/internal/stablejson"
 	"github.com/google/uuid"
@@ -138,7 +141,8 @@ func TestCrossHostDeploymentShortensAWindowThatDoesNotSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Configuration that random content keeps from compressing, which a shorter window doesn't
-	// shrink: the environment's newest 50 revisions. The line the sealer fits must find it.
+	// shrink: the environment's newest 50 revisions. A window scaled down by the overflow leaves it
+	// whole, so the shorter window must fit with it.
 	if _, err := g.f.st.Pool.Exec(g.ctx, `INSERT INTO specification_revisions(workspace_id,environment_id,id,author_id,specification,content_hash,created_at)
 SELECT r.workspace_id,r.environment_id,gen_random_uuid(),r.author_id,jsonb_build_object('version',1,'filler',f.text),decode(md5(f.text),'hex'),now()-interval '1 day'+i*interval '1 second'
 FROM specification_revisions r JOIN environments e ON e.workspace_id=r.workspace_id AND e.draft_revision_id=r.id, generate_series(1,50) i,
@@ -167,13 +171,105 @@ FROM visual_plans p, (SELECT gen_random_uuid() AS id,i FROM generate_series(1,95
 	if _, err := g.f.st.Pool.Exec(g.ctx, `UPDATE environments SET execution_generation=(SELECT max(generation) FROM execution_operations WHERE environment_id=$1) WHERE id=$1`, env); err != nil {
 		t.Fatal(err)
 	}
-	g.applied(t, &e, g.place(t, &e, a.id, b.id))
-	var seconds int64
-	if err := g.f.st.Pool.QueryRow(g.ctx, `SELECT extract(epoch FROM captured_at-window_start)::bigint FROM recovery_bases WHERE workspace_id=$1 ORDER BY captured_at DESC LIMIT 1`, g.ws).Scan(&seconds); err != nil {
+	// Every fit a root records is logged, so the test sees each base that didn't fit.
+	if _, err := g.f.st.Pool.Exec(g.ctx, `CREATE TABLE recovery_fit_log(n serial PRIMARY KEY, parent_id uuid NOT NULL, fit jsonb);
+CREATE FUNCTION log_recovery_fit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO recovery_fit_log(parent_id,fit) VALUES (NEW.id,NEW.recovery_fit); RETURN NULL; END $$;
+CREATE TRIGGER log_recovery_fit AFTER UPDATE OF recovery_fit ON cross_host_operations FOR EACH ROW WHEN (OLD.recovery_fit IS DISTINCT FROM NEW.recovery_fit) EXECUTE FUNCTION log_recovery_fit()`); err != nil {
 		t.Fatal(err)
 	}
-	if window := time.Duration(seconds) * time.Second; window >= 30*24*time.Hour || window <= 0 {
-		t.Fatal("the deployment's base kept a window that couldn't seal: ", window)
+	fits := func(parent uuid.UUID) []string {
+		t.Helper()
+		rows, err := g.f.st.Pool.Query(g.ctx, `SELECT COALESCE(fit::text,'') FROM recovery_fit_log WHERE parent_id=$1 ORDER BY n`, parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logged, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logged
+	}
+	deployed := func(op api.Operation) {
+		t.Helper()
+		if state := g.finished(t, op.Id); state != "succeeded" {
+			_, note := g.operationState(t, op.Id)
+			t.Fatalf("apply ended %s: %s", state, note)
+		}
+		g.networkReady(t)
+	}
+	window := func() time.Duration {
+		t.Helper()
+		var seconds int64
+		if err := g.f.st.Pool.QueryRow(g.ctx, `SELECT extract(epoch FROM captured_at-window_start)::bigint FROM recovery_bases WHERE workspace_id=$1 ORDER BY captured_at DESC LIMIT 1`, g.ws).Scan(&seconds); err != nil {
+			t.Fatal(err)
+		}
+		return time.Duration(seconds) * time.Second
+	}
+
+	// The first base doesn't fit. Its pass records what it measured and ends, and each pass after
+	// it seals the shorter window the measures so far fit, one capture in each, until one fits.
+	op := g.apply(t, &e, g.reviewed(t, &e, g.place(t, &e, a.id, b.id)))
+	deployed(op)
+	if w := window(); w >= 30*24*time.Hour || w <= 0 {
+		t.Fatal("the deployment's base kept a window that couldn't seal: ", w)
+	}
+	logged := fits(op.Id)
+	if n := len(logged); n < 2 || n > 3 || logged[n-1] != "" {
+		t.Fatalf("the root recorded %q, not one or two bases that didn't fit and then its sealed base", logged)
+	}
+	for i, fit := range logged[:len(logged)-1] {
+		var measured []map[string]int
+		if json.Unmarshal([]byte(fit), &measured) != nil || len(measured) != i+1 {
+			t.Fatalf("the root recorded %q, not a measure more at each pass", logged)
+		}
+	}
+	last := logged[len(logged)-2]
+
+	// A pass that measured a base and then stopped, its process with it, leaves the measures with
+	// the root: here those that led the last root to its base. The next pass, on restarted workers,
+	// seals the window they fit at once.
+	status := g.reviewed(t, &e, g.place(t, &e, a.id, b.id))
+	if err := g.f.execution.Stop(g.ctx); err != nil {
+		t.Fatal(err)
+	}
+	op = g.apply(t, &e, status)
+	if _, err := g.f.st.Pool.Exec(g.ctx, `UPDATE cross_host_operations SET recovery_fit=$2::jsonb WHERE id=$1`, op.Id, last); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.f.execution.Start(g.ctx); err != nil {
+		t.Fatal(err)
+	}
+	deployed(op)
+	if logged := fits(op.Id); len(logged) != 2 || logged[1] != "" {
+		t.Fatalf("after its restart the root recorded %q, not the seeded measures and then its sealed base", logged)
+	}
+	if w := window(); w >= 30*24*time.Hour || w <= 0 {
+		t.Fatal("the restarted deployment's base kept a window that couldn't seal: ", w)
+	}
+
+	// A root whose base has overflowed as often as it may be sealed is refused before any host
+	// effect, rather than shortened again. Two measures that say tens of thousands of changes fit
+	// leave the next window holding all of them, which overflows a third time.
+	status = g.reviewed(t, &e, g.place(t, &e, a.id, b.id))
+	if err := g.f.execution.Stop(g.ctx); err != nil {
+		t.Fatal(err)
+	}
+	op = g.apply(t, &e, status)
+	seeded := fmt.Sprintf(`[{"bytes": %d, "changes": 100000}, {"bytes": %d, "changes": 99999}]`, deployment.RecoveryEnvelopeLimit+2, deployment.RecoveryEnvelopeLimit+1)
+	if _, err := g.f.st.Pool.Exec(g.ctx, `UPDATE cross_host_operations SET recovery_fit=$2::jsonb WHERE id=$1`, op.Id, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.f.execution.Start(g.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state := g.finished(t, op.Id); state != "failed" {
+		t.Fatalf("a root at its last seal ended %s", state)
+	}
+	if _, note := g.operationState(t, op.Id); !strings.Contains(note, "exceeds the supported checkpoint limits") {
+		t.Fatalf("a root at its last seal failed with %q", note)
+	}
+	if logged := fits(op.Id); len(logged) != 1 {
+		t.Fatalf("a refused root recorded %q, not its seeded measures alone", logged)
 	}
 }
 
@@ -234,7 +330,7 @@ FROM generate_series(1,$5::int) i, LATERAL (SELECT now()-$6::interval+i*interval
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges, nil)
+		captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges)
 		if err != nil {
 			t.Fatal("the workspace no longer fits a recovery base: ", err)
 		}
@@ -278,7 +374,7 @@ FROM generate_series(1,$5::int) i, LATERAL (SELECT now()-$6::interval+i*interval
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, 0, nil); !errors.Is(err, portability.ErrArchive) {
+	if _, err = portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, 0); !errors.Is(err, portability.ErrArchive) {
 		t.Fatal("a window starting after its capture was sealed: ", err)
 	}
 	tx.Rollback(ctx)
@@ -309,7 +405,7 @@ func TestRecoveredHistoryTravelsInLaterBases(t *testing.T) {
 	if err = portability.StoreRecoveredHistory(ctx, tx, ws, &portability.RecoveryHistory{Applied: []portability.AppliedEntry{kept}}); err != nil {
 		t.Fatal(err)
 	}
-	captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges, nil)
+	captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +465,7 @@ FROM generate_series(1,11000) i, LATERAL (SELECT now()-interval '80 days'+i*inte
 	if _, err = tx.Exec(ctx, `SET LOCAL session_replication_role = origin`); err != nil {
 		t.Fatal(err)
 	}
-	captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges, nil)
+	captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges)
 	if err != nil {
 		t.Fatal("frequent coordinated backups refused the base: ", err)
 	}
@@ -502,7 +598,7 @@ WHERE c.oid IN ('execution_operations'::regclass,'recovered_runtime_history'::re
 			return counts
 		}
 		before := read()
-		captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges, nil)
+		captured, err := portability.CaptureRecoveryBase(ctx, tx, ws, portability.RecoveryWindowTarget, portability.AllChanges)
 		if err != nil {
 			t.Fatal(err)
 		}
