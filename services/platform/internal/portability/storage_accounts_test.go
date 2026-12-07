@@ -87,6 +87,49 @@ func TestOlderArchivesImportAccountsRotatingEvery90Days(t *testing.T) {
 	}
 }
 
+// An archive from before version 26 imports each managed key without an IAM user ID, as migration
+// 00085 left every key, for the account check to learn from the key on its user, and one that
+// already carries an ID is refused as malformed.
+func TestOlderArchivesImportKeysWithoutAUserID(t *testing.T) {
+	raw, err := os.ReadFile("testdata/workspace-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := decodeArchive(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := Row{}
+	i := slices.IndexFunc(tables, func(t table) bool { return t.Name == "backup_storage_keys" })
+	for column := range strings.SplitSeq(tables[i].Columns, ",") {
+		setValue(key, column, nil)
+	}
+	setValue(key, "id", uuid.New())
+	setValue(key, "workspace_id", a.Workspace)
+	setValue(key, "installs", []any{})
+	setValue(key, "iam_user_id", "AIDAEXAMPLE000000001")
+	a.Tables["backup_storage_keys"] = []Row{key}
+	a.Version = ArchiveVersion
+	raw, _ = stablejson.Marshal(a)
+	if _, err = decodeArchive(raw); err != nil {
+		t.Fatal("a current archive's key with an IAM user ID was refused:", err)
+	}
+	a.Version = 24
+	raw, _ = stablejson.Marshal(a)
+	if _, err = decodeArchive(raw); err == nil {
+		t.Fatal("a version 24 archive carried an IAM user ID")
+	}
+	delete(key, "iam_user_id")
+	raw, _ = stablejson.Marshal(a)
+	got, err := decodeArchive(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := got.Tables["backup_storage_keys"][0]["iam_user_id"]; string(id) != "null" {
+		t.Fatalf("iam_user_id = %s", id)
+	}
+}
+
 // The key sweep and installs read every workspace's key installs in one statement, and a re-mint
 // reads its destination's policy generations, so an archive is refused unless its installs are the
 // list activation writes and each policy's configured and reported generations are counters. Nor

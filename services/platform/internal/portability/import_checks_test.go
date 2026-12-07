@@ -87,3 +87,24 @@ func TestImportRefusesACredentialThatCouldNotBeOpened(t *testing.T) {
 		t.Fatal("accepted an oversize credential", err)
 	}
 }
+
+// An archive's IAM user ID has the form AWS gives one, or is null, as an archive from before
+// version 26 has it once upgraded; the column has no CHECK of its own.
+func TestImportedKeyUserIDs(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{`null`, true},
+		{`"AIDAEXAMPLE000000001"`, true},
+		{`"aidaexample000000001"`, false},
+		{`"AIDA"`, false},
+		{`"` + strings.Repeat("A", 129) + `"`, false},
+		{`"AIDA EXAMPLE 0000001"`, false},
+		{`17`, false},
+	} {
+		if err := checkKeyUserID(jsontext.Value(tc.value)); (err == nil) != tc.ok {
+			t.Errorf("IAM user ID %s: %v", tc.value, err)
+		}
+	}
+}

@@ -224,5 +224,16 @@ func upgradeArchive(archive *Archive, version int) error {
 			setValue(row, "key_rotation_days", 90)
 		}
 	}
+	// Version 26 carries the IAM user ID of each managed key's user. An older archive's keys have
+	// none, as migration 00085 left every key; the account check learns an active key's from its
+	// user.
+	if version < 26 {
+		for _, row := range archive.Tables["backup_storage_keys"] {
+			if _, exists := row["iam_user_id"]; exists {
+				return ErrArchive
+			}
+			setValue(row, "iam_user_id", nil)
+		}
+	}
 	return nil
 }

@@ -289,7 +289,7 @@ func TestDeletionCountsSurviveOverlappingReports(t *testing.T) {
 			for i := range each {
 				key := fmt.Sprintf("astilba-test/AKIATEST%d-%d", c, i)
 				if err := pgx.BeginFunc(ctx, k.f.st.Pool, func(tx pgx.Tx) error {
-					return db.New(tx).CountBackupStorageAccountDeletedKey(ctx, db.CountBackupStorageAccountDeletedKeyParams{WorkspaceID: k.ws, ID: id, Key: key})
+					return db.New(tx).CountBackupStorageAccountDeletedKeys(ctx, db.CountBackupStorageAccountDeletedKeysParams{WorkspaceID: k.ws, ID: id, Keys: []string{key}})
 				}); err != nil {
 					failures <- err
 					return
@@ -677,11 +677,22 @@ func TestAKeyOnAMovedUserIsReportedOnceTheUserIsDeleted(t *testing.T) {
 	if got := storageAccount(t, k.b, k.base); got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 2 || len(k.aws.Keys(user)) != 3 {
 		t.Fatalf("keys on a user moved off the path show %+v, the user has %v", got, k.aws.Keys(user))
 	}
-	k.aws.DeleteUser(user)
+	// A revocation that fails while the user is moved, its key still working, asks for no check,
+	// so one that keeps failing doesn't hold the account to the check's cooldown.
 	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+d.Keys[0].Id.String()+"/revoke", nil, 204, nil)
-	k.revoked(t, d.Keys[0].Id)
+	k.idle(t)
+	if s, e := k.keyState(t, d.Keys[0].Id); s != "revoking" || e != "moved_off_path" {
+		t.Fatalf("the moved user's key is %s (%s)", s, e)
+	}
+	var requested bool
+	if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT checked_at IS NULL FROM backup_storage_accounts WHERE id=$1`, k.account.Id).Scan(&requested); err != nil || requested {
+		t.Fatalf("a failed revocation asked for a check (%v)", err)
+	}
+	k.aws.DeleteUser(user)
+	// The revocation, which makes no GetUser call, is recorded once the user is gone, and asks
+	// for the check that confirms the keys being deleted on its user.
 	asked := k.aws.Calls("GetUser")
-	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	k.revoked(t, d.Keys[0].Id)
 	k.idle(t)
 	if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 2 || got.ExtraKeysPending != 0 {
 		t.Fatalf("keys on a deleted user show %+v", got)
@@ -697,8 +708,8 @@ func TestAKeyOnAMovedUserIsReportedOnceTheUserIsDeleted(t *testing.T) {
 }
 
 // A revocation that deletes its user's access keys, or finds the user gone, deletes any key a
-// check is deleting on it too, so the next check confirms that key gone, whichever way IAM then
-// answers for the user, and reports it once.
+// check is deleting on it too, and asks for a check, which confirms that key gone, whichever way
+// IAM then answers for the user, and reports it once.
 func TestAKeyBeingDeletedIsReportedOnceItsUsersRevocationDeletesIt(t *testing.T) {
 	for _, report := range []bool{false, true} {
 		t.Run(fmt.Sprintf("NoSuchEntity=%v", report), func(t *testing.T) {
@@ -712,10 +723,14 @@ func TestAKeyBeingDeletedIsReportedOnceItsUsersRevocationDeletesIt(t *testing.T)
 			k.exec(t, `UPDATE backup_storage_accounts SET deleting_keys=ARRAY[$2] WHERE id=$1`, k.account.Id, user+"/"+extra.AccessKeyID)
 			k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+d.Keys[0].Id.String()+"/revoke", nil, 204, nil)
 			k.revoked(t, d.Keys[0].Id)
-			k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
 			k.idle(t)
 			if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
 				t.Fatalf("a key whose user was revoked shows %+v", got)
+			}
+			k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+			k.idle(t)
+			if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 0 {
+				t.Fatalf("the check after shows %+v", got)
 			}
 		})
 	}
