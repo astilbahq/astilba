@@ -35,6 +35,7 @@ var (
 	errFoundUnbounded       = &domain.Error{Code: "conflict", Message: "This user has no permissions boundary, so the storage account's admin policy can't change it. Delete it in the AWS console."}
 	errAcknowledgeUnbounded = &domain.Error{Code: "conflict", Message: "This user has no permissions boundary, so it isn't confined to backups, whoever made it. Delete it in the AWS console."}
 	errAcknowledgeNotPeer   = &domain.Error{Code: "conflict", Message: "Only a peer installation's user can be acknowledged. Add its installation as a peer if this workspace was transferred to or from it, or revoke the user."}
+	errAcknowledgeRecreated = &domain.Error{Code: "conflict", Message: "This user has the name of one management made but isn't it, so it isn't a peer installation's, whatever its tags say. Management is revoking it. Replace the admin key, since whoever made the user may hold it."}
 	errFoundChanged         = &domain.Error{Code: "conflict", Message: "The latest check found this user with another IAM user ID or other access keys than you reviewed. Review it again."}
 	errFoundKnown           = &domain.Error{Code: "conflict", Message: "Management already has a record of this user, and is revoking it or has revoked it."}
 	errAcknowledged         = &domain.Error{Code: "conflict", Message: "This user is already acknowledged as the latest check found it."}
@@ -58,6 +59,10 @@ func providerError(err error) error {
 // recorded or shown.
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, errAccountCount):
+		// A revocation that couldn't count the keys it was about to delete deleted none. A check
+		// that couldn't fails in management, which it records as accountCheckManagement.
+		return "count_failed"
 	case errors.Is(err, awskeys.ErrCredential):
 		return "credential_refused"
 	case errors.Is(err, awskeys.ErrDenied):
@@ -335,21 +340,31 @@ func accountView(ws, installation uuid.UUID, row db.ListBackupStorageAccountsRow
 		if k.AccountID != row.ID {
 			continue
 		}
-		var tags map[string]string
-		if err := json.Unmarshal(k.FoundTags, &tags); err != nil {
-			return api.BackupStorageAccount{}, err
-		}
 		j := slices.IndexFunc(report.Found, func(f api.BackupStorageFoundUser) bool { return f.UserName == k.UserName })
 		if j < 0 {
-			// Only a bounded user can be revoked.
+			// A user made again under another row's name is shown as the check found it, and a
+			// found row's user once a check no longer reports it. Only a bounded user can be
+			// revoked.
+			if k.Purpose != "found" {
+				continue
+			}
+			var tags map[string]string
+			if err := json.Unmarshal(k.FoundTags, &tags); err != nil {
+				return api.BackupStorageAccount{}, err
+			}
 			report.Found = append(report.Found, api.BackupStorageFoundUser{UserName: k.UserName, InstallationId: tags["astilba:installation"], ServerId: tags["astilba:server"], Bounded: true})
 			j = len(report.Found) - 1
 		}
-		report.Found[j].Revoking, report.Found[j].LastError = true, textPointer(k.LastError)
+		report.Found[j].Revoking = true
+		// A row latched for a user made again under its name says why it was latched until an
+		// attempt to revoke it fails.
+		if k.Purpose == "found" || k.Attempts > 0 {
+			report.Found[j].LastError = textPointer(k.LastError)
+		}
 	}
 	// A peer added since the check is shown as one at once, as revoking its users is refused.
 	for i := range report.Found {
-		report.Found[i].Peer = isPeer(report.Found[i].InstallationId, row.Peers)
+		report.Found[i].Peer = !report.Found[i].Recreated && isPeer(report.Found[i].InstallationId, row.Peers)
 		report.Found[i].AcknowledgedAt = acknowledgement(row.ID, report.Found[i], acks)
 		if report.Found[i].AccessKeyIds == nil {
 			report.Found[i].AccessKeyIds = []string{}
@@ -500,7 +515,7 @@ func (s *Service) RevokeFoundBackupStorageUser(ctx context.Context, p store.Prin
 		tags, _ := stablejson.Marshal(map[string]string{"astilba:installation": report.Found[j].InstallationId, "astilba:server": report.Found[j].ServerId})
 		// A user management already holds a row for, such as one a revocation already latched,
 		// isn't revoked again, so the audit never names a row that doesn't exist.
-		if n, err := q.InsertFoundBackupStorageKey(ctx, db.InsertFoundBackupStorageKeyParams{ID: key, WorkspaceID: ws, AccountID: account, UserName: user, FoundTags: tags}); err != nil {
+		if n, err := q.InsertFoundBackupStorageKey(ctx, db.InsertFoundBackupStorageKeyParams{ID: key, WorkspaceID: ws, AccountID: account, UserName: user, FoundTags: tags, IamUserID: iamUserID(report.Found[j].UserId)}); err != nil {
 			return err
 		} else if n == 0 {
 			return errFoundKnown
@@ -543,6 +558,10 @@ func (s *Service) AcknowledgeFoundBackupStorageUser(ctx context.Context, p store
 		found := report.Found[j]
 		if !found.Bounded {
 			return errAcknowledgeUnbounded
+		}
+		// A user made again under one of management's names is never a peer's, whatever its tags.
+		if found.Recreated {
+			return errAcknowledgeRecreated
 		}
 		// The account's peers are read as they are now, as the alert reads them.
 		if !isPeer(found.InstallationId, rows[i].Peers) {

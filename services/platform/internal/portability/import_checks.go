@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/astilbahq/astilba/services/platform/internal/backup"
@@ -112,6 +113,19 @@ func checkRecoveryResult(row Row) error {
 	_, err = backup.ParseRecoveryResult(row["result"], ids["policy_id"], ids["environment_id"], snapshot, ids["target_volume_id"])
 	return err
 }
+
+// checkKeyUserID refuses a storage key's IAM user ID unless it has the form AWS gives one, or is
+// null, as an archive from before version 26 has it once upgraded. The column has no CHECK of its
+// own.
+func checkKeyUserID(raw jsontext.Value) error {
+	var id *string
+	if json.Unmarshal(raw, &id) != nil || id != nil && !iamUserID.MatchString(*id) {
+		return ErrArchive
+	}
+	return nil
+}
+
+var iamUserID = regexp.MustCompile(`^[A-Z0-9]{16,128}$`)
 
 // checkKeyInstalls refuses a storage key's installs unless they are the list activation writes:
 // each a policy and the generation whose install carries the key. The key sweep reads every

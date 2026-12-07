@@ -60,6 +60,7 @@ export const account: Schema["BackupStorageAccount"] = {
       peer: false,
       acknowledgedAt: null,
       revoking: false,
+      recreated: false,
       lastError: null,
     },
     {
@@ -74,6 +75,7 @@ export const account: Schema["BackupStorageAccount"] = {
       peer: true,
       acknowledgedAt: null,
       revoking: false,
+      recreated: false,
       lastError: null,
     },
     {
@@ -87,6 +89,7 @@ export const account: Schema["BackupStorageAccount"] = {
       peer: true,
       acknowledgedAt: "2026-11-18T10:00:00Z",
       revoking: false,
+      recreated: false,
       lastError: null,
     },
     {
@@ -100,6 +103,7 @@ export const account: Schema["BackupStorageAccount"] = {
       peer: false,
       acknowledgedAt: null,
       revoking: false,
+      recreated: false,
       lastError: null,
     },
     {
@@ -114,7 +118,24 @@ export const account: Schema["BackupStorageAccount"] = {
       peer: false,
       acknowledgedAt: null,
       revoking: true,
+      recreated: false,
       lastError: "delete_conflict",
+    },
+    {
+      // Made again under the name of a user management made and revoked: management revokes it
+      // without asking, and the owner should replace the admin key.
+      id: id(0xd06),
+      userName: "astilba-5e2b9c40-7a13-4f6d-8b21-d4c0e6a9f317",
+      userId: "AIDAEXAMPLE000000006",
+      accessKeyIds: ["AKIAEXAMPLE000000006"],
+      installationId: installation,
+      serverId: id(0xc04),
+      bounded: true,
+      peer: false,
+      acknowledgedAt: null,
+      revoking: true,
+      recreated: true,
+      lastError: null,
     },
   ],
   extraKeysDeleted: 1,

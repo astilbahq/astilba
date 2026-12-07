@@ -15,10 +15,12 @@ const failures = {
   unavailable: "unavailable",
   superseded: "superseded",
   user_missing: "userMissing",
+  user_replaced: "userReplaced",
   delete_conflict: "deleteConflict",
   not_listed: "notListed",
   moved_off_path: "movedOffPath",
   management_failed: "managementFailed",
+  count_failed: "countFailed",
 } as const;
 
 // Turns a managed key's or storage account's machine values into plain words. Codes are an open

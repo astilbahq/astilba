@@ -130,6 +130,14 @@ function FoundUserItem({
             : t(($) => $.found.noAccessKeys)}
         </p>
       )}
+      {/* A user made again under one of management's names: whoever made it holds the admin
+          key, which only the owner can replace. Management revokes it without asking. */}
+      {user.recreated && (
+        <p className={s.notice}>{t(($) => $.found.recreated)}</p>
+      )}
+      {user.recreated && !user.bounded && (
+        <p className={s.notice}>{t(($) => $.found.unbounded)}</p>
+      )}
       {revoking ? (
         // Management keeps trying, and says why the last attempt failed.
         user.lastError ? (

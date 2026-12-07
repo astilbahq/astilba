@@ -87,6 +87,9 @@ func decodeArchiveMode(raw []byte, recovery bool) (Archive, error) {
 				if e = checkKeyInstalls(row["installs"]); e != nil {
 					return archive, e
 				}
+				if checkKeyUserID(row["iam_user_id"]) != nil {
+					return archive, ErrArchive
+				}
 				// An export leaves out keys still minting, so only a recovery checkpoint holds
 				// one. The key sweep latches every workspace's expired mints together, so an
 				// archive that brought in many could hold up everyone's. The state is read as

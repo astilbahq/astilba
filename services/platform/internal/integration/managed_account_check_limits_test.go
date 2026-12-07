@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -122,6 +123,76 @@ func TestAWorkspaceAskingForChecksWaitsItsTurn(t *testing.T) {
 	}
 }
 
+// A workspace whose owner asks for a check of every account it has, again and again, holds up
+// another workspace's due checks by at most one of its own each: a claim serves the workspace whose
+// turn came longest ago, and the asking workspace has had one since the other's last daily check.
+// So asking for checks can't keep a check that deletes unmanaged access keys from running for
+// another tenant (PLAT-675).
+func TestChecksAskedForAgainAndAgainDontHoldBackAnotherWorkspacesDueChecks(t *testing.T) {
+	k := newKeysFixture(t)
+	other := k.b.createWorkspaceWithoutMFARequirement("Second").Id
+	add := func(ws uuid.UUID, admin, awsAccount string) uuid.UUID {
+		t.Helper()
+		boundary := k.aws.AddPolicyIn(awsAccount, "astilba-backup-boundary", managedBoundary)
+		key := k.aws.AddAdmin(awsfake.Admin{Name: admin, Path: "/", Account: awsAccount, Within: awskeys.Path(ws.String()), Boundary: boundary})
+		var a api.BackupStorageAccount
+		k.b.call("POST", "/api/v1/workspaces/"+ws.String()+"/backup-storage-accounts", map[string]any{"name": admin, "accessKeyId": key.AccessKeyID, "secretAccessKey": key.SecretAccessKey, "boundary": boundary, "keyRotationDays": 90}, 201, &a)
+		return a.Id
+	}
+	add(k.ws, "asking-two", "000000000102")
+	add(k.ws, "asking-three", "000000000103")
+	due := []uuid.UUID{add(other, "due-one", "000000000201"), add(other, "due-two", "000000000202")}
+	ctx := context.Background()
+	waitFor(t, "the new accounts weren't checked", 30*time.Second, func() bool {
+		var unreported int
+		if err := k.f.st.Pool.QueryRow(ctx, `SELECT count(*) FROM backup_storage_accounts WHERE checked_at IS NULL OR reported_claim < check_claim`).Scan(&unreported); err != nil {
+			t.Fatal(err)
+		}
+		return unreported == 0
+	})
+	k.idle(t)
+
+	// While any account is listed, the first workspace asks for all of its own again, so each claim
+	// finds them asked for, as they would be if their owner kept pressing Check now. Then the second
+	// workspace's daily checks come due, a day after its last turn; the periodic pass may check
+	// them from then on, so every listing from here is counted.
+	var asking atomic.Bool
+	asking.Store(true)
+	t.Cleanup(func() { k.aws.Before(nil) })
+	k.aws.Before(func(action string) {
+		if action != "ListUsers" || !asking.Load() {
+			return
+		}
+		if _, err := k.f.st.Pool.Exec(ctx, `UPDATE backup_storage_accounts SET checked_at=NULL WHERE workspace_id=$1`, k.ws); err != nil {
+			t.Error(err)
+		}
+	})
+	before := len(k.aws.Callers("ListUsers"))
+	k.exec(t, `UPDATE backup_account_check_turns SET served_at=now()-interval '1 day' WHERE workspace_id=$1`, other)
+	k.exec(t, `UPDATE backup_storage_accounts SET checked_at=now()-interval '2 days' WHERE id=ANY($1)`, due)
+	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	dueChecks := func() []int {
+		var at []int
+		for i, admin := range k.aws.Callers("ListUsers")[before:] {
+			if strings.HasPrefix(admin, "due-") {
+				at = append(at, i)
+			}
+		}
+		return at
+	}
+	waitFor(t, "the due accounts weren't checked", 60*time.Second, func() bool { return len(dueChecks()) == len(due) })
+	asking.Store(false)
+	k.idle(t)
+	// The due accounts' checks are the first and third, or the second and fourth: one of the
+	// asking workspace's at most before each.
+	at := dueChecks()
+	for n, i := range at {
+		if i > 2*n+1 {
+			t.Fatalf("the accounts were checked in the order %v", k.aws.Callers("ListUsers")[before:])
+		}
+	}
+}
+
 // An extra access key a check deletes is shown being deleted, and alerts, even when that check then
 // fails at AWS, or is overtaken by a newer check, and so records nothing it found. The next check
 // confirms it gone and reports it, and the one after shows none.
@@ -218,7 +289,7 @@ func TestDeletionCountsSurviveOverlappingReports(t *testing.T) {
 			for i := range each {
 				key := fmt.Sprintf("astilba-test/AKIATEST%d-%d", c, i)
 				if err := pgx.BeginFunc(ctx, k.f.st.Pool, func(tx pgx.Tx) error {
-					return db.New(tx).CountBackupStorageAccountDeletedKey(ctx, db.CountBackupStorageAccountDeletedKeyParams{WorkspaceID: k.ws, ID: id, Key: key})
+					return db.New(tx).CountBackupStorageAccountDeletedKeys(ctx, db.CountBackupStorageAccountDeletedKeysParams{WorkspaceID: k.ws, ID: id, Keys: []string{key}})
 				}); err != nil {
 					failures <- err
 					return
@@ -606,11 +677,22 @@ func TestAKeyOnAMovedUserIsReportedOnceTheUserIsDeleted(t *testing.T) {
 	if got := storageAccount(t, k.b, k.base); got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 2 || len(k.aws.Keys(user)) != 3 {
 		t.Fatalf("keys on a user moved off the path show %+v, the user has %v", got, k.aws.Keys(user))
 	}
-	k.aws.DeleteUser(user)
+	// A revocation that fails while the user is moved, its key still working, asks for no check,
+	// so one that keeps failing doesn't hold the account to the check's cooldown.
 	k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+d.Keys[0].Id.String()+"/revoke", nil, 204, nil)
-	k.revoked(t, d.Keys[0].Id)
+	k.idle(t)
+	if s, e := k.keyState(t, d.Keys[0].Id); s != "revoking" || e != "moved_off_path" {
+		t.Fatalf("the moved user's key is %s (%s)", s, e)
+	}
+	var requested bool
+	if err := k.f.st.Pool.QueryRow(context.Background(), `SELECT checked_at IS NULL FROM backup_storage_accounts WHERE id=$1`, k.account.Id).Scan(&requested); err != nil || requested {
+		t.Fatalf("a failed revocation asked for a check (%v)", err)
+	}
+	k.aws.DeleteUser(user)
+	// The revocation, which makes no GetUser call, is recorded once the user is gone, and asks
+	// for the check that confirms the keys being deleted on its user.
 	asked := k.aws.Calls("GetUser")
-	k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+	k.revoked(t, d.Keys[0].Id)
 	k.idle(t)
 	if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 2 || got.ExtraKeysPending != 0 {
 		t.Fatalf("keys on a deleted user show %+v", got)
@@ -626,8 +708,8 @@ func TestAKeyOnAMovedUserIsReportedOnceTheUserIsDeleted(t *testing.T) {
 }
 
 // A revocation that deletes its user's access keys, or finds the user gone, deletes any key a
-// check is deleting on it too, so the next check confirms that key gone, whichever way IAM then
-// answers for the user, and reports it once.
+// check is deleting on it too, and asks for a check, which confirms that key gone, whichever way
+// IAM then answers for the user, and reports it once.
 func TestAKeyBeingDeletedIsReportedOnceItsUsersRevocationDeletesIt(t *testing.T) {
 	for _, report := range []bool{false, true} {
 		t.Run(fmt.Sprintf("NoSuchEntity=%v", report), func(t *testing.T) {
@@ -641,10 +723,14 @@ func TestAKeyBeingDeletedIsReportedOnceItsUsersRevocationDeletesIt(t *testing.T)
 			k.exec(t, `UPDATE backup_storage_accounts SET deleting_keys=ARRAY[$2] WHERE id=$1`, k.account.Id, user+"/"+extra.AccessKeyID)
 			k.b.call("POST", k.base+"/backup-destinations/"+d.Id.String()+"/keys/"+d.Keys[0].Id.String()+"/revoke", nil, 204, nil)
 			k.revoked(t, d.Keys[0].Id)
-			k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
 			k.idle(t)
 			if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 1 || got.ExtraKeysPending != 0 {
 				t.Fatalf("a key whose user was revoked shows %+v", got)
+			}
+			k.b.call("POST", k.base+"/backup-storage-accounts/"+k.account.Id.String()+"/check", nil, 204, nil)
+			k.idle(t)
+			if got := storageAccount(t, k.b, k.base); got.CheckError != nil || got.ExtraKeysDeleted != 0 || got.ExtraKeysPending != 0 {
+				t.Fatalf("the check after shows %+v", got)
 			}
 		})
 	}

@@ -4993,10 +4993,12 @@ export interface components {
             serverId: string;
             /** @description Whether it has the account's permissions boundary. */
             bounded: boolean;
-            /** @description Whether its installation is one of the account's peers. */
+            /** @description Whether its installation is one of the account's peers. Never for a user made again (recreated). */
             peer: boolean;
             /** @description Whether management is revoking it. */
             revoking: boolean;
+            /** @description Whether it has the name of a user management made but isn't that user, by its IAM user ID, or management had revoked that user over an hour before and didn't learn its ID. Someone holding the admin key, or wider IAM rights, made it again under the name. Management revokes it without asking, whatever its tags say, though one without the boundary has to be deleted in the AWS console; it is never a peer's, and it raises backup_account. */
+            recreated: boolean;
             /** @description While it is being revoked, why the last attempt failed. */
             lastError: string | null;
         };
@@ -5029,9 +5031,9 @@ export interface components {
             /** @description Why the latest account check failed, as a fixed code. */
             checkError: string | null;
             foundUsers: components["schemas"]["BackupStorageFoundUser"][];
-            /** @description Access keys that checks found on minted users that management never made and deleted, which the latest check that completed confirmed gone. */
+            /** @description Access keys that checks or revocations found on minted users that management never made and deleted, which the latest check that completed confirmed gone. */
             extraKeysDeleted: number;
-            /** @description Access keys that checks found on minted users that management never made and set out to delete, which no check that completed has yet confirmed gone, so they may still work. A check that fails at AWS while any remain is tried again after a minute, then less often while it keeps failing, up to once an hour. */
+            /** @description Access keys that checks or revocations found on minted users that management never made and set out to delete, which no check that completed has yet confirmed gone, so they may still work. A check that fails at AWS while any remain is tried again after a minute, then less often while it keeps failing, up to once an hour. */
             extraKeysPending: number;
         };
         /** @description A storage key management minted for a managed destination. */
